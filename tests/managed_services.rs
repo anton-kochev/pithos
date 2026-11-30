@@ -10,8 +10,8 @@ mod tempfile;
 use pithos::{
     broker::{journal::State, resources::ResourceManifest},
     docker::{
-        AppInputs, BrowserInputs, HostIdentity, ImmutableImageId, ManagedDocker, PostgresImage,
-        PostgresInputs, RunNetwork,
+        AppInputs, BrowserInputs, GatewayInputs, HostIdentity, ImmutableImageId, ManagedDocker,
+        PostgresImage, PostgresInputs, RunNetwork,
     },
     lifecycle::Shutdown,
 };
@@ -150,14 +150,16 @@ elif a[0] == 'run':
         hosts.append({'Type':'bind','Source':kv['source'],'Target':kv['target'],'ReadOnly':ro})
     env = [l for f in opts('--env-file') for l in pathlib.Path(f).read_text().splitlines()]
     tmpfs = dict(v.split(':',1) for v in opts('--tmpfs'))
-    ports = {'6080/tcp':[{'HostIp':'127.0.0.1','HostPort':''}]} if '127.0.0.1::6080' in opts('-p') else {}
-    size = lambda k, d=None: next((int(v.split('=')[1][:-1]) for v in a if v.startswith(k+'=')), d)
+    ports = {p.split('::')[1]+'/tcp':[{'HostIp':'127.0.0.1','HostPort':''}] for p in opts('-p') if p.startswith('127.0.0.1::')}
+    unit = {'k':1<<10,'m':1<<20,'g':1<<30}
+    size = lambda k, d=None: next((int(v.split('=')[1][:-1])*unit[v[-1]] for v in a if v.startswith(k+'=')), d)
     at = next(i for i,v in enumerate(a) if v.startswith('sha256:'))
     image, cmd = a[at], a[at+1:] or None
     app = image == __APP_IMAGE__
     pg = image == __PG_IMAGE__
     cid = next_id()
-    entry = ['docker-entrypoint.sh'] if pg else ['/app/server'] if app else json.loads(__ENTRYPOINT__)
+    entry = opts('--entrypoint') if '--entrypoint' in a else ['docker-entrypoint.sh'] if pg else ['/app/server'] if app else json.loads(__ENTRYPOINT__)
+    if '--entrypoint' in a: at = a.index('--mount', a.index('--entrypoint')) + 2; image, cmd = a[at], a[at+1:] or None
     if pg: cmd = cmd or ['postgres']
     c = {'id':cid,'name':'/'+name,'image':image,
          'config':{'Image':image,'User':a[a.index('--user')+1],'Entrypoint':entry,'Cmd':cmd,'Env':env+['PG_MAJOR=17'],
@@ -166,8 +168,8 @@ elif a[0] == 'run':
                  'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],
                  'SecurityOpt':security,'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'',
                  'IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':None,'Tmpfs':tmpfs,
-                 'PortBindings':ports,'PublishAllPorts':False,'ShmSize':size('--shm-size',64)*1024*1024,
-                 'Memory':size('--memory')*1024*1024*1024,'PidsLimit':int(a[a.index('--pids-limit')+1]) if '--pids-limit' in a else int(next(v.split('=')[1] for v in a if v.startswith('--pids-limit=')))},
+                 'PortBindings':ports,'PublishAllPorts':False,'ShmSize':size('--shm-size',64<<20),
+                 'Memory':size('--memory'),'PidsLimit':int(a[a.index('--pids-limit')+1]) if '--pids-limit' in a else int(next(v.split('=')[1] for v in a if v.startswith('--pids-limit=')))},
          'mounts':mounts,
          'aliases':opts('--network-alias'),
          'state':{'Status':'running','Running':True,'ExitCode':0,'Error':'','OOMKilled':False,'Dead':False,
@@ -183,9 +185,10 @@ elif a[:2] == ['container','ls']:
         if (k == 'id' and c['id'] == v) or (k == 'name' and c['name'] == '/'+v): emit(c['id'])
 elif a[:2] == ['container','inspect'] and 'NetworkSettings.Ports' in a[3]:
     c = next(c for c in load('ctr').values() if c['id'] == a[-1])
-    host = '0.0.0.0' if mode('viewer-public') else '127.0.0.1'
-    ports = {'6080/tcp':[{'HostIp':host,'HostPort':'49153'}]} if c['host']['PortBindings'] else {}
-    emit({'id':c['id'],'ports':ports})
+    host = '0.0.0.0' if mode('gateway-public') else '127.0.0.1'
+    emit({'id':c['id'],'ports':{k:[{'HostIp':host,'HostPort':'49160'}] for k in c['host']['PortBindings']}})
+elif a[:2] == ['container','inspect'] and '.State.Running' in a[3]:
+    emit(next(c for c in load('ctr').values() if c['id'] == a[-1])['state']['Running'])
 elif a[:2] == ['container','inspect']:
     emit(next(c for c in load('ctr').values() if c['id'] == a[-1]))
 elif a[0] == 'logs':
@@ -239,8 +242,8 @@ else:
     fn set(&self, mode: &str) {
         fs::write(self.root.path().join(mode), b"").unwrap();
     }
-    fn inputs(&self, viewer: bool) -> (ImmutableImageId, PathBuf, PathBuf, bool) {
-        (image(), self.server.clone(), self.seccomp.clone(), viewer)
+    fn inputs(&self) -> (ImmutableImageId, PathBuf, PathBuf) {
+        (image(), self.server.clone(), self.seccomp.clone())
     }
     fn calls(&self) -> Vec<Vec<String>> {
         fs::read_to_string(self.root.path().join("calls"))
@@ -275,10 +278,9 @@ fn start(
     f: &Fixture,
     docker: &mut ManagedDocker,
     manifest: &mut ResourceManifest,
-    viewer: bool,
 ) -> Result<(), pithos::docker::OwnedProbeError> {
     let network = docker.create_run_network(manifest, "network-1")?;
-    let (image, server, seccomp, viewer) = f.inputs(viewer);
+    let (image, server, seccomp) = f.inputs();
     docker.start_browser(
         manifest,
         "browser-1",
@@ -288,7 +290,6 @@ fn start(
             identity: identity(),
             server: &server,
             seccomp: &seccomp,
-            viewer,
         },
     )
 }
@@ -298,7 +299,7 @@ fn network_and_sidecar_are_owned_then_removed_containers_first() {
     let f = Fixture::new();
     let mut docker = f.docker();
     let mut manifest = f.manifest();
-    start(&f, &mut docker, &mut manifest, true).unwrap();
+    start(&f, &mut docker, &mut manifest).unwrap();
     assert_eq!(f.live(), 2);
     assert!(!manifest.is_settled(), "live sidecar and network are debt");
     docker.reconcile_resources(&mut manifest).unwrap();
@@ -321,11 +322,11 @@ fn network_and_sidecar_are_owned_then_removed_containers_first() {
 
 #[test]
 fn sidecar_argv_is_the_hardened_legacy_policy_on_the_run_network() {
-    for viewer in [true, false] {
+    {
         let f = Fixture::new();
         let mut docker = f.docker();
         let mut manifest = f.manifest();
-        start(&f, &mut docker, &mut manifest, viewer).unwrap();
+        start(&f, &mut docker, &mut manifest).unwrap();
         let args = f.run_args();
         let name = &args[args.iter().position(|a| a == "--name").unwrap() + 1];
         let network = &args[args.iter().position(|a| a == "--network").unwrap() + 1];
@@ -367,9 +368,6 @@ fn sidecar_argv_is_the_hardened_legacy_policy_on_the_run_network() {
         ]
         .map(str::to_owned)
         .to_vec();
-        if viewer {
-            expected.extend(["-p".into(), "127.0.0.1::6080".into()]);
-        }
         expected.push(image().as_str().into());
         assert_eq!(args, expected);
         for forbidden in [
@@ -378,6 +376,7 @@ fn sidecar_argv_is_the_hardened_legacy_policy_on_the_run_network() {
             "/workspace",
             "/home/pi",
             "--cap-add",
+            "6080",
         ] {
             assert!(!args.iter().any(|a| a.contains(forbidden)), "{forbidden}");
         }
@@ -392,10 +391,7 @@ fn unhealthy_or_exited_sidecar_fails_start_and_cleanup_still_removes_all() {
         f.set(failure);
         let mut docker = f.docker();
         let mut manifest = f.manifest();
-        assert!(
-            start(&f, &mut docker, &mut manifest, false).is_err(),
-            "{failure}"
-        );
+        assert!(start(&f, &mut docker, &mut manifest).is_err(), "{failure}");
         docker.reconcile_resources(&mut manifest).unwrap();
         assert!(manifest.is_settled(), "{failure}");
         assert_eq!(f.live(), 0, "{failure}");
@@ -408,7 +404,7 @@ fn tampered_sidecar_is_quarantined_never_removed() {
     f.set("tampered-browser");
     let mut docker = f.docker();
     let mut manifest = f.manifest();
-    assert!(start(&f, &mut docker, &mut manifest, false).is_err());
+    assert!(start(&f, &mut docker, &mut manifest).is_err());
     assert!(docker.reconcile_resources(&mut manifest).is_err());
     assert!(!manifest.is_settled());
     assert!(!f.mutations().contains(&"container rm".to_string()));
@@ -423,7 +419,7 @@ fn foreign_network_state_is_never_removed() {
         f.set(foreign);
         let mut docker = f.docker();
         let mut manifest = f.manifest();
-        let _ = start(&f, &mut docker, &mut manifest, false);
+        let _ = start(&f, &mut docker, &mut manifest);
         assert!(
             docker.reconcile_resources(&mut manifest).is_err(),
             "{foreign}"
@@ -442,7 +438,7 @@ fn seccomp_profile_must_be_the_bundled_one() {
     fs::write(&f.seccomp, b"{\"defaultAction\":\"SCMP_ACT_ALLOW\"}").unwrap();
     let mut docker = f.docker();
     let mut manifest = f.manifest();
-    assert!(start(&f, &mut docker, &mut manifest, false).is_err());
+    assert!(start(&f, &mut docker, &mut manifest).is_err());
     assert!(!f.mutations().contains(&"run -d".to_string()));
     docker.reconcile_resources(&mut manifest).unwrap();
     assert_eq!(f.live(), 0);
@@ -451,42 +447,15 @@ fn seccomp_profile_must_be_the_bundled_one() {
 #[test]
 fn debug_output_never_names_private_paths() {
     let f = Fixture::new();
-    let (image, server, seccomp, viewer) = f.inputs(true);
+    let (image, server, seccomp) = f.inputs();
     let inputs = BrowserInputs {
         image: &image,
         identity: identity(),
         server: &server,
         seccomp: &seccomp,
-        viewer,
     };
     let text = format!("{inputs:?}");
     assert!(!text.contains(server.to_str().unwrap()));
-}
-
-#[test]
-fn viewer_is_reported_only_on_ipv4_loopback() {
-    for (mode, expected) in [
-        (None, Some("http://127.0.0.1:49153/")),
-        (Some("viewer-public"), None),
-    ] {
-        let f = Fixture::new();
-        if let Some(mode) = mode {
-            f.set(mode);
-        }
-        let mut docker = f.docker();
-        let mut manifest = f.manifest();
-        start(&f, &mut docker, &mut manifest, true).unwrap();
-        let viewer = docker.browser_viewer(&manifest, "browser-1");
-        assert_eq!(viewer.ok().as_deref(), expected, "{mode:?}");
-        docker.reconcile_resources(&mut manifest).unwrap();
-    }
-    // Headless publishes nothing.
-    let f = Fixture::new();
-    let mut docker = f.docker();
-    let mut manifest = f.manifest();
-    start(&f, &mut docker, &mut manifest, false).unwrap();
-    assert!(docker.browser_viewer(&manifest, "browser-1").is_err());
-    docker.reconcile_resources(&mut manifest).unwrap();
 }
 
 fn command() -> Vec<String> {
@@ -668,17 +637,17 @@ fn tampered_app_is_quarantined_never_removed() {
 }
 
 /// Fake-boundary end-to-end for the browser-tests-an-app flow: Chromium and
-/// the app share one run network, only the loopback viewer is published, and
-/// cleanup removes both containers before that network.
+/// the app share one run network, nothing is published, and cleanup removes
+/// both containers before that network.
 #[test]
-fn app_and_sidecar_share_the_run_network_and_only_the_viewer_is_published() {
+fn app_and_sidecar_share_the_run_network_and_nothing_is_published() {
     let f = Fixture::new();
     let mut docker = f.docker();
     let mut manifest = f.manifest();
     let network = docker
         .create_run_network(&mut manifest, "network-1")
         .unwrap();
-    let (image, server, seccomp, viewer) = f.inputs(true);
+    let (image, server, seccomp) = f.inputs();
     docker
         .start_browser(
             &mut manifest,
@@ -689,7 +658,6 @@ fn app_and_sidecar_share_the_run_network_and_only_the_viewer_is_published() {
                 identity: identity(),
                 server: &server,
                 seccomp: &seccomp,
-                viewer,
             },
         )
         .unwrap();
@@ -705,7 +673,7 @@ fn app_and_sidecar_share_the_run_network_and_only_the_viewer_is_published() {
     for args in &runs {
         assert_eq!(value(args, "--network"), [network.name()]);
     }
-    assert_eq!(value(&runs[0], "-p"), ["127.0.0.1::6080"]);
+    assert!(value(&runs[0], "-p").is_empty() && value(&runs[0], "--publish").is_empty());
     assert!(value(&runs[1], "-p").is_empty() && value(&runs[1], "--publish").is_empty());
     assert_eq!(value(&runs[1], "--network-alias"), [host]);
     assert_eq!(f.live(), 3);
@@ -884,4 +852,119 @@ fn a_shared_env_file_is_refused_before_any_container() {
     );
     assert!(result.is_err());
     assert_eq!(f.mutations(), ["network create"]);
+}
+
+fn gateway_script(f: &Fixture, bytes: &[u8]) -> PathBuf {
+    let path = f.server.with_file_name("gateway.mjs");
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+fn bundled_gateway() -> &'static [u8] {
+    pithos::browser::assets::FILES
+        .iter()
+        .find(|(name, _)| *name == "runtime/gateway.mjs")
+        .unwrap()
+        .1
+}
+fn start_gateway(
+    docker: &mut ManagedDocker,
+    manifest: &mut ResourceManifest,
+    script: &std::path::Path,
+) -> Result<u16, pithos::docker::OwnedProbeError> {
+    let network = docker.create_run_network(manifest, "network-1")?;
+    docker.start_gateway(
+        manifest,
+        "browser-1",
+        &network,
+        GatewayInputs {
+            image: &image(),
+            identity: identity(),
+            script,
+        },
+    )
+}
+
+#[test]
+fn gateway_is_locked_down_and_published_only_on_loopback() {
+    let f = Fixture::new();
+    let script = gateway_script(&f, bundled_gateway());
+    let mut docker = f.docker();
+    let mut manifest = f.manifest();
+    assert_eq!(
+        start_gateway(&mut docker, &mut manifest, &script).unwrap(),
+        49160
+    );
+    let args = f.run_args();
+    let value = |flag: &str| -> Vec<String> {
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    assert_eq!(value("-p"), ["127.0.0.1::8080"]);
+    assert_eq!(value("--entrypoint"), ["/usr/bin/node"]);
+    assert_eq!(value("--user"), [identity().docker_user()]);
+    assert_eq!(
+        &args[args.len() - 2..],
+        [image().as_str(), "/run/pithos-browser/gateway.mjs"]
+    );
+    for flag in [
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=64",
+        "--memory=128m",
+    ] {
+        assert!(args.iter().any(|a| a == flag), "{flag}");
+    }
+    for forbidden in [
+        "--privileged",
+        "docker.sock",
+        "/workspace",
+        "/home/pi",
+        "--cap-add",
+        "--network-alias",
+    ] {
+        assert!(!args.iter().any(|a| a.contains(forbidden)), "{forbidden}");
+    }
+    assert!(value("--mount")[0].ends_with("target=/run/pithos-browser/gateway.mjs,readonly"));
+    docker.reconcile_resources(&mut manifest).unwrap();
+    assert!(manifest.is_settled());
+    assert_eq!(f.live(), 0);
+    assert_eq!(f.mutations().last().map(String::as_str), Some("network rm"));
+}
+
+#[test]
+fn gateway_needs_the_bundled_script_and_a_loopback_port() {
+    let f = Fixture::new();
+    let script = gateway_script(&f, b"console.log('not ours')");
+    let mut docker = f.docker();
+    let mut manifest = f.manifest();
+    assert!(start_gateway(&mut docker, &mut manifest, &script).is_err());
+    assert!(!f.mutations().contains(&"run -d".to_string()));
+    docker.reconcile_resources(&mut manifest).unwrap();
+
+    let f = Fixture::new();
+    f.set("gateway-public");
+    let script = gateway_script(&f, bundled_gateway());
+    let mut docker = f.docker();
+    let mut manifest = f.manifest();
+    assert!(start_gateway(&mut docker, &mut manifest, &script).is_err());
+    docker.reconcile_resources(&mut manifest).unwrap();
+    assert!(manifest.is_settled());
+    assert_eq!(f.live(), 0);
+}
+
+#[test]
+fn tampered_gateway_is_quarantined_never_removed() {
+    let f = Fixture::new();
+    f.set("tampered-browser");
+    let script = gateway_script(&f, bundled_gateway());
+    let mut docker = f.docker();
+    let mut manifest = f.manifest();
+    assert!(start_gateway(&mut docker, &mut manifest, &script).is_err());
+    assert!(docker.reconcile_resources(&mut manifest).is_err());
+    assert!(!manifest.is_settled());
+    assert!(!f.mutations().contains(&"container rm".to_string()));
 }

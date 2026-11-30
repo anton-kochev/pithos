@@ -359,7 +359,7 @@ fn postgres_probe(pi: &str) -> String {
 }
 
 /// The .NET flow from inside Pi, plus a host-side check that no managed
-/// container publishes a port other than the sidecar's loopback viewer.
+/// container publishes any port.
 fn dotnet_probe(pi: &str) -> String {
     let mut result = exec_in(pi, &["node", "--input-type=module", "-e", DOTNET_UP]);
     let host = result
@@ -507,7 +507,7 @@ fn broker_child() {
     let inputs = HostInputs::prepare(HostGrant::workspace(), workspace, pithos)
         .unwrap()
         .with_browser(if browser || dotnet || pg_dotnet {
-            pithos::browser::BrowserSelection::Enabled(pithos::browser::BrowserMode::Interactive)
+            pithos::browser::BrowserSelection::Enabled(pithos::browser::BrowserMode::Headless)
         } else {
             pithos::browser::BrowserSelection::Disabled
         });
@@ -520,18 +520,6 @@ fn broker_child() {
             return;
         }
     };
-    let viewer = coordinator.browser_viewer().map(|(url, password)| {
-        let status = Command::new("curl")
-            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", url])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        format!(
-            "viewer {} {status} password-file {}",
-            url.starts_with("http://127.0.0.1:"),
-            password.exists()
-        )
-    });
     let probe: Arc<Mutex<Option<String>>> = Arc::default();
     let sink = probe.clone();
     std::thread::spawn(move || {
@@ -612,12 +600,7 @@ fn broker_child() {
     coordinator.request_shutdown(ShutdownReason::Requested);
     let settled = coordinator.run_until_terminal(Duration::from_millis(20));
     let _ = coordinator.close_signals();
-    let viewer = viewer.unwrap_or_else(|| "viewer none".into());
-    fs::write(
-        &result_path,
-        format!("{outcome}\n{viewer}\nsettled {settled:?}\n"),
-    )
-    .unwrap();
+    fs::write(&result_path, format!("{outcome}\nsettled {settled:?}\n")).unwrap();
 }
 
 fn run_child_in_pty(result: &Path, mode: &str) -> String {
@@ -727,10 +710,6 @@ fn docker_desktop_pi_drives_chromium_on_the_run_network() {
     eprintln!("{result}");
     assert!(result.contains("authorized 200"), "{result}");
     assert!(result.contains("hello from pi"), "{result}");
-    assert!(
-        result.contains("viewer true 200 password-file true"),
-        "{result}"
-    );
     assert!(result.contains("settled Complete"), "{result}");
     assert!(managed_containers().is_empty(), "container left behind");
     assert!(managed_networks().is_empty(), "network left behind");
@@ -849,7 +828,7 @@ fn running_pi() -> Option<String> {
 
 #[test]
 #[ignore = "requires Docker Desktop and PITHOS_BROKER_DOCKER_TEST=1"]
-fn docker_desktop_cli_workspace_run_shows_viewer_and_settles_when_pi_quits() {
+fn docker_desktop_cli_workspace_run_shows_browser_and_settles_when_pi_quits() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::Write;
     assert!(
@@ -930,8 +909,8 @@ fn docker_desktop_cli_workspace_run_shows_viewer_and_settles_when_pi_quits() {
         "extension load error"
     );
     assert!(
-        text.contains("» browser: viewer: http://127.0.0.1:"),
-        "no viewer line:\n{tail}"
+        text.contains("» browser: headless Chromium ready"),
+        "no browser line:\n{tail}"
     );
     // Every startup step is announced before it runs, so a slow start
     // (an image build, home checks) never looks like a hang.
@@ -1007,21 +986,14 @@ fn docker_desktop_pi_builds_a_dotnet_app_and_chromium_browses_it() {
     ] {
         assert!(result.contains(expected), "missing {expected:?}\n{result}");
     }
-    // Only the sidecar publishes, and only its loopback viewer.
+    // Nothing publishes a port, the sidecar included.
     let ports: Vec<&str> = result.lines().filter(|l| l.starts_with("ports ")).collect();
     assert!(
         ports.iter().any(|l| l.starts_with("ports app-")),
         "{result}"
     );
     for line in &ports {
-        if line.starts_with("ports app-") || line.starts_with("ports runtime-pi") {
-            assert!(line.ends_with("{}") || line.ends_with("null"), "{line}");
-        } else {
-            assert!(
-                !line.contains("0.0.0.0") && !line.contains("\"HostIp\":\"\""),
-                "{line}"
-            );
-        }
+        assert!(line.ends_with("{}") || line.ends_with("null"), "{line}");
     }
     assert!(managed_containers().is_empty(), "container left behind");
     assert!(managed_networks().is_empty(), "network left behind");

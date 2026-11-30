@@ -1,7 +1,7 @@
 //! Private per-run files for the Chromium sidecar and Pi's browser client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use crate::browser::{BrowserMode, viewer};
+use crate::browser::{BrowserMode, command};
 use std::{
     fs,
     io::{self, Write},
@@ -13,7 +13,6 @@ use std::{
 /// bound into containers, so remove them only after those are gone.
 pub struct BrowserFiles {
     root: PathBuf,
-    password: bool,
 }
 impl std::fmt::Debug for BrowserFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -63,10 +62,7 @@ impl BrowserFiles {
         }
         let root = run_directory.join("browser");
         private_dir(&root)?;
-        let mut files = Self {
-            root,
-            password: mode == BrowserMode::Interactive,
-        };
+        let mut files = Self { root };
         if let Err(error) = files.write(mode) {
             let _ = files.cleanup();
             return Err(error);
@@ -75,17 +71,17 @@ impl BrowserFiles {
     }
 
     fn write(&self, mode: BrowserMode) -> io::Result<()> {
+        self.write_skills()?;
+        if mode == BrowserMode::Host {
+            // The client file follows once the bridge is listening.
+            return private_file(&self.gateway(), bundled("runtime/gateway.mjs")?);
+        }
         let capability = random_hex(32)?;
-        let mut server = serde_json::json!({
+        let server = serde_json::json!({
             "mode": mode.as_str(),
             "runId": random_hex(16)?,
             "capability": capability,
         });
-        if self.password {
-            let password = random_hex(32)?;
-            server["password"] = password.clone().into();
-            private_file(&self.root.join("viewer-password"), password.as_bytes())?;
-        }
         private_file(&self.server(), server.to_string().as_bytes())?;
         private_file(
             &self.client(),
@@ -93,7 +89,10 @@ impl BrowserFiles {
                 .to_string()
                 .as_bytes(),
         )?;
-        private_file(&self.seccomp(), bundled("runtime/seccomp.json")?)?;
+        private_file(&self.seccomp(), bundled("runtime/seccomp.json")?)
+    }
+
+    fn write_skills(&self) -> io::Result<()> {
         private_dir(&self.skills())?;
         private_dir(&self.skills().join("browser-automation"))?;
         private_file(
@@ -101,8 +100,8 @@ impl BrowserFiles {
             bundled("skills/browser-automation/SKILL.md")?,
         )?;
         private_file(
-            &self.skills().join("viewer.mjs"),
-            bundled(viewer::EXTENSION_ASSET)?,
+            &self.skills().join("browser-command.mjs"),
+            bundled(command::EXTENSION_ASSET)?,
         )
     }
 
@@ -118,23 +117,26 @@ impl BrowserFiles {
     pub fn skills(&self) -> PathBuf {
         self.root.join("skills")
     }
-    /// The interactive viewer password, if any.
-    pub fn password(&self) -> Option<PathBuf> {
-        self.password.then(|| self.root.join("viewer-password"))
+    /// Host mode: the private copy of the bundled gateway script.
+    pub fn gateway(&self) -> PathBuf {
+        self.root.join("gateway.mjs")
     }
-
-    /// Publish display metadata after viewer resolution, before Pi starts.
-    pub fn write_viewer_metadata(&self, url: Option<&str>) -> io::Result<()> {
-        // A missing interactive URL is a startup error, not a headless run.
-        if self.password != url.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "browser mode and resolved viewer URL do not match",
-            ));
-        }
-        let password = self.password();
-        let bytes = viewer::metadata(url.zip(password.as_deref()))?;
-        private_file(&self.skills().join(viewer::METADATA_FILE), &bytes)
+    /// Host mode: where the host Chrome writes its own diagnostics.
+    pub fn chrome_log(&self) -> PathBuf {
+        self.root.join("chrome.log")
+    }
+    /// Host mode: Pi's connection to this run's bridge, written once.
+    pub fn write_host_client(&self, client: &serde_json::Value) -> io::Result<()> {
+        private_file(&self.client(), client.to_string().as_bytes())
+    }
+    /// Publish `/browser` display metadata once the browser is up, before Pi starts.
+    pub fn write_command_metadata(
+        &self,
+        mode: BrowserMode,
+        profile: Option<&Path>,
+    ) -> io::Result<()> {
+        let bytes = command::metadata(mode, profile)?;
+        private_file(&self.skills().join(command::METADATA_FILE), &bytes)
     }
 
     /// Remove every file this owner wrote; absent is success.

@@ -24,7 +24,7 @@ fn legacy_child() {
         Some(
             pithos::browser::BrowserRun::start(
                 pithos::browser::BrowserMode::Headless,
-                "browser-image",
+                Some("browser-image"),
                 "dev-image",
             )
             .unwrap(),

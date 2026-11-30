@@ -38,7 +38,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
        'state':{'Status':'running','Running':True,'ExitCode':0,'Error':'','OOMKilled':False,'Dead':False,'Health':{'Status':'healthy'}}}
     (root/'browser-container.json').write_text(json.dumps(c))
     if mode('viewer-write-file') or mode('viewer-write-symlink'):
-        target=root/'credential/browser/skills/viewer.json'
+        target=root/'credential/browser/skills/browser.json'
         if mode('viewer-write-file'): target.write_text('do not adopt')
         else: target.symlink_to(root/'metadata-canary')
     print(c['id'])
@@ -46,10 +46,8 @@ elif a[:2]==['container','ls'] and (root/'browser-container.json').exists() and 
     emit('b'*64)
 elif a[:2]==['container','inspect'] and a[-1]=='b'*64:
     c=json.loads((root/'browser-container.json').read_text())
-    if 'NetworkSettings.Ports' in a[3]:
-        emit({'id':c['id'],'ports':{'6080/tcp':[{'HostIp':'127.0.0.1','HostPort':(root/'viewer-port').read_text()}]} if c['host']['PortBindings'] else {}})
-    else: emit(c)
+    emit(c)
 elif a[:2]==['container','rm'] and a[-1]=='b'*64:
-    assert (root/'credential/browser/skills/viewer.mjs').exists(), 'files must outlive browser'
+    assert (root/'credential/browser/skills/browser-command.mjs').exists(), 'files must outlive browser'
     assert a==['container','rm','--force','b'*64]
     (root/'browser-container.json').unlink()

@@ -1,7 +1,6 @@
 const hex = (value,length) => typeof value === 'string' && value.length === length && !/[^a-f0-9]/.test(value);
 export function validateSettings(value) {
-  const keys = ['mode','runId','capability',...(value?.mode === 'interactive' ? ['password'] : [])];
-  if (!value || Object.keys(value).sort().join() !== keys.sort().join() || !['interactive','headless'].includes(value.mode) || !hex(value.runId,32) || !hex(value.capability,64) || (value.mode === 'interactive' && !hex(value.password,64))) throw new Error('Invalid runtime configuration');
+  if (!value || Object.keys(value).sort().join() !== 'capability,mode,runId' || value.mode !== 'headless' || !hex(value.runId,32) || !hex(value.capability,64)) throw new Error('Invalid runtime configuration');
   return value;
 }
 export function sandboxEvidence(diagnostics) {
@@ -30,6 +29,6 @@ export function sandboxVerified(diagnostics) {
 // origin its configuration already names. 127.0.0.1 is still this sidecar.
 // The browser does not announce automation (no --enable-automation,
 // navigator.webdriver false): sign-in pages such as Google's refuse one that does.
-export function launchOptions(mode) {
-  return { host:'127.0.0.1', port:0, wsPath:'pithos-private-rpc', channel:'chromium', headless:mode === 'headless', chromiumSandbox:true, timeout:20000, ignoreDefaultArgs:['--disable-dev-shm-usage','--enable-automation'], args:['--host-resolver-rules=MAP localhost pithos-app','--disable-blink-features=AutomationControlled'] };
+export function launchOptions() {
+  return { host:'127.0.0.1', port:0, wsPath:'pithos-private-rpc', channel:'chromium', headless:true, chromiumSandbox:true, timeout:20000, ignoreDefaultArgs:['--disable-dev-shm-usage','--enable-automation'], args:['--host-resolver-rules=MAP localhost pithos-app','--disable-blink-features=AutomationControlled'] };
 }

@@ -1,7 +1,7 @@
 import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 
-const METADATA = new URL('./viewer.json', import.meta.url);
+const METADATA = new URL('./browser.json', import.meta.url);
 const MAX_BYTES = 64 * 1024;
 
 async function readMetadata(file) {
@@ -25,21 +25,14 @@ async function readMetadata(file) {
   }
 }
 
-function validViewerUrl(url) {
-  // Match the wire form, not URL-normalized aliases, credentials or default ports.
-  const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/$/.exec(url);
-  return match !== null && match[0] === url && Number(match[1]) <= 65535;
-}
-
 function validate(metadata) {
-  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata) || metadata.version !== 1) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata) || metadata.version !== 2) {
     throw new Error('invalid metadata');
   }
-  const fields = metadata.mode === 'headless' ? 'mode,version' : 'mode,passwordPath,url,version';
+  const fields = metadata.mode === 'host' ? 'mode,profile,version' : 'mode,version';
   if (Object.keys(metadata).sort().join() !== fields
-    || !['headless', 'interactive'].includes(metadata.mode)
-    || (metadata.mode === 'interactive' && (typeof metadata.url !== 'string' || !validViewerUrl(metadata.url)
-      || typeof metadata.passwordPath !== 'string' || !isAbsolute(metadata.passwordPath)))) {
+    || !['headless', 'host'].includes(metadata.mode)
+    || (metadata.mode === 'host' && (typeof metadata.profile !== 'string' || !isAbsolute(metadata.profile)))) {
     throw new Error('invalid metadata');
   }
   return metadata;
@@ -55,7 +48,7 @@ function displayPath(value) {
 export function createExtension({ metadataPath = METADATA } = {}) {
   return function register(pi) {
     pi.registerCommand('browser', {
-      description: 'Show this run\'s browser viewer URL and host password-file path',
+      description: 'Show which browser this run gives Pi',
       async handler(args, ctx) {
         if (!ctx.hasUI) return;
         if (args.trim()) {
@@ -66,14 +59,14 @@ export function createExtension({ metadataPath = METADATA } = {}) {
         try {
           metadata = await readMetadata(metadataPath);
         } catch {
-          ctx.ui.notify('Browser viewer information is unavailable for this run.', 'error');
+          ctx.ui.notify('Browser information is unavailable for this run.', 'error');
           return;
         }
         if (metadata.mode === 'headless') {
-          ctx.ui.notify('This headless run has no browser viewer. Restart with pithos --browser for a viewer.', 'info');
+          ctx.ui.notify('This run gives Pi headless Chromium in a sandboxed container; there is no window to watch.\nRestart with pithos --browser=host to have Pi drive a Chrome window on this Mac.', 'info');
           return;
         }
-        ctx.ui.notify(`Browser viewer: ${metadata.url}\nHost password file: ${displayPath(metadata.passwordPath)}\nDo not share the password.`, 'info');
+        ctx.ui.notify(`Pi drives a separate Chrome window on this Mac.\nProfile: ${displayPath(metadata.profile)}\nSign-ins there persist across runs; your everyday Chrome is untouched.`, 'info');
       },
     });
   };

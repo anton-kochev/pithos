@@ -23,8 +23,10 @@ mod app;
 mod postgres;
 pub use postgres::PostgresInputs;
 mod browser;
+mod gateway;
 pub use app::{AppInputs, AppLogs, AppState};
 pub use browser::{BrowserInputs, RunNetwork};
+pub use gateway::GatewayInputs;
 
 /// Host-selected inputs for the fixed managed Pi container, never HTTP input.
 /// The caller holds its HomeLease until local and daemon ownership settle.
@@ -250,6 +252,7 @@ fn mount_arg(operation: &ProbeKind) -> Result<Option<String>, ProbeError> {
         ProbeKind::Pi { .. }
         | ProbeKind::Network
         | ProbeKind::Browser { .. }
+        | ProbeKind::BrowserGateway { .. }
         | ProbeKind::App { .. }
         | ProbeKind::Postgres { .. } => Err(ProbeError::Indeterminate),
         ProbeKind::Credential { source } => {
@@ -326,6 +329,9 @@ fn mounts_match(r: &Resource, actual: &Value, configured: &Value) -> bool {
             vec![bind(server_source, browser::SERVER_TARGET, true)]
         }
         ProbeKind::Network => return false,
+        ProbeKind::BrowserGateway { script_source, .. } => {
+            vec![bind(script_source, gateway::SCRIPT_TARGET, true)]
+        }
         ProbeKind::App { .. } => {
             return null_or_empty_array(actual) && null_or_empty_array(configured);
         }
@@ -1472,6 +1478,9 @@ impl ManagedDocker {
     ) -> Result<Option<i64>, ProbeError> {
         if matches!(r.spec.operation, ProbeKind::Browser { .. }) {
             return self.inspect_browser(r, id, budget).map(|(exit, _)| exit);
+        }
+        if matches!(r.spec.operation, ProbeKind::BrowserGateway { .. }) {
+            return self.inspect_gateway(r, id, budget);
         }
         if matches!(r.spec.operation, ProbeKind::App { .. }) {
             return self.inspect_app(r, id, budget).map(|state| state.exit_code);

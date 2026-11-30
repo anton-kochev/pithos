@@ -45,9 +45,9 @@ const NETWORK_REQUEST: &str = "runtime-network-v1";
 const BROWSER_REQUEST: &str = "runtime-browser-v1";
 const POSTGRES_REQUEST: &str = "runtime-postgres-v1";
 
-/// The host-built Chromium sidecar image and the configured mode.
+/// The configured mode and, for headless, the host-built Chromium image.
 pub struct RuntimeBrowser {
-    pub image: ImmutableImageId,
+    pub image: Option<ImmutableImageId>,
     pub mode: BrowserMode,
 }
 
@@ -182,8 +182,6 @@ pub enum AdmissionStep {
     BrowserFiles,
     #[error("browser start")]
     Browser,
-    #[error("browser viewer setup")]
-    BrowserViewer,
     #[error("app tools setup")]
     Extension,
     #[error("extensions list setup")]
@@ -279,7 +277,8 @@ pub struct BrokerRuntime {
     pi_env_cleaned: bool,
     web_config: Option<WebConfig>,
     web_search: Option<WebSession>,
-    viewer: Option<String>,
+    /// Host mode's Chrome and bridge, closed before cleanup reconciles.
+    host_browser: Option<crate::browser::host::HostBrowser>,
     lease: Option<HomeLease>,
     home_debt_cleared: usize,
     child: Option<InteractiveChild>,
@@ -453,7 +452,7 @@ impl BrokerRuntime {
             pi_env_cleaned: true,
             web_config: None,
             web_search: None,
-            viewer: None,
+            host_browser: None,
             home_debt_cleared,
             lease: Some(lease),
             child: Some(child),
@@ -661,32 +660,39 @@ impl BrokerRuntime {
                     BrowserFiles::create(&self.setup.run_directory, browser.mode)
                         .map_err(io_failed(AdmissionStep::BrowserFiles))?,
                 );
-                let interactive = browser.mode == BrowserMode::Interactive;
                 progress(StartStep::Browser);
-                docker
-                    .start_browser(
-                        manifest,
-                        BROWSER_REQUEST,
-                        network,
-                        BrowserInputs {
-                            image: &browser.image,
-                            identity: self.setup.identity,
-                            server: &files.server(),
-                            seccomp: &files.seccomp(),
-                            viewer: interactive,
-                        },
-                    )
-                    .map_err(failed(AdmissionStep::Browser))?;
-                if interactive {
-                    self.viewer = Some(
+                match (browser.mode, &browser.image) {
+                    (BrowserMode::Headless, Some(image)) => {
                         docker
-                            .browser_viewer(manifest, BROWSER_REQUEST)
-                            .map_err(failed(AdmissionStep::BrowserViewer))?,
-                    );
+                            .start_browser(
+                                manifest,
+                                BROWSER_REQUEST,
+                                network,
+                                BrowserInputs {
+                                    image,
+                                    identity: self.setup.identity,
+                                    server: &files.server(),
+                                    seccomp: &files.seccomp(),
+                                },
+                            )
+                            .map_err(failed(AdmissionStep::Browser))?;
+                        files
+                            .write_command_metadata(browser.mode, None)
+                            .map_err(io_failed(AdmissionStep::BrowserFiles))?;
+                    }
+                    (BrowserMode::Host, None) => {
+                        let host = Self::start_host_browser(
+                            docker,
+                            manifest,
+                            network,
+                            files,
+                            &self.setup.image,
+                            self.setup.identity,
+                        )?;
+                        self.host_browser = Some(host);
+                    }
+                    _ => return Err(RuntimeError::State),
                 }
-                files
-                    .write_viewer_metadata(self.viewer.as_deref())
-                    .map_err(io_failed(AdmissionStep::BrowserFiles))?;
             }
             // The workspace grant gives Pi the broker's app tools.
             let mut command = self.setup.command.clone();
@@ -709,7 +715,7 @@ impl BrokerRuntime {
             if self.browser_files.is_some() {
                 command.extend([
                     "--extension".to_owned(),
-                    crate::browser::viewer::BROKER_EXTENSION.to_owned(),
+                    crate::browser::command::BROKER_EXTENSION.to_owned(),
                 ]);
             }
             if let Some(manifest) = &self.setup.extensions {
@@ -760,10 +766,62 @@ impl BrokerRuntime {
             }
             Err(error) => {
                 drop(self.web_search.take());
+                drop(self.host_browser.take());
                 self.phase = RuntimePhase::RecoveryRequired;
                 Err(error)
             }
         }
+    }
+
+    /// Host mode: the run gateway, then the host Chrome proxied through it,
+    /// then Pi's connection file and `/browser` metadata.
+    fn start_host_browser(
+        docker: &mut ManagedDocker,
+        manifest: &mut ResourceManifest,
+        network: &RunNetwork,
+        files: &BrowserFiles,
+        image: &ImmutableImageId,
+        identity: HostIdentity,
+    ) -> Result<crate::browser::host::HostBrowser, RuntimeError> {
+        if !cfg!(target_os = "macos") {
+            return Err(failed(AdmissionStep::Browser)(
+                "--browser=host requires macOS with Docker Desktop",
+            ));
+        }
+        let port = docker
+            .start_gateway(
+                manifest,
+                BROWSER_REQUEST,
+                network,
+                crate::docker::GatewayInputs {
+                    image,
+                    identity,
+                    script: &files.gateway(),
+                },
+            )
+            .map_err(failed(AdmissionStep::Browser))?;
+        #[cfg(target_os = "macos")]
+        crate::browser::wait_for_gateway(port).map_err(failed(AdmissionStep::Browser))?;
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                failed(AdmissionStep::Browser)("HOME is required for the host browser")
+            })?;
+        let host = crate::browser::host::HostBrowser::start(
+            &home,
+            &home.join(crate::browser::HOST_STATE_DIR),
+            port,
+            files.chrome_log(),
+        )
+        .map_err(failed(AdmissionStep::Browser))?;
+        files
+            .write_host_client(&host.client_config())
+            .map_err(io_failed(AdmissionStep::BrowserFiles))?;
+        files
+            .write_command_metadata(BrowserMode::Host, Some(host.profile()))
+            .map_err(io_failed(AdmissionStep::BrowserFiles))?;
+        Ok(host)
     }
 
     /// One fair loop turn: accept at most one connection, poll every active
@@ -968,6 +1026,8 @@ impl BrokerRuntime {
     fn poll_cleanup_inner(&mut self, explicit_retry: bool) -> RuntimePoll {
         drop(self.endpoint.take());
         drop(self.web_search.take());
+        // Close the host Chrome before its gateway and files go.
+        drop(self.host_browser.take());
         self.connections.clear();
         if self.phase != RuntimePhase::RecoveryRequired {
             self.phase = RuntimePhase::Stopping;
@@ -1153,15 +1213,9 @@ impl BrokerRuntime {
         }
     }
 
-    /// Interactive browser runs: the loopback viewer URL and password file.
     /// How many dead runs' home markers this run cleared at start.
     pub fn home_debt_cleared(&self) -> usize {
         self.home_debt_cleared
-    }
-
-    pub fn browser_viewer(&self) -> Option<(&str, PathBuf)> {
-        let viewer = self.viewer.as_deref()?;
-        Some((viewer, self.browser_files.as_ref()?.password()?))
     }
 
     pub fn local_addr(&self) -> SocketAddr {

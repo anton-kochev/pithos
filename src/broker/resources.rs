@@ -84,7 +84,15 @@ pub(crate) enum ProbeKind {
     Browser {
         network: String,
         server_source: String,
+        /// Always false for new runs. True only in journals written by releases
+        /// with the interactive viewer; kept so their sidecars can be cleaned up.
         viewer: bool,
+    },
+    /// Host mode's gateway on the run network: the Pi image's Node runs the
+    /// bundled script, published on Mac loopback for the host Chrome only.
+    BrowserGateway {
+        network: String,
+        script_source: String,
     },
     Pi {
         home_volume: String,
@@ -144,6 +152,10 @@ impl ProbeKind {
                 server_source,
                 ..
             } => probe_name(network) && absolute_path(server_source),
+            Self::BrowserGateway {
+                network,
+                script_source,
+            } => probe_name(network) && absolute_path(script_source),
             Self::Postgres {
                 network,
                 database,
@@ -219,6 +231,7 @@ pub(crate) fn is_service(operation: &ProbeKind) -> bool {
         operation,
         ProbeKind::Network
             | ProbeKind::Browser { .. }
+            | ProbeKind::BrowserGateway { .. }
             | ProbeKind::App { .. }
             | ProbeKind::Postgres { .. }
     )

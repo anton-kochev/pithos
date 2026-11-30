@@ -311,12 +311,18 @@ fn select_browser(flag: &str, current: BrowserSelection) -> Result<BrowserSelect
         return Err("select --browser only once per invocation");
     }
     let mode = match flag {
-        "--browser" | "--browser=interactive" => BrowserMode::Interactive,
-        "--browser=headless" => BrowserMode::Headless,
-        _ => {
+        "--browser" | "--browser=headless" => BrowserMode::Headless,
+        "--browser=host" if cfg!(target_os = "macos") => BrowserMode::Host,
+        "--browser=host" => {
+            return Err("--browser=host requires macOS with Docker Desktop");
+        }
+        "--browser=interactive" => {
             return Err(
-                "--browser accepts only --browser, --browser=interactive or --browser=headless",
+                "--browser=interactive was removed; use --browser=host to watch Pi drive a Chrome window on this Mac, or --browser for headless",
             );
+        }
+        _ => {
+            return Err("--browser accepts only --browser, --browser=headless or --browser=host");
         }
     };
     Ok(BrowserSelection::Enabled(mode))
@@ -455,21 +461,12 @@ fn run_broker(grant: HostGrant, browser: BrowserSelection, style: Style) -> Exit
             return code;
         }
     };
-    if let Some((url, password)) = coordinator.browser_viewer() {
+    if let Some(mode) = browser.mode() {
+        narrate(style, "» browser:", &browser_ready_message(mode));
         narrate(
             style,
             "» browser:",
-            &format!(
-                "viewer: {url} (enter the password from host file {}; do not share it in chat)",
-                password.display()
-            ),
-        );
-    }
-    if browser.mode().is_some() {
-        narrate(
-            style,
-            "» browser:",
-            "in Pi, use /browser to show this run's viewer information again",
+            "in Pi, use /browser to see which browser this run gives Pi",
         );
     }
     let settled = coordinator.run_until_terminal(Duration::from_millis(20));
@@ -816,6 +813,16 @@ fn resolve_build_action(mode: RunMode, cached: Option<&str>) -> BuildAction<'_> 
     }
 }
 
+fn browser_ready_message(mode: BrowserMode) -> String {
+    match mode {
+        BrowserMode::Headless => "headless Chromium ready in a sandboxed container".into(),
+        BrowserMode::Host => format!(
+            "Pi drives a separate Chrome window on this Mac (profile {}); your everyday Chrome is untouched",
+            pithos::browser::host_profile_display()
+        ),
+    }
+}
+
 /// Narration body for the `--no-build` + cache-miss abort. Pure so the
 /// wording is lockable in a unit test without reaching through `ensure_image`.
 fn browser_build_command(browser: BrowserSelection) -> String {
@@ -855,7 +862,7 @@ fn effective_command(target: &RunTarget, browser: BrowserSelection) -> Vec<Strin
             // must not turn our option into prompt text. Materialize even bare Pi.
             let mut tail = vec![
                 "--extension".to_owned(),
-                pithos::browser::viewer::LEGACY_EXTENSION.to_owned(),
+                pithos::browser::command::LEGACY_EXTENSION.to_owned(),
             ];
             tail.extend_from_slice(args);
             pi_argv(&tail)
@@ -887,14 +894,14 @@ fn help_text() -> String {
            version        Print the pithos version\n\
          \n\
          Options:\n  \
-           run:    --rebuild, --no-build, --tmux, --browser[=interactive|headless], --pi <args...>, -- <cmd...>\n  \
+           run:    --rebuild, --no-build, --tmux, --browser[=headless|host], --pi <args...>, -- <cmd...>\n  \
                    --broker=status     Managed Pi with a read-only broker status endpoint\n    \
                    --broker=workspace  Managed Pi that can also build, run and stop project apps\n    \
                      Both launch only Pi: no --tmux, --rebuild, --no-build or arguments.\n  \
-           build:  --rebuild, --browser[=interactive|headless]\n  \
-                   Browser is invocation-scoped and default-disabled. --browser selects interactive;\n  \
-                   --browser=interactive or --browser=headless select the runtime mode.\n  \
-                   Build prepares client/sidecar images only; it starts no viewer or services.\n  \
+           build:  --rebuild, --browser[=headless|host]\n  \
+                   Browser is invocation-scoped and default-disabled. --browser selects headless\n  \
+                   (sandboxed Chromium); --browser=host drives a dedicated Chrome on this Mac.\n  \
+                   Build prepares client/sidecar images only; it starts no browser or services.\n  \
                    info assesses the browser-disabled image; it accepts no browser flags.\n\
          \n\
          Pi arguments:\n  \
@@ -1297,7 +1304,7 @@ fn prepare_browser_image(
     mode: RunMode,
     style: Style,
 ) -> Result<Option<String>, ExitCode> {
-    if browser.mode().is_none() {
+    if !browser.mode().is_some_and(BrowserMode::uses_sidecar_image) {
         return Ok(None);
     }
     pithos::browser::ensure_image(mode == RunMode::NoBuild, mode == RunMode::Rebuild, style)
@@ -1356,45 +1363,31 @@ fn run_run(
         Ok(image) => image,
         Err(code) => return code,
     };
-    let browser_run = if let Some(image) = browser_image {
-        match pithos::browser::BrowserRun::start(
-            inputs.browser.mode().expect("selected browser image"),
-            &image,
-            &ensured.tag,
-        ) {
-            Ok(run) => {
-                if let Some(url) = run.viewer_url() {
-                    narrate(
-                        style,
-                        "» browser:",
-                        &format!(
-                            "viewer: {url} (enter the password from host file {}; do not share it in chat)",
-                            run.password_path().display()
-                        ),
-                    );
-                } else {
-                    narrate(
-                        style,
-                        "» browser:",
-                        "true headless Chromium ready; no viewer",
-                    );
+    let browser_run = match inputs.browser.mode() {
+        Some(browser_mode) => {
+            match pithos::browser::BrowserRun::start(
+                browser_mode,
+                browser_image.as_deref(),
+                &ensured.tag,
+            ) {
+                Ok(run) => {
+                    narrate(style, "» browser:", &browser_ready_message(browser_mode));
+                    if matches!(target, RunTarget::Pi(_)) {
+                        narrate(
+                            style,
+                            "» browser:",
+                            "in Pi, use /browser to see which browser this run gives Pi",
+                        );
+                    }
+                    Some(run)
                 }
-                if matches!(target, RunTarget::Pi(_)) {
-                    narrate(
-                        style,
-                        "» browser:",
-                        "in Pi, use /browser to show this run's viewer information again",
-                    );
+                Err(e) => {
+                    narrate(style, "» ERROR:", &e.to_string());
+                    return ExitCode::from(1);
                 }
-                Some(run)
-            }
-            Err(e) => {
-                narrate(style, "» ERROR:", &e.to_string());
-                return ExitCode::from(1);
             }
         }
-    } else {
-        None
+        None => None,
     };
     let cwd = inputs.cwd;
     let session_root = match pithos::config::session_storage(inputs.yaml).expect("validated config")
@@ -1987,10 +1980,10 @@ mod tests {
             );
         }
         assert!(
-            matches!(Subcommand::parse_run(&args(&["--browser", "headless"])), Subcommand::Run { browser: BrowserSelection::Enabled(BrowserMode::Interactive), target: RunTarget::Command(cmd), .. } if cmd == args(&["headless"]))
+            matches!(Subcommand::parse_run(&args(&["--browser", "headless"])), Subcommand::Run { browser: BrowserSelection::Enabled(BrowserMode::Headless), target: RunTarget::Command(cmd), .. } if cmd == args(&["headless"]))
         );
         assert!(
-            matches!(Subcommand::parse_run(&args(&["--browser", "--pi", "--browser=headless"])), Subcommand::Run { browser: BrowserSelection::Enabled(BrowserMode::Interactive), target: RunTarget::Pi(tail), .. } if tail == args(&["--browser=headless"]))
+            matches!(Subcommand::parse_run(&args(&["--browser", "--pi", "--browser=headless"])), Subcommand::Run { browser: BrowserSelection::Enabled(BrowserMode::Headless), target: RunTarget::Pi(tail), .. } if tail == args(&["--browser=headless"]))
         );
         for grant in ["--broker=status", "--broker=workspace"] {
             for argv in [
@@ -2024,7 +2017,7 @@ mod tests {
             ])),
             Subcommand::Build {
                 rebuild: true,
-                browser: BrowserSelection::Enabled(BrowserMode::Interactive)
+                browser: BrowserSelection::Enabled(BrowserMode::Headless)
             }
         ));
         assert!(matches!(
@@ -2042,6 +2035,7 @@ mod tests {
             "--browser=",
             "--browser=false",
             "--browser=INTERACTIVE",
+            "--browser=HOST",
             "--browser=secret-canary",
         ] {
             for prefix in [
@@ -2058,7 +2052,7 @@ mod tests {
                 else {
                     panic!("accepted {argv:?}")
                 };
-                assert!(value.contains("interactive") && value.contains("headless"));
+                assert!(value.contains("headless") && value.contains("host"));
                 assert!(!value.contains("secret-canary"));
             }
         }
@@ -2066,8 +2060,8 @@ mod tests {
 
     #[test]
     fn browser_cli_rejects_every_second_owned_selection() {
-        for first in ["--browser", "--browser=interactive", "--browser=headless"] {
-            for second in ["--browser", "--browser=interactive", "--browser=headless"] {
+        for first in ["--browser", "--browser=headless", "--browser=host"] {
+            for second in ["--browser", "--browser=headless", "--browser=host"] {
                 for prefix in [
                     vec!["pithos"],
                     vec!["pithos", "run"],
@@ -2093,11 +2087,14 @@ mod tests {
     #[test]
     fn browser_cli_spellings_select_invocation_mode() {
         use pithos::browser::{BrowserMode, BrowserSelection};
-        for (flag, mode) in [
-            ("--browser", BrowserMode::Interactive),
-            ("--browser=interactive", BrowserMode::Interactive),
+        let mut spellings = vec![
+            ("--browser", BrowserMode::Headless),
             ("--browser=headless", BrowserMode::Headless),
-        ] {
+        ];
+        if cfg!(target_os = "macos") {
+            spellings.push(("--browser=host", BrowserMode::Host));
+        }
+        for (flag, mode) in spellings {
             for prefix in [
                 vec!["pithos"],
                 vec!["pithos", "run"],
@@ -2111,6 +2108,34 @@ mod tests {
                     }
                     other => panic!("browser selection rejected: {other:?}"),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_cli_explains_removed_interactive_mode_and_host_platform() {
+        for prefix in [
+            vec!["pithos"],
+            vec!["pithos", "run"],
+            vec!["pithos", "build"],
+        ] {
+            let mut argv = args(&prefix);
+            argv.push("--browser=interactive".into());
+            let Subcommand::Reject {
+                kind: RejectKind::Usage,
+                value,
+            } = Subcommand::from_args(&argv)
+            else {
+                panic!("accepted {argv:?}")
+            };
+            assert!(value.contains("removed") && value.contains("--browser=host"));
+            if !cfg!(target_os = "macos") {
+                let mut argv = args(&prefix);
+                argv.push("--browser=host".into());
+                assert!(matches!(
+                    Subcommand::from_args(&argv),
+                    Subcommand::Reject { kind: RejectKind::Usage, value } if value.contains("macOS")
+                ));
             }
         }
     }
@@ -2676,7 +2701,7 @@ mod tests {
 
     #[test]
     fn browser_pi_command_loads_extension_before_opaque_tail_and_tmux() {
-        for mode in [BrowserMode::Interactive, BrowserMode::Headless] {
+        for mode in [BrowserMode::Headless, BrowserMode::Host] {
             for tail in [
                 args(&[]),
                 args(&["--continue", "--no-extensions", "--no-skills"]),
@@ -2690,7 +2715,7 @@ mod tests {
                     .collect();
                 expected.extend(args(&[
                     "--extension",
-                    pithos::browser::viewer::LEGACY_EXTENSION,
+                    pithos::browser::command::LEGACY_EXTENSION,
                 ]));
                 expected.extend(tail);
                 assert_eq!(command, expected);
@@ -2704,7 +2729,7 @@ mod tests {
     fn browser_does_not_change_explicit_container_commands() {
         let target = RunTarget::Command(args(&["bash", "-lc", "echo hi"]));
         assert_eq!(
-            effective_command(&target, BrowserSelection::Enabled(BrowserMode::Interactive)),
+            effective_command(&target, BrowserSelection::Enabled(BrowserMode::Host)),
             args(&["bash", "-lc", "echo hi"])
         );
     }

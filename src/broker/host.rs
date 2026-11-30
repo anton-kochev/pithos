@@ -410,14 +410,23 @@ impl ValidatedHostInputs {
                 return Err(HostFailure::prelease(error, signals, docker));
             }
         };
-        let browser = if let Some(mode) = self.browser.mode() {
+        let browser = if let Some(mode) = self
+            .browser
+            .mode()
+            .filter(|mode| !mode.uses_sidecar_image())
+        {
+            Some(RuntimeBrowser { image: None, mode })
+        } else if let Some(mode) = self.browser.mode() {
             progress(StartStep::BrowserImage);
             match docker.ensure_browser_image(
                 self.identity,
                 &self.input.workspace,
                 &self.input.stage_root,
             ) {
-                Ok(image) => Some(RuntimeBrowser { image, mode }),
+                Ok(image) => Some(RuntimeBrowser {
+                    image: Some(image),
+                    mode,
+                }),
                 Err(error) => {
                     let error = HostError::Image(ImageKind::Browser, error);
                     return Err(HostFailure::prelease(error, signals, docker));
@@ -596,10 +605,6 @@ impl HostCoordinator {
     }
     pub fn run_until_terminal(&mut self, interval: Duration) -> RuntimePoll {
         self.runtime.run_until_terminal(interval)
-    }
-    /// Interactive browser runs: the loopback viewer URL and password file.
-    pub fn browser_viewer(&self) -> Option<(&str, PathBuf)> {
-        self.runtime.browser_viewer()
     }
     /// Only a completely reconciled run has a publishable exit code.
     pub fn terminal_exit_code(&self) -> Option<u8> {

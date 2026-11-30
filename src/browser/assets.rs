@@ -28,10 +28,6 @@ pub const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../browser/runtime/server.mjs"),
     ),
     (
-        "runtime/display.mjs",
-        include_bytes!("../../browser/runtime/display.mjs"),
-    ),
-    (
         "runtime/rpc.mjs",
         include_bytes!("../../browser/runtime/rpc.mjs"),
     ),
@@ -44,12 +40,8 @@ pub const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../browser/runtime/security.mjs"),
     ),
     (
-        "runtime/viewer.mjs",
-        include_bytes!("../../browser/runtime/viewer.mjs"),
-    ),
-    (
-        "runtime/viewer-clipboard.mjs",
-        include_bytes!("../../browser/runtime/viewer-clipboard.mjs"),
+        "runtime/gateway.mjs",
+        include_bytes!("../../browser/runtime/gateway.mjs"),
     ),
     (
         "runtime/health.mjs",
@@ -68,8 +60,8 @@ pub const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../browser/runtime/PROVENANCE.md"),
     ),
     (
-        "skills/viewer.mjs",
-        include_bytes!("../../browser/skills/viewer.mjs"),
+        "skills/browser-command.mjs",
+        include_bytes!("../../browser/skills/browser-command.mjs"),
     ),
     (
         "skills/browser-automation/SKILL.md",

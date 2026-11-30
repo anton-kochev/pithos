@@ -208,17 +208,14 @@ elif a[0]=='run':
             assert by['/run/pithos-browser/skills']['Source']==str(skills)
             assert by['/run/pithos-browser/client.json']['Source']==str(skills.parent/'client.json')
             assert not by['/run/pithos-browser/skills']['RW'] and not by['/run/pithos-browser/client.json']['RW']
-            assert (skills/'viewer.mjs').is_file() and (skills/'browser-automation/SKILL.md').is_file()
-            assert not (skills/'server.json').exists() and not (skills/'viewer-password').exists()
-            metadata=json.loads((skills/'viewer.json').read_text())
-            expected={'version':1,'mode':'headless'} if mode('viewer-headless') else {
-                'version':1,'mode':'interactive','url':'http://127.0.0.1:'+(root/'viewer-port').read_text()+'/',
-                'passwordPath':str(skills.parent/'viewer-password')}
-            assert metadata==expected, metadata
+            assert (skills/'browser-command.mjs').is_file() and (skills/'browser-automation/SKILL.md').is_file()
+            assert not (skills/'server.json').exists() and not (skills.parent/'viewer-password').exists()
+            metadata=json.loads((skills/'browser.json').read_text())
+            assert metadata=={'version':2,'mode':'headless'}, metadata
             server=json.loads((skills.parent/'server.json').read_text())
             assert server['capability'] not in json.dumps(metadata)
-            assert server.get('password','no-password-canary') not in json.dumps(metadata)
-            assert all(m['Source'] not in [str(skills.parent/'server.json'),str(skills.parent/'viewer-password')] for m in mounts)
+            assert 'password' not in server
+            assert all(m['Source']!=str(skills.parent/'server.json') for m in mounts)
             (root/'metadata-observed.json').write_text(json.dumps(metadata))
         ws=str(root/'work,\"space')
         assert by[ws]['Source']==ws and by[ws]['RW'] and '/workspace' not in by
@@ -280,7 +277,7 @@ elif a[0]=='run':
         expected_cmd=(__PI_LAUNCH_ARGV__+(['--extension','/run/pithos-broker/extension.mjs'] if extension else []) if mode('host-coordinator') else ['pi','private-host-prompt'] if mode('explicit') else ['pi','--skill','/run/pithos-browser/skills/browser-automation'] if mode('browser') else ['pi','--session-dir','/home/pi/.pi/agent/sessions'])
         if mode('viewer-runtime') and not mode('viewer-empty-command'): expected_cmd=__PI_LAUNCH_ARGV__
         if mode('viewer-workspace'): expected_cmd+=['--extension','/run/pithos-broker/extension.mjs']
-        if mode('viewer-runtime'): expected_cmd+=['--extension','/run/pithos-browser/skills/viewer.mjs']
+        if mode('viewer-runtime'): expected_cmd+=['--extension','/run/pithos-browser/skills/browser-command.mjs']
         assert cmd==expected_cmd, cmd
         credential=json.loads((root/'credential/broker-client.json').read_text())
         token=credential['token']; endpoint=credential['endpoint']
@@ -340,7 +337,7 @@ elif a[:2]==['container','rm']:
     r=json.loads((root/'run/resources.json').read_text())['resources'][-1]
     assert r['local_reaped'] and r['observed_id']==c['id']
     if mode('viewer-runtime') and c['config']['Tty']:
-        assert (root/'credential/browser/skills/viewer.json').exists(), 'files must outlive Pi'
+        assert (root/'credential/browser/skills/browser.json').exists(), 'files must outlive Pi'
     (root/'container.json').unlink()
 else: sys.exit(99)
 "#
@@ -455,9 +452,7 @@ fn pi_fixture() {
         if mode.ends_with("-status") {
             f.mode("host-status");
         }
-        let browser = if mode.contains("interactive") {
-            pithos::browser::BrowserSelection::Enabled(pithos::browser::BrowserMode::Interactive)
-        } else if mode.contains("headless") {
+        let browser = if mode.contains("headless") {
             pithos::browser::BrowserSelection::Enabled(pithos::browser::BrowserMode::Headless)
         } else {
             pithos::browser::BrowserSelection::Disabled
@@ -604,14 +599,8 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
             )
             .unwrap();
             assert_eq!(observed["mode"], mode.as_str());
-            assert_eq!(
-                observed["published"],
-                mode == pithos::browser::BrowserMode::Interactive
-            );
-            assert_eq!(
-                observed.get("password").is_some(),
-                mode == pithos::browser::BrowserMode::Interactive
-            );
+            assert_eq!(observed["published"], false);
+            assert!(observed.get("password").is_none());
             let deadline = Instant::now() + Duration::from_secs(10);
             let terminal = loop {
                 let poll = failure.poll_cleanup();
@@ -1921,10 +1910,8 @@ fn known_interactive_preexec_failures_leave_no_daemon_debt() {
 
 #[test]
 fn selected_host_coordinator_propagates_image_mode_files_and_fatal_cleanup() {
-    for mode in ["interactive", "headless"] {
-        for grant in ["status", "workspace"] {
-            run_fixture(&format!("host-coordinator-{mode}-{grant}"));
-        }
+    for grant in ["status", "workspace"] {
+        run_fixture(&format!("host-coordinator-headless-{grant}"));
     }
 }
 
@@ -1936,7 +1923,10 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
 
     f.mode("viewer-runtime");
     f.mode("network");
-    let headless = mode.contains("headless");
+    assert!(
+        mode.contains("headless"),
+        "managed browser runtimes are headless"
+    );
     let workspace = mode.contains("workspace");
     let empty_command = mode.contains("empty-command") || mode.contains("empty-image-command");
     let command_failure = mode.contains("empty-image-command");
@@ -1945,9 +1935,6 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
     }
     if empty_command {
         f.mode("viewer-empty-command");
-    }
-    if headless {
-        f.mode("viewer-headless");
     }
     if workspace {
         f.mode("viewer-workspace");
@@ -1958,10 +1945,9 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
     if mode.contains("write-symlink") {
         f.mode("viewer-write-symlink");
     }
-    fs::write(f.root.path().join("viewer-port"), "49153").unwrap();
     fs::write(f.root.path().join("metadata-canary"), "must not overwrite").unwrap();
     let executable = f.root.path().join("docker");
-    let extra = include_str!("fixtures/broker-viewer-docker.py")
+    let extra = include_str!("fixtures/broker-browser-docker.py")
         .replace(
             "__USER__",
             &serde_json::to_string(&identity().docker_user()).unwrap(),
@@ -2004,12 +1990,8 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
             },
             interactive_limits: InteractiveLimits::default(),
             browser: Some(RuntimeBrowser {
-                mode: if headless {
-                    BrowserMode::Headless
-                } else {
-                    BrowserMode::Interactive
-                },
-                image: ImmutableImageId::new(&format!("sha256:{}", "c".repeat(64))).unwrap(),
+                mode: BrowserMode::Headless,
+                image: Some(ImmutableImageId::new(&format!("sha256:{}", "c".repeat(64))).unwrap()),
             }),
             stage_root: None,
             extensions: workspace.then(|| "x\tnpm:1.0\n".into()),
@@ -2044,7 +2026,6 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
         );
     } else {
         result.unwrap();
-        assert_eq!(runtime.browser_viewer().is_none(), headless);
         let cleanup = runtime.run_until_terminal(Duration::from_millis(2));
         let error = fs::read_to_string(f.root.path().join("docker-error")).unwrap_or_default();
         assert!(error.is_empty(), "fake Docker contract: {error}");
@@ -2055,10 +2036,7 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
             &fs::read(f.root.path().join("metadata-observed.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            metadata["mode"],
-            if headless { "headless" } else { "interactive" }
-        );
+        assert_eq!(metadata["mode"], "headless");
     }
     assert_eq!(
         fs::read_to_string(f.root.path().join("metadata-canary")).unwrap(),
@@ -2084,7 +2062,7 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
 #[test]
 fn broker_browser_metadata_write_failure_uses_normal_cleanup() {
     run_fixture("viewer-runtime-headless-write-file");
-    run_fixture("viewer-runtime-interactive-write-symlink");
+    run_fixture("viewer-runtime-headless-write-symlink");
 }
 
 #[test]
@@ -2096,21 +2074,17 @@ fn broker_browser_empty_image_command_is_rejected_before_pi_start() {
 fn broker_browser_empty_command_keeps_the_immutable_image_default() {
     for mode in [
         "viewer-runtime-headless-status-empty-command",
-        "viewer-runtime-interactive-status-empty-command",
         "viewer-runtime-headless-workspace-empty-command",
-        "viewer-runtime-interactive-workspace-empty-command",
     ] {
         run_fixture(mode);
     }
 }
 
 #[test]
-fn broker_browser_viewer_is_ready_before_pi_start() {
+fn broker_browser_is_ready_before_pi_start() {
     for mode in [
         "viewer-runtime-headless-status",
-        "viewer-runtime-interactive-status",
         "viewer-runtime-headless-workspace",
-        "viewer-runtime-interactive-workspace",
     ] {
         run_fixture(mode);
     }

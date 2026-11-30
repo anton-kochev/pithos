@@ -6,12 +6,12 @@ import {sandboxVerified,launchOptions,validateSettings} from '../runtime/securit
 test('sandbox evidence is required, not merely launch flags or a nonroot UID',()=>{
   assert.equal(sandboxVerified('Namespace sandbox Yes\nSeccomp-BPF sandbox Yes'),true);
   for(const text of ['uid=501 chromiumSandbox=true','Namespace sandbox No\nSeccomp-BPF sandbox Yes','Namespace sandbox Yes\nSeccomp-BPF sandbox No','']) assert.equal(sandboxVerified(text),false);
-  for(const mode of ['interactive','headless']) {
-    const options=launchOptions(mode);
+  {
+    const options=launchOptions();
     assert.equal(options.host,'127.0.0.1');
     assert.equal(options.port,0);
     assert.equal(options.wsPath,'pithos-private-rpc');
-    assert.equal(options.headless,mode==='headless');
+    assert.equal(options.headless,true);
     assert.equal(options.chromiumSandbox,true);
     assert.equal(options.channel,'chromium');
     assert.equal(JSON.stringify(options).includes('--no-sandbox'),false);
@@ -67,12 +67,13 @@ test('seccomp supports user-namespace sandboxing without granting Docker capabil
   const clone3=profile.syscalls.find(rule=>rule.names.includes('clone3'));
   assert.equal(clone3.action,'SCMP_ACT_ERRNO');assert.equal(clone3.errnoRet,38);
 });
-test('one manifest locks the client/server pair, and noVNC and ws versions',async()=>{
+test('one manifest locks the client/server pair and the ws version',async()=>{
   const manifest=JSON.parse(await readFile(new URL('../package.json',import.meta.url)));
   const lock=JSON.parse(await readFile(new URL('../package-lock.json',import.meta.url)));
   const cli=lock.packages['node_modules/@playwright/cli'];
   assert.equal(cli.version,manifest.dependencies['@playwright/cli']);
   assert.equal(cli.dependencies.playwright,lock.packages['node_modules/playwright'].version);
   assert.equal(cli.dependencies['playwright-core'],lock.packages['node_modules/playwright-core'].version);
-  for(const name of ['ws','@novnc/novnc']) assert.equal(lock.packages[`node_modules/${name}`].version,manifest.dependencies[name]);
+  assert.equal(lock.packages['node_modules/ws'].version,manifest.dependencies.ws);
+  assert.equal(lock.packages['node_modules/@novnc/novnc'],undefined);
 });

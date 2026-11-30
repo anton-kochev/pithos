@@ -52,7 +52,7 @@ pithos help                                 # full command reference
 pithos version                              # print the pithos version
 ```
 
-Pithos owns `--rebuild`, `--no-build`, `--tmux`, `--browser[=interactive|headless]`
+Pithos owns `--rebuild`, `--no-build`, `--tmux`, `--browser[=headless|host]`
 (and the explicit broker grants below). Any other leading option
 starts an opaque argument tail that is forwarded verbatim to Pi, so Pithos also
 works with flags added by newer Pi versions or extensions. Put Pithos options
@@ -222,25 +222,44 @@ is authoritative.
 Browser access is **explicit for each invocation**, not a project default:
 
 ```sh
-pithos --browser                 # interactive Chromium with a loopback viewer
-pithos --browser=interactive     # the same explicit interactive selection
-pithos --browser=headless        # Chromium without a display or viewer
+pithos --browser                 # headless Chromium in a sandboxed sidecar
+pithos --browser=headless        # the same explicit headless selection
+pithos --browser=host            # Pi drives a dedicated Chrome window on this Mac
 pithos build --browser           # prepare client/sidecar images; no services
-pithos --browser --no-build      # cache-only interactive launch
-pithos run --browser bash        # explicit command with browser access
+pithos --browser --no-build      # cache-only headless launch
+pithos run --browser=host bash   # explicit command with browser access
 ```
 
-Without a browser flag, runs and builds are browser-disabled. First use prepares
-an isolated Chromium sidecar image and optional client layer; matching caches are
-reused, and interactive/headless modes share those images. An interactive run
-reports an authenticated loopback viewer; headless starts no display or viewer.
-Inside Pi, `/browser` re-displays the current run's viewer URL and host
-password-file path without reading or revealing the password.
-`--no-build` never fetches missing browser assets. No pithos-kit package or
-second-terminal helper is required. `pithos info` assesses the browser-disabled
-image, not live browser availability or a saved mode.
+Without a browser flag, runs and builds are browser-disabled. Inside Pi,
+`/browser` shows which browser the run has, and `pithos-browser mode` tells Pi.
 
-**Migration:** remove any top-level `browser:` entry from `.pithos`, even if it
+**Headless** starts an isolated Chromium sidecar with no display. First use
+prepares its image; matching caches are reused.
+
+**Host** (macOS with Docker Desktop, Google Chrome installed) opens a separate
+Chrome window with its own persistent profile in
+`~/.config/pithos/browser/profile`. Your everyday Chrome and its sign-ins are
+untouched; sign in to what Pi needs in that window once and it sticks. Pithos
+holds Chrome's control pipe itself, so no debugging port exists for other
+processes or containers. Pi reaches it through a per-run, token-gated bridge
+that:
+
+- shows Pi only the tabs it opened, their popups and frames, never your tabs;
+- refuses `file:` and other non-web URLs, downloads, file uploads and drops,
+  permission grants, extensions and browser-wide sessions;
+- routes `localhost`, `pithos-app` and `pithos-app-<hash>` into the run through
+  a small locked-down gateway container, so `http://localhost:<port>` reaches an
+  app Pi serves on `0.0.0.0` (as in headless mode). Every dotted host goes
+  direct from your Mac; `127.0.0.1` is your Mac.
+
+Pi can still act as you on any site signed in to that profile and change its
+site data; treat those sign-ins accordingly. One run at a time may use the host
+browser. Quitting the window is fine: the next browser command opens it again.
+Exiting Pithos closes it. It works with `--broker` too.
+
+**Migration:** interactive mode and its loopback viewer were removed;
+`--browser=interactive` is refused. Use `--browser=host` to watch Pi work, or
+`--browser` for headless. Remove any top-level `browser:` entry from `.pithos`, even if it
 says `enabled: false`. It is now rejected with migration guidance. Put the browser
 flag before Pi options or a container command; duplicate selections and invalid
 modes are errors. Flags after `--pi`, `--`, or another opaque tail are not Pithos
@@ -262,7 +281,7 @@ broker runs every Docker operation for it:
 ```sh
 pithos --broker=workspace   # Pi plus app tools and project services
 pithos --broker=status      # Pi plus a read-only broker status endpoint only
-pithos --broker=workspace --browser           # app tools plus interactive browser
+pithos --broker=workspace --browser           # app tools plus headless browser
 pithos --broker=status --browser=headless     # read-only broker plus headless browser
 ```
 
@@ -272,8 +291,8 @@ Linux is not verified yet.
 - **Pi only.** A broker run launches Pi with its fixed command. `--tmux`,
   `--rebuild`, `--no-build`, Pi arguments and container commands are refused.
   `.pithos` must already exist. `pi.extensions` work as usual; add a browser
-  flag explicitly to either broker grant. Interactive runs print the viewer URL
-  at startup. Workspace app/Postgres networking remains available without a browser.
+  flag explicitly to either broker grant.
+  Workspace app/Postgres networking remains available without a browser.
   `pithos build --browser` prewarms legacy images, not broker identity-specific images.
 - **App tools** (`--broker=workspace` only). Pi gets `pithos_app_build`,
   `pithos_app_run`, `pithos_app_status`, `pithos_app_logs` and

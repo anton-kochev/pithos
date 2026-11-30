@@ -18,48 +18,49 @@ fn lifecycle_child() {
         ));
         return;
     }
-    let mode = if scenario == "interactive" {
-        BrowserMode::Interactive
-    } else {
-        BrowserMode::Headless
-    };
-    let result = BrowserRun::start(mode, "browser-image", "dev-image");
+    let result = BrowserRun::start(BrowserMode::Headless, Some("browser-image"), "dev-image");
     if scenario == "failure" || scenario == "old-pi" || scenario == "recovery-blocked" {
         assert!(result.is_err());
         return;
     }
     let run = result.unwrap();
     run.prepare_skill_mount("dev-image", "project").unwrap();
-    assert_eq!(run.viewer_url().is_some(), mode == BrowserMode::Interactive);
-    let password = run.password_path();
-    let root = password.parent().unwrap();
+    // This run's own directory, even while another run is live beside it.
+    let id = run
+        .dev_name()
+        .strip_prefix("pithos-browser-")
+        .and_then(|name| name.strip_suffix("-dev"))
+        .unwrap()
+        .to_owned();
+    let root = std::path::Path::new(&std::env::var_os("HOME").unwrap())
+        .join(".pithos-browser-runs")
+        .join(id);
+    assert!(root.is_dir(), "owned run directory");
     let skills = root.join("browser/skills");
     assert_eq!(
-        fs::read(skills.join("viewer.mjs")).unwrap(),
-        include_bytes!("../browser/skills/viewer.mjs")
+        fs::read(skills.join("browser-command.mjs")).unwrap(),
+        include_bytes!("../browser/skills/browser-command.mjs")
     );
-    let metadata_path = skills.join("viewer.json");
+    assert!(!root.join("viewer-password").exists());
+    let metadata_path = skills.join("browser.json");
     let metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    let expected = match run.viewer_url() {
-        Some(url) => {
-            serde_json::json!({"version": 1, "mode": "interactive", "url": url, "passwordPath": password})
-        }
-        None => serde_json::json!({"version": 1, "mode": "headless"}),
-    };
-    assert_eq!(metadata, expected);
+    assert_eq!(
+        metadata,
+        serde_json::json!({"version": 2, "mode": "headless"})
+    );
     assert_eq!(
         fs::metadata(&metadata_path).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let server: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("server.json")).unwrap()).unwrap();
-    for secret in [server["capability"].as_str(), server["password"].as_str()]
-        .into_iter()
-        .flatten()
-    {
-        assert!(!metadata.to_string().contains(secret));
-    }
+    assert!(server.get("password").is_none());
+    assert!(
+        !metadata
+            .to_string()
+            .contains(server["capability"].as_str().unwrap())
+    );
     let mut args = vec![
         "run".into(),
         "--name".into(),
@@ -190,7 +191,7 @@ fn cleaned(root: &tempfile::TempDir) {
 }
 #[test]
 fn modes_start_and_clean_owned_resources() {
-    for scenario in ["interactive", "headless", "failure", "old-pi"] {
+    for scenario in ["headless", "failure", "old-pi"] {
         let root = setup();
         let result = run(&root, scenario);
         assert!(
@@ -200,7 +201,7 @@ fn modes_start_and_clean_owned_resources() {
         );
         cleaned(&root);
         let log = fs::read_to_string(root.path().join("state.json")).unwrap();
-        assert_eq!(log.contains("127.0.0.1::6080"), scenario == "interactive");
+        assert!(!log.contains("::6080"));
         assert!(!log.contains("ws://browser:"));
         if scenario == "old-pi" {
             assert!(
@@ -311,7 +312,7 @@ fn cleanup_failures_retain_leases_and_recover_after_engine_restoration() {
 // Docker intermittently reports a failed `network rm` while the teardown it
 // started completes anyway. Cleanup must judge by absence, not by the exit
 // status of its own removal: otherwise the private run directory survives every
-// signalled exit, still holding that run's viewer password.
+// signalled exit, still holding that run's RPC capability.
 #[test]
 fn transient_removal_failure_still_clears_private_run_state() {
     let root = setup();
