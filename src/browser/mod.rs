@@ -58,6 +58,7 @@ const HSTS_PRELOADED_LABELS: &[&str] = &[
     "insurance",
 ];
 const SKILL_TARGET: &str = "/home/pi/.agents/skills/pithos-browser";
+#[cfg(target_os = "macos")]
 const GATEWAY_TARGET: &str = "/run/pithos-browser/gateway.mjs";
 /// Host mode's private state under `$HOME`: the dedicated Chrome profile and
 /// its run lock. It must never be reachable from a container bind mount.
@@ -465,6 +466,7 @@ impl BrowserRun {
     }
     /// The dev image's own Node runs the bundled gateway, locked down like the
     /// sidecar. Its one published port is IPv4 loopback on the Mac.
+    #[cfg(target_os = "macos")]
     fn gateway_args(owned: &OwnedRun, dev_image: &str) -> Result<Vec<OsString>> {
         let mut values = args(&[
             "run",
@@ -728,6 +730,7 @@ fn valid_run_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 /// `127.0.0.1:<port>` exactly, as `docker port` prints a loopback binding.
+#[cfg(target_os = "macos")]
 fn loopback_port(value: &str) -> Option<u16> {
     value
         .strip_prefix("127.0.0.1:")

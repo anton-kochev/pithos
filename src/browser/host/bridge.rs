@@ -394,6 +394,9 @@ fn refuse(status: u16) -> ErrorResponse {
     response
 }
 
+// The handshake callback's error type is tungstenite's `ErrorResponse`, fixed
+// by its `Callback` trait; it cannot be boxed here.
+#[allow(clippy::result_large_err)]
 fn serve(shared: &Arc<Shared>, token: &str, stream: TcpStream) {
     // Accepted sockets can inherit nonblocking mode (e.g. on macOS).
     if stream.set_nonblocking(false).is_err()
