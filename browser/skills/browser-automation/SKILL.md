@@ -51,7 +51,8 @@ pithos-browser screenshot --filename=page.png
 Bind an application in the dev container to `0.0.0.0`, not `127.0.0.1`. This
 holds in both modes: in host mode, Chrome's dotless hosts (`localhost`,
 `pithos-app`, `pithos-app-<hash>`) route into the run, so `localhost` still means
-this container, but `127.0.0.1` is refused.
+this container, but `127.0.0.1` is refused. In host mode, a refused host or an
+app that is not listening shows as `ERR_SOCKS_CONNECTION_FAILED`.
 `http://pithos-app:<port>` reaches that container through the run's dedicated Docker
 network, and so does `http://localhost:<port>`: the browser resolves `localhost` to
 the dev container. Prefer `localhost` when the app's configuration names it (CORS,

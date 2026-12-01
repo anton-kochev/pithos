@@ -33,7 +33,7 @@ pub fn find_chrome(home: &Path) -> io::Result<PathBuf> {
 
 /// Chrome's arguments. No `--enable-automation`: sign-in pages refuse a
 /// browser that announces it, and the human uses this window too.
-pub fn chrome_args(profile: &Path, proxy_port: u16) -> Vec<OsString> {
+pub fn chrome_args(profile: &Path, egress_port: u16) -> Vec<OsString> {
     let mut user_data = OsString::from("--user-data-dir=");
     user_data.push(profile);
     vec![
@@ -43,23 +43,24 @@ pub fn chrome_args(profile: &Path, proxy_port: u16) -> Vec<OsString> {
         "--remote-debugging-pipe".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
-        // Hosts without a dot (localhost, pithos-app, pithos-app-<hash>) go
-        // to the run's gateway, which reaches Pi's network. Other dotted
-        // hosts go direct from the Mac, but loopback ones (127.0.0.0/8,
-        // localhost., *.localhost) go to the gateway too, which refuses
-        // them: they would reach the Mac's own services. Chrome applies the
-        // last matching rule, so `<-loopback>` must come after `*.*`.
-        format!("--proxy-server=http://127.0.0.1:{proxy_port}").into(),
-        "--proxy-bypass-list=*.*;<-loopback>".into(),
+        // Every connection goes to Pithos's egress filter with its host name
+        // unresolved (SOCKS5 resolves on the proxy side). It sends run hosts
+        // to the gateway and refuses addresses that are the Mac's own, even
+        // behind a public name. `<-loopback>` stops Chrome sending loopback
+        // hosts direct, which it does by default.
+        format!("--proxy-server=socks5://127.0.0.1:{egress_port}").into(),
+        "--proxy-bypass-list=<-loopback>".into(),
         // Not loopback to Chrome, yet macOS connects it to the Mac's loopback.
         "--host-resolver-rules=MAP 0.0.0.0 ~NOTFOUND".into(),
+        // WebRTC may send UDP around the proxy; keep it on proxied paths.
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
     ]
 }
 
 pub struct ChromeLauncher {
     pub binary: PathBuf,
     pub profile: PathBuf,
-    pub proxy_port: u16,
+    pub egress_port: u16,
     pub log: PathBuf,
 }
 
@@ -73,7 +74,7 @@ impl Launch for ChromeLauncher {
             .open(&self.log)?;
         let mut command = Command::new(&self.binary);
         command
-            .args(chrome_args(&self.profile, self.proxy_port))
+            .args(chrome_args(&self.profile, self.egress_port))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log);
@@ -213,9 +214,10 @@ mod tests {
                 "--remote-debugging-pipe",
                 "--no-first-run",
                 "--no-default-browser-check",
-                "--proxy-server=http://127.0.0.1:49152",
-                "--proxy-bypass-list=*.*;<-loopback>",
+                "--proxy-server=socks5://127.0.0.1:49152",
+                "--proxy-bypass-list=<-loopback>",
                 "--host-resolver-rules=MAP 0.0.0.0 ~NOTFOUND",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
         );
         assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));

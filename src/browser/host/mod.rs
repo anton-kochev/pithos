@@ -3,9 +3,11 @@
 //! Chrome talks CDP only over a pipe Pithos holds (`chrome`). Pi's client
 //! reaches a token-gated loopback bridge (`bridge`), which relays one client at
 //! a time (`relay`) and refuses anything that would reach past the pages Pi
-//! opened into the Mac itself (`policy`).
+//! opened into the Mac itself (`policy`). Chrome's network traffic leaves
+//! through an egress filter (`egress`) that never connects to the Mac itself.
 mod bridge;
 mod chrome;
+mod egress;
 pub mod policy;
 mod relay;
 
@@ -15,8 +17,9 @@ use std::{
 };
 
 pub struct HostBrowser {
-    // Field order is drop order: close Chrome before releasing its profile.
+    // Field order is drop order: close Chrome before its egress and profile.
     bridge: bridge::Bridge,
+    _egress: egress::Egress,
     profile: chrome::HostProfile,
 }
 
@@ -31,10 +34,11 @@ impl HostBrowser {
     /// `proxy_port` is the run gateway's loopback port; `log` takes Chrome's stderr.
     pub fn start(home: &Path, state: &Path, proxy_port: u16, log: PathBuf) -> io::Result<Self> {
         let profile = chrome::HostProfile::acquire(state)?;
+        let egress = egress::Egress::start(proxy_port)?;
         let launcher = chrome::ChromeLauncher {
             binary: chrome::find_chrome(home)?,
             profile: profile.profile().to_owned(),
-            proxy_port,
+            egress_port: egress.port(),
             log,
         };
         let mut token = [0; 32];
@@ -42,7 +46,11 @@ impl HostBrowser {
         let token = token.iter().map(|b| format!("{b:02x}")).collect();
         let bridge = bridge::Bridge::start(Box::new(launcher), token)?;
         bridge.ensure_chrome()?;
-        Ok(Self { bridge, profile })
+        Ok(Self {
+            bridge,
+            _egress: egress,
+            profile,
+        })
     }
 
     /// The bridge's Mac loopback port, reached from Pi's container.

@@ -103,11 +103,17 @@ What runs:
   this bridge, not to Chrome or any website.
 - **The gateway**, a locked-down container from the dev image (`--read-only`,
   no capabilities, 128 MiB) on the run network, published only on
-  `127.0.0.1`. Chrome's proxy settings send dotless and loopback hosts there
-  and every other dotted host direct from the Mac. The gateway maps `localhost` and `[::1]` to the dev
+  `127.0.0.1`. The gateway maps `localhost` and `[::1]` to the dev
   container and passes `pithos-app` and `pithos-app-<hash>`; it refuses
-  everything else, including `127.0.0.1` and `*.localhost`. `0.0.0.0` does not
-  resolve.
+  everything else, including `127.0.0.1` and `*.localhost`.
+- **The egress filter**, a SOCKS5 proxy inside Pithos on an ephemeral loopback
+  port (`src/browser/host/egress.rs`). Chrome sends every connection there,
+  loopback included, with the host name unresolved. Dotless and loopback hosts
+  go to the gateway. Any other name is resolved by Pithos and connected only to
+  addresses that are not the Mac's own (loopback, `0.0.0.0`, the Mac's
+  interface addresses, read per connection), so a public name that resolves to
+  `127.0.0.1` is refused. WebRTC is kept off non-proxied UDP. A refused or
+  unanswered connection shows as `ERR_SOCKS_CONNECTION_FAILED`.
 
 What the bridge enforces (`browser/host/cdp-policy.json`, `src/browser/host/`):
 

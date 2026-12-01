@@ -1,8 +1,8 @@
 // Host-mode gateway: the one door from the dedicated host Chrome into the
-// run's Docker network. Chrome sends dotless hosts here (localhost,
-// pithos-app, pithos-app-<hash>) and loopback ones (127.0.0.1, *.localhost),
-// so they never reach the Mac's own services; every public site goes direct
-// from the Mac.
+// run's Docker network. Pithos's egress filter tunnels dotless hosts here
+// (localhost, pithos-app, pithos-app-<hash>) and loopback ones (127.0.0.1,
+// *.localhost) with CONNECT, so they never reach the Mac's own services;
+// public sites leave from the Mac through that filter.
 // `localhost` means the Pi container, as in headless mode, so an app keeps its
 // own localhost origins (a secure context, CORS, OAuth redirects). Anything
 // else is refused: this is not a general proxy.

@@ -475,7 +475,7 @@ fn run(
 }
 
 /// The host's own interface addresses, loopback included.
-fn host_addresses() -> io::Result<Vec<IpAddr>> {
+pub(crate) fn host_addresses() -> io::Result<Vec<IpAddr>> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a list that freeifaddrs releases.
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
