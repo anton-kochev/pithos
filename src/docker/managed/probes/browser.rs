@@ -281,6 +281,18 @@ impl ManagedDocker {
             inputs.identity,
             &crate::browser::assets::fingerprint_with_identity(inputs.identity),
         )?;
+        // Pi drives this Chromium, which could otherwise open the host's own
+        // services through host.docker.internal. Like the apps, it gets only
+        // the project's allowlist.
+        let guard = self.start_guard(
+            &[
+                "--network".into(),
+                network.name.clone(),
+                "--network-alias".into(),
+                "browser".into(),
+            ],
+            self.project_ports(),
+        )?;
         let spec = spec(
             inputs.image,
             inputs.identity,
@@ -288,6 +300,7 @@ impl ManagedDocker {
                 network: network.name.clone(),
                 server_source: server.clone(),
                 viewer: false,
+                holder: Some(guard.id().to_owned()),
             },
             &[],
         )?;
@@ -306,9 +319,7 @@ impl ManagedDocker {
         mount.push(",readonly");
         args.extend([
             "--network".into(),
-            network.name.clone(),
-            "--network-alias".into(),
-            "browser".into(),
+            guard.network(),
             "--user".into(),
             inputs.identity.docker_user(),
             "--cap-drop=ALL".into(),
@@ -333,6 +344,7 @@ impl ManagedDocker {
         {
             return Err(ProbeError::Failed);
         }
+        self.guards.push((r.name.clone(), guard));
         let stdout = self.spawn_owned(resources, &mut r, &args)?;
         let id = self.observe_created(resources, &mut r, &stdout)?;
         let deadline = std::time::Instant::now() + READY_TIMEOUT;
@@ -358,7 +370,10 @@ impl ManagedDocker {
         budget: &mut CleanupBudget,
     ) -> Result<(Option<i64>, Option<String>), ProbeError> {
         let ProbeKind::Browser {
-            network, viewer, ..
+            network,
+            viewer,
+            holder,
+            ..
         } = &r.spec.operation
         else {
             return Err(ProbeError::Indeterminate);
@@ -384,7 +399,7 @@ impl ManagedDocker {
             || c["OpenStdin"] != false
             || !labels_match(&r.labels, &c["Labels"])
             || !null_or_empty_object(&c["Volumes"])
-            || h["NetworkMode"] != network.as_str()
+            || h["NetworkMode"] != network_mode(network, holder.as_deref())
             || h["ReadonlyRootfs"] != true
             || h["Privileged"] != false
             || h["AutoRemove"] != false

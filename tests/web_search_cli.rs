@@ -1,6 +1,8 @@
 //! Launch and restart against a fake Docker CLI. No provider calls or real keys.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 const CANARY: &str = "fixture-provider-key-never-forward";
@@ -24,9 +26,10 @@ impl Fixture {
         }
         fs::write(workspace.join(".pithos"), "toolchains: {}\n").unwrap();
         let docker = bin.join("docker");
+        fake_guard::install(&bin);
         fs::write(
             &docker,
-            r#"#!/bin/sh
+            fake_guard::hooked(r#"#!/bin/sh
 case "$1" in
 image|inspect) echo sha256:fake;;
 run) case " $* " in *' -it '*)
@@ -51,7 +54,7 @@ container) if [ -n "$DETACH_LOG" ]; then
     fi
     fi;;
 esac
-"#,
+"#, fake_guard::SH_HOOK),
         )
         .unwrap();
         fs::set_permissions(docker, fs::Permissions::from_mode(0o755)).unwrap();

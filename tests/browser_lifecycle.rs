@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use pithos::browser::{BrowserMode, BrowserRun};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
@@ -18,12 +20,22 @@ fn lifecycle_child() {
         ));
         return;
     }
-    let result = BrowserRun::start(BrowserMode::Headless, Some("browser-image"), "dev-image");
+    let result = BrowserRun::start(
+        BrowserMode::Headless,
+        Some("browser-image"),
+        "dev-image",
+        &std::collections::BTreeSet::from([5432]),
+    );
     if scenario == "failure" || scenario == "old-pi" || scenario == "recovery-blocked" {
         assert!(result.is_err());
         return;
     }
     let run = result.unwrap();
+    // Pi may reach the project's allowlisted host ports, so the Chromium it
+    // drives may too; Pithos's own per-run ports stay Pi's alone.
+    let fake = std::path::PathBuf::from(std::env::var_os("PATH").unwrap());
+    let sidecar_holder = run.dev_name().strip_suffix("-dev").unwrap().to_owned() + "-browser-net";
+    assert_eq!(fake_guard::allowed_ports(&fake, &sidecar_holder), [5432]);
     run.prepare_skill_mount("dev-image", "project").unwrap();
     // This run's own directory, even while another run is live beside it.
     let id = run
@@ -158,6 +170,7 @@ fn setup() -> tempfile::TempDir {
     let fake = root.path().join("docker");
     fs::write(&fake, include_bytes!("fixtures/browser-docker.py")).unwrap();
     fs::set_permissions(fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake_guard::install(root.path());
     root
 }
 fn run(root: &tempfile::TempDir, scenario: &str) -> std::process::Output {

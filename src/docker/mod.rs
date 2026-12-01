@@ -2,6 +2,8 @@ mod build;
 mod daemon;
 mod home_admission;
 mod home_lease;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod host_guard;
 pub use home_lease::{HomeLease, LegacyHomeUse};
 mod identity;
 mod image;

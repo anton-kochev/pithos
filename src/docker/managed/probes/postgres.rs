@@ -99,6 +99,16 @@ impl ManagedDocker {
         self.check_daemon()?;
         let user = HostIdentity::new(USER.0, USER.1).map_err(|_| ProbeError::Failed)?;
         let volumes = inputs.image.volumes.clone();
+        // Pi can reach the database with SQL; keep it off the host too.
+        let guard = self.start_guard(
+            &[
+                "--network".into(),
+                inputs.network.name().to_owned(),
+                "--network-alias".into(),
+                HOST.into(),
+            ],
+            Default::default(),
+        )?;
         let spec = spec(
             &inputs.image.id,
             user,
@@ -108,6 +118,7 @@ impl ManagedDocker {
                 volumes: volumes.clone(),
                 env_source: env_source.clone(),
                 max_connections: inputs.max_connections,
+                holder: Some(guard.id().to_owned()),
             },
             &[],
         )?;
@@ -121,9 +132,7 @@ impl ManagedDocker {
         }
         args.extend([
             "--network".into(),
-            inputs.network.name().to_owned(),
-            "--network-alias".into(),
-            HOST.into(),
+            guard.network(),
             "--user".into(),
             user.docker_user(),
             "--cap-drop=ALL".into(),
@@ -144,6 +153,7 @@ impl ManagedDocker {
         if let Some(limit) = inputs.max_connections {
             args.extend(server_command(Some(limit)));
         }
+        self.guards.push((r.name.clone(), guard));
         let stdout = self.spawn_owned(resources, &mut r, &args)?;
         let id = self.observe_created(resources, &mut r, &stdout)?;
         match self.inspect_postgres(&r, &id, &mut CleanupBudget::new())? {
@@ -164,6 +174,7 @@ impl ManagedDocker {
             database,
             volumes,
             max_connections,
+            holder,
             ..
         } = &r.spec.operation
         else {
@@ -196,7 +207,7 @@ impl ManagedDocker {
             || c["Tty"] != false
             || c["OpenStdin"] != false
             || !labels_match(&r.labels, &c["Labels"])
-            || h["NetworkMode"] != network.as_str()
+            || h["NetworkMode"] != network_mode(network, holder.as_deref())
             || h["ReadonlyRootfs"] != true
             || h["Privileged"] != false
             || h["PublishAllPorts"] != false

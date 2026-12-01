@@ -503,6 +503,9 @@ impl ValidatedHostInputs {
             extensions: Some(crate::extensions::manifest(&self.yaml)).filter(|m| !m.is_empty()),
             postgres,
             env: self.env,
+            host_ports: crate::config::host_access(&self.yaml)
+                .map(|access| access.ports)
+                .unwrap_or_default(),
         };
         let mut runtime = match BrokerRuntime::begin_with_docker(grant, endpoint, setup, docker) {
             Ok(runtime) => runtime,

@@ -100,6 +100,9 @@ pub struct RuntimeSetup {
     pub postgres: Option<RuntimePostgres>,
     /// The project's `env` block, filled from the database when it names one.
     pub env: Option<crate::config::EnvConfig>,
+    /// The project's `host_access` ports: host TCP ports Pi and its apps may
+    /// reach past the host guard.
+    pub host_ports: std::collections::BTreeSet<u16>,
 }
 
 /// Runtime lifecycle. `Ready` means the managed Pi was durably launched and is
@@ -382,6 +385,7 @@ impl BrokerRuntime {
             return Err(Self::prelease_failure(RuntimeError::Listener, docker));
         }
         let shutdown = docker.shutdown_token();
+        docker.configure_host_guard(&setup.image, setup.host_ports.clone());
         let child = match InteractiveChild::new(setup.interactive_limits, shutdown.clone()) {
             Ok(child) => child,
             Err(_) => return Err(Self::prelease_failure(RuntimeError::Interactive, docker)),
@@ -729,6 +733,11 @@ impl BrokerRuntime {
                 .browser_files
                 .as_ref()
                 .map(|files| (files.client(), files.skills()));
+            // Pithos's own host services, past the host guard.
+            let host_ports: Vec<u16> = std::iter::once(self.address.port())
+                .chain(self.web_search.as_ref().and_then(WebSession::host_port))
+                .chain(self.host_browser.as_ref().map(|host| host.bridge_port()))
+                .collect();
             progress(StartStep::Pi);
             docker
                 .start_pi_with_search_socket(
@@ -743,6 +752,7 @@ impl BrokerRuntime {
                         credential,
                         command: &command,
                         host_access: self.host_access,
+                        host_ports: &host_ports,
                         network: network.as_ref(),
                         browser: paths
                             .as_ref()

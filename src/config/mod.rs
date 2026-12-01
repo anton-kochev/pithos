@@ -2,6 +2,8 @@ mod env;
 pub use env::{EnvConfig, PostgresField, env_config};
 mod error;
 mod extras;
+mod host_access;
+pub use host_access::{HostAccess, host_access};
 mod pi;
 mod postgres;
 pub use postgres::{PostgresConfig, postgres_config};
@@ -86,5 +88,6 @@ pub fn load(bytes: &[u8]) -> Result<YamlOwned, ConfigError> {
     session_storage(&doc)?;
     postgres_config(&doc)?;
     env_config(&doc)?;
+    host_access(&doc)?;
     Ok(doc)
 }

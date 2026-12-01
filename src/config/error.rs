@@ -1,7 +1,14 @@
 use std::fmt;
 
-pub(super) const VALID_TOP_LEVEL: &[&str] =
-    &["toolchains", "extras", "pi", "sessions", "postgres", "env"];
+pub(super) const VALID_TOP_LEVEL: &[&str] = &[
+    "toolchains",
+    "extras",
+    "pi",
+    "sessions",
+    "postgres",
+    "env",
+    "host_access",
+];
 pub(super) const VALID_EXTRAS: &[&str] = &["apt"];
 pub(super) const VALID_PI: &[&str] = &["version", "extensions"];
 
@@ -17,6 +24,8 @@ pub enum ConfigError {
     Env(String),
     #[error(".pithos sessions: {0}")]
     Sessions(String),
+    #[error(".pithos host_access: {0}")]
+    HostAccess(String),
     #[error(".pithos: not valid UTF-8")]
     NotUtf8,
 

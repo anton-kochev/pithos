@@ -367,6 +367,22 @@ fn refuse_postgres(style: Style) -> ExitCode {
 /// One managed Pi run under an explicit host grant. The coordinator owns
 /// Docker selection, images, the broker and cleanup; this only reports.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Say which host ports the project opens past the host guard, if any.
+fn narrate_host_access(style: Style, access: &pithos::config::HostAccess) {
+    if access.ports.is_empty() {
+        return;
+    }
+    let ports: Vec<String> = access.ports.iter().map(u16::to_string).collect();
+    narrate(
+        style,
+        "» host:",
+        &format!(
+            "Pi may reach host ports {} (host_access in .pithos)",
+            ports.join(", ")
+        ),
+    );
+}
+
 fn run_broker(grant: HostGrant, browser: BrowserSelection, style: Style) -> ExitCode {
     use pithos::broker::{
         host::HostInputs,
@@ -406,7 +422,12 @@ fn run_broker(grant: HostGrant, browser: BrowserSelection, style: Style) -> Exit
         Ok(yaml) if postgres_requested(&yaml) && !grant.permits(Action::Build) => {
             return refuse_postgres(style);
         }
-        Ok(_) => {}
+        Ok(yaml) => {
+            narrate_host_access(
+                style,
+                &pithos::config::host_access(&yaml).unwrap_or_default(),
+            );
+        }
     }
     let fail = |error: &dyn std::fmt::Display| {
         narrate(style, "» ERROR:", &format!("broker: {error}"));
@@ -1363,12 +1384,16 @@ fn run_run(
         Ok(image) => image,
         Err(code) => return code,
     };
+    // The host guard keeps Pi, and the browser it drives, off the host except
+    // these ports (plus Pithos's own per-run ports for Pi).
+    let host_access = pithos::config::host_access(inputs.yaml).expect("validated config");
     let browser_run = match inputs.browser.mode() {
         Some(browser_mode) => {
             match pithos::browser::BrowserRun::start(
                 browser_mode,
                 browser_image.as_deref(),
                 &ensured.tag,
+                &host_access.ports,
             ) {
                 Ok(run) => {
                     narrate(style, "» browser:", &browser_ready_message(browser_mode));
@@ -1431,6 +1456,13 @@ fn run_run(
     let clipboard_url = clipboard_bridge
         .as_ref()
         .map(pithos::clipboard_bridge::ClipboardBridge::container_url);
+    narrate_host_access(style, &host_access);
+    let host_ports: Vec<u16> = host_access
+        .ports
+        .iter()
+        .copied()
+        .chain(clipboard_bridge.as_ref().map(|bridge| bridge.port()))
+        .collect();
 
     let command = effective_command(target, inputs.browser);
 
@@ -1469,6 +1501,7 @@ fn run_run(
         pithos_repo: pithos_repo.as_deref(),
         extensions_manifest: Some(&extensions_manifest_path),
         environment: pithos::docker::RunEnvironment {
+            host_ports: &host_ports,
             clipboard_url: clipboard_url.as_deref(),
             clipboard_shim: clipboard_bridge.as_ref().map(|bridge| bridge.shim_path()),
             browser: browser_run.as_ref(),

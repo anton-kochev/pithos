@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use std::{fs, os::unix::fs::PermissionsExt};
 
 #[test]
@@ -34,9 +36,13 @@ fn launches_do_not_automatically_import_workspace_env() {
             // Mirror the existing launch fixture: report an available image and
             // capture only the interactive run's argv. No daemon is needed.
             let docker = bin.join("docker");
+            fake_guard::install(&bin);
             fs::write(
                 &docker,
-                "#!/bin/sh\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nrun) case \" $* \" in *' -it '*) printf '%s\\n' \"$@\" > \"$DOCKER_LOG\";; esac;;\nesac\n",
+                fake_guard::hooked(
+                    "#!/bin/sh\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nrun) case \" $* \" in *' -it '*) printf '%s\\n' \"$@\" > \"$DOCKER_LOG\";; esac;;\nesac\n",
+                    fake_guard::SH_HOOK,
+                ),
             )
             .unwrap();
             fs::set_permissions(docker, fs::Permissions::from_mode(0o755)).unwrap();

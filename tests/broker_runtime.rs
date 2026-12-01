@@ -74,6 +74,7 @@ impl Fixture {
             extensions: None,
             postgres: None,
             env: None,
+            host_ports: Default::default(),
         }
     }
 

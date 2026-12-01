@@ -38,6 +38,9 @@ pub struct PiInputs<'a> {
     pub credential: &'a crate::broker::credential::RunCredential,
     pub command: &'a [String],
     pub host_access: crate::broker::transport::HostAccess,
+    /// Pithos's own host services Pi reaches past the host guard: the broker
+    /// endpoint, web search and the host browser bridge.
+    pub host_ports: &'a [u16],
     /// Workspace and browser runs: Pi joins the owned run network instead
     /// of the default bridge.
     pub network: Option<&'a RunNetwork>,
@@ -140,6 +143,21 @@ pub enum ProbeError {
     Workspace,
     #[error("probe ownership or outcome indeterminate; retain evidence")]
     Indeterminate,
+    #[error("host guard: {0}")]
+    HostGuard(&'static str),
+}
+
+/// What the host guard needs for this run: an image with python3 and
+/// iptables (the run's Pi image) and the project's `host_access` ports.
+#[derive(Debug, Clone)]
+pub(crate) struct GuardConfig {
+    image: ImmutableImageId,
+    ports: std::collections::BTreeSet<u16>,
+}
+
+/// The network a guarded container records: its holder's namespace.
+fn network_mode(network: &str, holder: Option<&str>) -> String {
+    holder.map_or_else(|| network.to_owned(), |id| format!("container:{id}"))
 }
 
 /// Why the home inspection rejected a home. Only the script's fixed reason
@@ -266,21 +284,21 @@ fn mount_arg(operation: &ProbeKind) -> Result<Option<String>, ProbeError> {
         }
     }
 }
-fn expected_network(operation: &ProbeKind) -> &str {
+fn expected_network(operation: &ProbeKind) -> String {
     match operation {
         ProbeKind::Pi {
-            network: Some(network),
-            ..
-        } => network,
-        ProbeKind::Pi { .. } => "bridge",
-        _ => "none",
+            network, holder, ..
+        } => network_mode(network.as_deref().unwrap_or("bridge"), holder.as_deref()),
+        _ => "none".into(),
     }
 }
 fn extra_hosts_match(operation: &ProbeKind, actual: &Value) -> bool {
     match operation {
+        // A guarded Pi's holder carries the mapping.
         ProbeKind::Pi {
             host_access: PiHostAccess::LinuxHostGateway,
             gateway: Some(gateway),
+            holder: None,
             ..
         } => actual == &json!([format!("host.docker.internal:{gateway}")]),
         _ => null_or_empty_array(actual),
@@ -681,6 +699,28 @@ impl ManagedDocker {
             .transpose()?;
         self.probe_image(inputs.image, inputs.identity)?;
         let program = self.resolve_pi_command(inputs.image, inputs.command)?;
+        // A container cannot join the default bridge and a user network at
+        // once. With a browser, Pi lives only on the run network, where the
+        // sidecar reaches its dev servers under the legacy alias. The holder
+        // owns that network, the alias and the host mapping.
+        let mut holder_options: Vec<String> = match &network {
+            Some(network) => vec![
+                "--network".into(),
+                network.clone(),
+                "--network-alias".into(),
+                crate::browser::DEV_ALIAS.into(),
+            ],
+            None => vec!["--network=bridge".into()],
+        };
+        if let HostAccess::LinuxHostGateway(observed) = inputs.host_access {
+            holder_options.extend([
+                "--add-host".into(),
+                format!("host.docker.internal:{}", observed.gateway()),
+            ]);
+        }
+        let mut ports = self.project_ports();
+        ports.extend(inputs.host_ports.iter().copied());
+        let guard = self.start_guard(&holder_options, ports)?;
         let pi = PiSpec {
             resource: spec(
                 inputs.image,
@@ -710,6 +750,7 @@ impl ManagedDocker {
                     extensions_list_source: extensions_list_source.clone(),
                     env_source: env_source.clone(),
                     web_search_source,
+                    holder: Some(guard.id().to_owned()),
                 },
                 &program,
             )?,
@@ -759,18 +800,7 @@ impl ManagedDocker {
             "--name".into(),
             r.name.clone(),
         ]);
-        // A container cannot join the default bridge and a user network at
-        // once. With a browser, Pi lives only on the run network, where the
-        // sidecar reaches its dev servers under the legacy alias.
-        match &network {
-            Some(network) => args.extend([
-                "--network".into(),
-                network.clone(),
-                "--network-alias".into(),
-                crate::browser::DEV_ALIAS.into(),
-            ]),
-            None => args.push("--network=bridge".into()),
-        }
+        args.extend(["--network".into(), guard.network()]);
         for (key, value) in &r.labels {
             args.extend(["--label".into(), format!("{key}={value}")]);
         }
@@ -836,12 +866,6 @@ impl ManagedDocker {
         if let Some(source) = &env_source {
             args.extend(["--env-file".into(), source.clone()]);
         }
-        if let HostAccess::LinuxHostGateway(observed) = inputs.host_access {
-            args.extend([
-                "--add-host".into(),
-                format!("host.docker.internal:{}", observed.gateway()),
-            ]);
-        }
         args.push(r.image.clone());
         args.extend(pi.program);
         self.check_selection()?;
@@ -856,6 +880,7 @@ impl ManagedDocker {
         }
         resources.begin(r.clone())?;
         self.active_pi = Some(r.name.clone());
+        self.guards.push((r.name.clone(), guard));
         let mut command = self.command(&args);
         let start = if let Some(reason) = self.work_shutdown.reason() {
             Err(InteractiveError::Cancelled(reason))
@@ -878,6 +903,7 @@ impl ManagedDocker {
                 r.not_spawned = true;
                 r.local_reaped = true;
                 r.removed = true;
+                self.release_guard(&r.name);
                 resources.update(r)?;
                 self.active_pi = None;
                 resources.finish(request, State::Failed)?;
@@ -929,6 +955,70 @@ impl ManagedDocker {
         resources.update(r)?;
         self.active_pi = None;
         Ok(())
+    }
+
+    /// Keep the containers Pi's code runs in, or that Pi steers, off the
+    /// host. Holders run `image` (the run's Pi image, built from the Pithos
+    /// base); `ports` are the project's `host_access` ports. Without this,
+    /// guarded starts refuse.
+    pub fn configure_host_guard(
+        &mut self,
+        image: &ImmutableImageId,
+        ports: std::collections::BTreeSet<u16>,
+    ) {
+        self.guard = Some(GuardConfig {
+            image: image.clone(),
+            ports,
+        });
+    }
+
+    fn project_ports(&self) -> std::collections::BTreeSet<u16> {
+        self.guard
+            .as_ref()
+            .map(|guard| guard.ports.clone())
+            .unwrap_or_default()
+    }
+
+    /// Start a holder on `network_options` through this handle's engine.
+    fn start_guard(
+        &self,
+        network_options: &[String],
+        ports: std::collections::BTreeSet<u16>,
+    ) -> Result<crate::docker::host_guard::HostGuard, ProbeError> {
+        use crate::docker::host_guard::{GuardSpec, HostGuard};
+        let config = self
+            .guard
+            .as_ref()
+            .ok_or(ProbeError::HostGuard("the host guard is not configured"))?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| ProbeError::Failed)?;
+        let executable = self.executable.resolved.clone();
+        let endpoint = self.endpoint.clone();
+        let directory = self.config.resolved.clone();
+        let docker: crate::docker::host_guard::Docker = std::sync::Arc::new(move || {
+            let mut command = Command::new(&executable);
+            command
+                .env_clear()
+                .current_dir(&directory)
+                .arg("--host")
+                .arg(&endpoint)
+                .arg("--config")
+                .arg(&directory);
+            command
+        });
+        let spec = GuardSpec {
+            name: format!("pithos-guard-{}", hex(&random)),
+            image: config.image.as_str().to_owned(),
+            network_options: network_options.iter().map(Into::into).collect(),
+            labels: vec![],
+            allowed_ports: ports,
+        };
+        HostGuard::start_with(&spec, docker).map_err(|error| ProbeError::HostGuard(error.summary()))
+    }
+
+    /// The container is gone: its holder may go too.
+    fn release_guard(&mut self, name: &str) {
+        self.guards.retain(|(owner, _)| owner != name);
     }
 
     /// Reconcile all recorded resources; also usable after work shutdown.
@@ -1556,6 +1646,8 @@ impl ManagedDocker {
         budget: &mut CleanupBudget,
     ) -> Result<Option<i64>, ProbeError> {
         if r.spec.operation == ProbeKind::Network {
+            // No holder may stay attached to the network it is about to lose.
+            self.guards.clear();
             return self.cleanup_network(resources, r, budget).map(|()| None);
         }
         if self.selection_digest() != r.selection {
@@ -1571,6 +1663,7 @@ impl ManagedDocker {
             if let Some(id) = &r.observed_id {
                 if r.local_reaped && self.id_absent(id, budget)? {
                     r.removed = true;
+                    self.release_guard(&r.name);
                     resources.update(r.clone())?;
                     return Ok(None);
                 }
@@ -1598,6 +1691,7 @@ impl ManagedDocker {
             return Err(ProbeError::Indeterminate);
         }
         r.removed = true;
+        self.release_guard(&r.name);
         // A changed exit observation cannot substantiate successful execution,
         // even when ownership was stable and removal has been confirmed.
         let confirmed_exit = if final_exit == exit { exit } else { None };

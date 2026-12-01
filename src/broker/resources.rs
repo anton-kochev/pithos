@@ -69,6 +69,10 @@ pub(crate) enum ProbeKind {
         network: String,
         logical: String,
         host: String,
+        /// The host guard's holder: this container joins its network
+        /// namespace (`container:<id>`), which carries `network`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<String>,
     },
     /// The run's Postgres container on the run network; data on tmpfs.
     Postgres {
@@ -79,6 +83,10 @@ pub(crate) enum ProbeKind {
         env_source: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_connections: Option<u32>,
+        /// The host guard's holder: this container joins its network
+        /// namespace (`container:<id>`), which carries `network`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<String>,
     },
     /// The detached Chromium sidecar on the run network.
     Browser {
@@ -87,6 +95,10 @@ pub(crate) enum ProbeKind {
         /// Always false for new runs. True only in journals written by releases
         /// with the interactive viewer; kept so their sidecars can be cleaned up.
         viewer: bool,
+        /// The host guard's holder: this container joins its network
+        /// namespace (`container:<id>`), which carries `network`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<String>,
     },
     /// Host mode's gateway on the run network: the Pi image's Node runs the
     /// bundled script, published on Mac loopback for the host Chrome only.
@@ -117,6 +129,10 @@ pub(crate) enum ProbeKind {
         /// Linux only: the bound search socket, not its bearer or provider key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         web_search_source: Option<String>,
+        /// The host guard's holder: this container joins its network
+        /// namespace (`container:<id>`), which carries `network`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<String>,
     },
 }
 
@@ -140,8 +156,10 @@ impl ProbeKind {
                 network,
                 logical,
                 host,
+                holder,
             } => {
                 probe_name(network)
+                    && holder.as_deref().is_none_or(full_id)
                     && crate::broker::app::valid_app_name(logical)
                     && host.strip_prefix("pithos-app-").is_some_and(|v| {
                         v.len() == 32 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -150,8 +168,13 @@ impl ProbeKind {
             Self::Browser {
                 network,
                 server_source,
+                holder,
                 ..
-            } => probe_name(network) && absolute_path(server_source),
+            } => {
+                probe_name(network)
+                    && absolute_path(server_source)
+                    && holder.as_deref().is_none_or(full_id)
+            }
             Self::BrowserGateway {
                 network,
                 script_source,
@@ -162,8 +185,10 @@ impl ProbeKind {
                 volumes,
                 env_source,
                 max_connections,
+                holder,
             } => {
                 probe_name(network)
+                    && holder.as_deref().is_none_or(full_id)
                     && max_connections.is_none_or(|n| (20..=1000).contains(&n))
                     && !database.is_empty()
                     && volumes.len() <= 4
@@ -182,6 +207,7 @@ impl ProbeKind {
                 extensions_list_source,
                 env_source,
                 web_search_source,
+                holder,
             } => {
                 let mapping_valid = match (host_access, gateway.as_deref()) {
                     (PiHostAccess::LinuxHostGateway, Some(value)) => value
@@ -191,6 +217,7 @@ impl ProbeKind {
                     _ => false,
                 };
                 mapping_valid
+                    && holder.as_deref().is_none_or(full_id)
                     && crate::docker::VolumeName::new(home_volume).is_ok()
                     && absolute_path(workspace)
                     && absolute_path(credential_source)
@@ -744,6 +771,7 @@ mod tests {
             extensions_list_source: None,
             env_source: None,
             web_search_source: None,
+            holder: None,
         };
         resource.digest = resource.spec.digest().unwrap();
         // Reproduce a durable legacy Pi intent with a matching old digest.

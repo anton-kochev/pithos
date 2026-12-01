@@ -2,6 +2,8 @@
 #[path = "fixtures/bounded.rs"]
 mod bounded;
 
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use pithos::{
     broker::{
         credential::RunCredential,
@@ -89,6 +91,14 @@ a=sys.argv[5:]
 def emit(v): print(json.dumps(v))
 def opt(k): return a[a.index(k)+1]
 def mode(k): return (root/k).exists()
+# The live holder (see fixtures/fake-guard.py) whose namespace `network` names.
+def holder_of(network):
+    assert network.startswith('container:'), network
+    state=pathlib.Path(os.path.dirname(os.path.realpath(sys.argv[0])))/'fake-guard-state'
+    for marker in state.iterdir():
+        if hashlib.sha256(marker.name.encode()).hexdigest()==network.split(':',1)[1]:
+            return json.loads(marker.read_text())
+    raise AssertionError('no live holder for '+network)
 # A workspace-grant coordinator always puts Pi on the owned run network.
 def on_network(): return mode('network') or (mode('host-coordinator') and not mode('host-status'))
 def home_volume(): return __HOST_VOLUME__ if mode('host-coordinator') else 'pi-home'
@@ -159,7 +169,10 @@ elif a[0]=='run':
     mounts=[]; hosts=[]
     extra_host_indices=[i for i,v in enumerate(a) if v=='--add-host']
     assert not any(v.startswith('--add-host=') for v in a)
-    extra_hosts=[a[i+1] for i in extra_host_indices]
+    # Pi's container joins its holder; the holder carries network options.
+    assert not extra_host_indices and '--network-alias' not in a and '--network=bridge' not in a
+    holder=holder_of(opt('--network')) if pi else []
+    extra_hosts=[holder[i+1] for i,v in enumerate(holder) if v=='--add-host']
     for i,v in enumerate(a):
         if v!='--mount': continue
         kv=dict((p.split('=',1)+[''])[:2] for p in next(csv.reader([a[i+1]])))
@@ -179,11 +192,12 @@ elif a[0]=='run':
     if pi:
         assert all(os.isatty(fd) for fd in [0,1,2]) and os.tcgetpgrp(0)==os.getpgrp()
         assert '-it' in a and '--read-only' not in a
+        def hopt(k): return holder[holder.index(k)+1]
         if on_network():
             network=json.loads((root/'network.json').read_text())['name']
-            assert '--network=bridge' not in a and opt('--network')==network and opt('--network-alias')=='pithos-app'
+            assert '--network=bridge' not in holder and hopt('--network')==network and hopt('--network-alias')=='pithos-app'
         else:
-            assert '--network=bridge' in a and '--network' not in a
+            assert '--network=bridge' in holder and '--network' not in holder
         assert opt('--workdir')==str(root/'work,\"space')
         # A workspace-grant coordinator also mounts the broker's Pi extension.
         extension=(mode('host-coordinator') and not mode('host-status')) or mode('viewer-workspace')
@@ -271,7 +285,7 @@ elif a[0]=='run':
         expected_hosts=['host.docker.internal:'+gateway] if access=='linux-host-gateway' else []
         assert extra_hosts==expected_hosts
         if access=='linux-host-gateway': assert r['spec']['operation']['gateway']==gateway
-        assert all(i<a.index(__IMAGE__) for i in extra_host_indices)
+        assert all(i<holder.index(holder[-1]) for i,v in enumerate(holder) if v=='--add-host')
         assert not any(k.startswith('DOCKER_') or k.startswith('PITHOS_') for k in os.environ)
         if mode('host-coordinator'): assert (set(os.environ) - set(('__CF_USER_TEXT_ENCODING','SDKROOT','CPATH','LIBRARY_PATH','MANPATH'))).issubset({'LC_CTYPE'})
         expected_cmd=(__PI_LAUNCH_ARGV__+(['--extension','/run/pithos-broker/extension.mjs'] if extension else []) if mode('host-coordinator') else ['pi','private-host-prompt'] if mode('explicit') else ['pi','--skill','/run/pithos-browser/skills/browser-automation'] if mode('browser') else ['pi','--session-dir','/home/pi/.pi/agent/sessions'])
@@ -292,7 +306,7 @@ elif a[0]=='run':
     cid=format(len(manifest['resources']),'064x')
     c={'id':cid,'name':'/'+r['name'],'image':__IMAGE__,
        'config':{'Image':__IMAGE__,'User':__USER__,'Entrypoint':[entry],'Cmd':cmd,'Labels':labels,'Volumes':None,'Tty':pi,'OpenStdin':pi,'AttachStdin':pi,'AttachStdout':pi,'AttachStderr':pi,'StdinOnce':pi,'WorkingDir':r['spec']['operation']['workspace'] if pi else ''},
-       'host':{'NetworkMode':(opt('--network') if on_network() else 'bridge') if pi else 'none','ReadonlyRootfs':not pi,'Privileged':False,'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges'],'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'','IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':extra_hosts or None},
+       'host':{'NetworkMode':opt('--network') if pi else 'none','ReadonlyRootfs':not pi,'Privileged':False,'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges'],'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'','IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':extra_hosts or None},
        'mounts':mounts,'state':{'Status':'running' if pi and mode('detached') else 'exited','Running':pi and mode('detached'),'ExitCode':0,'Error':'','OOMKilled':False,'Dead':False}}
     if pi and mode('engine-failed'): c['state']['ExitCode']=7
     # Docker Desktop may record shared host paths under its VM mount.
@@ -358,7 +372,12 @@ else: sys.exit(99)
                 identity(),
                 &ImmutableImageId::new(&format!("sha256:{}", "b".repeat(64))).unwrap(),
             ).unwrap()).unwrap());
-        fs::write(root.path().join("docker"), script).unwrap();
+        fs::write(
+            root.path().join("docker"),
+            fake_guard::hooked(&script, fake_guard::PY_HOOK),
+        )
+        .unwrap();
+        fake_guard::install(root.path());
         fs::set_permissions(
             root.path().join("docker"),
             fs::Permissions::from_mode(0o700),
@@ -371,13 +390,15 @@ else: sys.exit(99)
         }
     }
     fn docker(&self, shutdown: Shutdown) -> ManagedDocker {
-        ManagedDocker::new(
+        let mut docker = ManagedDocker::new(
             &self.root.path().join("docker"),
             &format!("unix://{}", self.root.path().join("socket").display()),
             &self.root.path().join("config"),
             shutdown,
         )
-        .unwrap()
+        .unwrap();
+        docker.configure_host_guard(&image(), Default::default());
+        docker
     }
     fn workspace(&self) -> PathBuf {
         self.root.path().join("work,\"space")
@@ -828,6 +849,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
                 extensions: None,
                 postgres: None,
                 env: None,
+                host_ports: Default::default(),
             },
         )
         .unwrap();
@@ -1066,6 +1088,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
             workspace: &f.workspace(),
             credential: &c,
             command: &command,
+            host_ports: &[],
             host_access: if mode == "docker-desktop" || mode == "desktop-extra-hosts" {
                 HostAccess::DockerDesktop
             } else {
@@ -1240,6 +1263,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
                     workspace: &f.workspace(),
                     credential: &c,
                     command: &command,
+                    host_ports: &[],
                     host_access: HostAccess::Offline,
                     network: None,
                     browser: None,
@@ -1320,6 +1344,7 @@ fn browser_fixture(f: &Fixture, mode: &str) {
             workspace: &f.workspace(),
             credential: &c,
             command: &command,
+            host_ports: &[],
             host_access: HostAccess::Offline,
             network: Some(&network),
             browser: with_files.then_some(PiBrowser {
@@ -1660,6 +1685,7 @@ fn start_requires_matching_probes_and_rechecks_host_paths_and_home_before_intent
                         workspace: &f.workspace(),
                         credential: &c,
                         command: &[],
+                        host_ports: &[],
                         host_access: HostAccess::Offline,
                         network: None,
                         browser: None,
@@ -1792,6 +1818,7 @@ fn start_requires_matching_probes_and_rechecks_host_paths_and_home_before_intent
                     &c
                 },
                 command: &command,
+                host_ports: &[],
                 host_access: HostAccess::Offline,
                 network: None,
                 browser: None,
@@ -1840,6 +1867,7 @@ fn workspace_cannot_mutate_a_frozen_docker_selection_alias() {
         shutdown.clone(),
     )
     .unwrap();
+    docker.configure_host_guard(&image(), Default::default());
     let mut m = f.manifest();
     let c = f.credential();
     let volume = VolumeName::new("pi-home").unwrap();
@@ -1859,6 +1887,7 @@ fn workspace_cannot_mutate_a_frozen_docker_selection_alias() {
                     workspace: &f.workspace(),
                     credential: &c,
                     command: &[],
+                    host_ports: &[],
                     host_access: HostAccess::Offline,
                     network: None,
                     browser: None,
@@ -1997,6 +2026,7 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
             extensions: workspace.then(|| "x\tnpm:1.0\n".into()),
             postgres: None,
             env: None,
+            host_ports: Default::default(),
         },
     )
     .unwrap();

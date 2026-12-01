@@ -367,6 +367,34 @@ running container and protected by a random per-run token; only image data is
 exposed. Linux hosts require `wl-paste` or `xclip`; macOS and Windows use built-in
 clipboard tools.
 
+### Host guard
+
+Pi can't reach services on your machine. Without a guard, Docker Desktop for
+macOS lets any container reach everything listening on your Mac through
+`host.docker.internal` (or Docker Desktop's host IP), including services bound
+only to `127.0.0.1`; on Linux, a container reaches every service bound to a
+host address. Before Pi starts, Pithos loads firewall rules into the network
+of each container that runs Pi's code or that Pi drives (Pi itself, the
+headless browser, and the broker's apps and Postgres). They reject traffic to
+your machine's addresses, except Pithos's own per-run services: clipboard, web
+search, the broker and the host browser bridge. The rules are loaded by a
+short-lived helper; nothing Pi runs can change them. If Pithos can't apply
+the rules and prove a test port on your machine is unreachable, the run does
+not start.
+
+To let Pi, its headless browser and the broker's apps reach a service on your
+machine, list its port in `.pithos`:
+
+```yaml
+host_access:
+  ports: [5432] # e.g. Postgres on your Mac, at host.docker.internal:5432
+```
+
+Pithos prints the allowed ports at launch. The internet and other machines on
+your network stay reachable. The guard needs `iptables` in the base image; a
+normal launch refreshes the base and rebuilds the project image. Runs on other
+platforms are not guarded.
+
 ### Observing the agent (`--tmux`)
 
 `pithos --tmux` launches pi inside a named tmux session (`pithos`) in the

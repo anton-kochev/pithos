@@ -7,6 +7,8 @@ mod bounded;
 #[path = "fixtures/canonical_temp.rs"]
 mod tempfile;
 
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use pithos::{
     broker::{journal::State, resources::ResourceManifest},
     docker::{
@@ -214,8 +216,13 @@ else:
             &serde_json::to_string(&pithos::browser::assets::fingerprint_with_identity(identity()))
                 .unwrap(),
         );
-        fs::write(&executable, script).unwrap();
+        fs::write(
+            &executable,
+            fake_guard::hooked(&script, fake_guard::PY_HOOK),
+        )
+        .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        fake_guard::install(root.path());
         let socket = UnixListener::bind(root.path().join("socket")).unwrap();
         Self {
             config: root.path().join("config"),
@@ -228,13 +235,15 @@ else:
         }
     }
     fn docker(&self) -> ManagedDocker {
-        ManagedDocker::new(
+        let mut docker = ManagedDocker::new(
             &self.executable,
             &format!("unix://{}", self.root.path().join("socket").display()),
             &self.config,
             Shutdown::new(),
         )
-        .unwrap()
+        .unwrap();
+        docker.configure_host_guard(&image(), std::collections::BTreeSet::from([5432]));
+        docker
     }
     fn manifest(&self) -> ResourceManifest {
         ResourceManifest::open(&self.root.path().join("run"), "run-1").unwrap()
@@ -271,6 +280,20 @@ else:
     }
     fn run_args(&self) -> Vec<String> {
         serde_json::from_slice(&fs::read(self.root.path().join("run-args")).unwrap()).unwrap()
+    }
+    /// The guarded container's `--network`, after checking that its holder
+    /// joined `network` under `alias`.
+    fn guarded(&self, args: &[String], network: &str, alias: &str) -> String {
+        let value = args[args.iter().position(|a| a == "--network").unwrap() + 1].clone();
+        let holder = fake_guard::holder(self.root.path(), &value);
+        let pairs: Vec<_> = holder
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(pairs.contains(&("--network", network)), "{holder:?}");
+        assert!(pairs.contains(&("--network-alias", alias)), "{holder:?}");
+        assert!(!args.iter().any(|a| a == "--network-alias"), "{args:?}");
+        value
     }
 }
 
@@ -329,8 +352,14 @@ fn sidecar_argv_is_the_hardened_legacy_policy_on_the_run_network() {
         start(&f, &mut docker, &mut manifest).unwrap();
         let args = f.run_args();
         let name = &args[args.iter().position(|a| a == "--name").unwrap() + 1];
-        let network = &args[args.iter().position(|a| a == "--network").unwrap() + 1];
-        assert!(name.starts_with("pithos-probe-") && network.starts_with("pithos-probe-"));
+        let run_network = &f
+            .calls()
+            .into_iter()
+            .find(|c| c[..2] == ["network", "create"])
+            .unwrap();
+        let run_network = run_network.last().unwrap();
+        assert!(name.starts_with("pithos-probe-") && run_network.starts_with("pithos-probe-"));
+        let network = &f.guarded(&args, run_network, "browser");
         let mut expected: Vec<String> = [
             "run",
             "-d",
@@ -345,8 +374,6 @@ fn sidecar_argv_is_the_hardened_legacy_policy_on_the_run_network() {
             "io.pithos.probe.run=run-1",
             "--network",
             network,
-            "--network-alias",
-            "browser",
             "--user",
             &identity().docker_user(),
             "--cap-drop=ALL",
@@ -494,6 +521,7 @@ fn app_runs_hardened_on_the_run_network_under_a_stable_host_name() {
     assert!(host.starts_with("pithos-app-") && host.len() == "pithos-app-".len() + 32);
     let args = f.run_args();
     let name = &args[args.iter().position(|a| a == "--name").unwrap() + 1];
+    let guarded = f.guarded(&args, network.name(), &host);
     let mut expected: Vec<String> = [
         "run",
         "-d",
@@ -507,9 +535,7 @@ fn app_runs_hardened_on_the_run_network_under_a_stable_host_name() {
         "--label",
         "io.pithos.probe.run=run-1",
         "--network",
-        network.name(),
-        "--network-alias",
-        &host,
+        &guarded,
         "--user",
         "65532:65532",
         "--cap-drop=ALL",
@@ -670,12 +696,15 @@ fn app_and_sidecar_share_the_run_network_and_nothing_is_published() {
             .map(|w| w[1].clone())
             .collect()
     };
-    for args in &runs {
-        assert_eq!(value(args, "--network"), [network.name()]);
+    let sidecar = f.guarded(&runs[0], network.name(), "browser");
+    let app = f.guarded(&runs[1], network.name(), &host);
+    // Both get the project's host allowlist, and nothing more.
+    for guarded in [sidecar, app] {
+        let holder = fake_guard::holder_name(f.root.path(), &guarded);
+        assert_eq!(fake_guard::allowed_ports(f.root.path(), &holder), [5432]);
     }
     assert!(value(&runs[0], "-p").is_empty() && value(&runs[0], "--publish").is_empty());
     assert!(value(&runs[1], "-p").is_empty() && value(&runs[1], "--publish").is_empty());
-    assert_eq!(value(&runs[1], "--network-alias"), [host]);
     assert_eq!(f.live(), 3);
     docker.reconcile_resources(&mut manifest).unwrap();
     assert!(manifest.is_settled());
@@ -738,6 +767,7 @@ fn postgres_runs_hardened_on_tmpfs_and_is_removed_before_the_network() {
     assert_eq!(host, "pithos-postgres");
     let args = f.run_args();
     let name = &args[args.iter().position(|a| a == "--name").unwrap() + 1];
+    let guarded = f.guarded(&args, network.name(), "pithos-postgres");
     let expected: Vec<String> = [
         "run",
         "-d",
@@ -751,9 +781,7 @@ fn postgres_runs_hardened_on_tmpfs_and_is_removed_before_the_network() {
         "--label",
         "io.pithos.probe.run=run-1",
         "--network",
-        network.name(),
-        "--network-alias",
-        "pithos-postgres",
+        &guarded,
         "--user",
         "65532:65532",
         "--cap-drop=ALL",

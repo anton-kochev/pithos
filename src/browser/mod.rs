@@ -112,6 +112,9 @@ pub enum BrowserError {
     Operation(&'static str),
     #[error("browser image is not cached; run `pithos build --browser` without --no-build")]
     CacheMiss,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error(transparent)]
+    Guard(#[from] crate::docker::host_guard::GuardError),
 }
 type Result<T> = std::result::Result<T, BrowserError>;
 fn checked(values: &[OsString], stage: &'static str) -> Result<String> {
@@ -190,6 +193,13 @@ impl OwnedRun {
     fn dev(&self) -> String {
         format!("pithos-browser-{}-dev", self.id)
     }
+    /// Holders own the guarded containers' network namespaces.
+    fn dev_holder(&self) -> String {
+        format!("pithos-browser-{}-dev-net", self.id)
+    }
+    fn sidecar_holder(&self) -> String {
+        format!("pithos-browser-{}-browser-net", self.id)
+    }
     /// Check the label and immutable ID together, then remove that ID. A name
     /// can be reassigned between inspect and remove; it is not an ownership token.
     fn remove(&self, kind: &str, name: &str) -> bool {
@@ -265,10 +275,14 @@ impl OwnedRun {
     fn cleanup(&self) -> bool {
         let dev = self.remove("container", &self.dev());
         let browser = self.remove("container", &self.sidecar());
+        // Holders stop by themselves when their Pithos exits; remove them
+        // here too, so the network has no endpoints left.
+        let holders = self.remove("container", &self.dev_holder())
+            & self.remove("container", &self.sidecar_holder());
         let network = self.remove("network", &self.network());
         // Keep the lease record if the engine is unavailable; a later enabled
         // invocation retries cleanup before it creates any new browser state.
-        if dev && browser && network {
+        if dev && browser && holders && network {
             match fs::remove_dir_all(&self.root) {
                 Ok(()) => true,
                 Err(e) => e.kind() == io::ErrorKind::NotFound,
@@ -286,10 +300,20 @@ pub struct BrowserRun {
     /// Host mode's Chrome and bridge; closed before the run's containers.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     host: Option<host::HostBrowser>,
+    /// The headless sidecar's host guard. Dropped after `cleanup`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    guards: Vec<crate::docker::host_guard::HostGuard>,
 }
 impl BrowserRun {
     /// `sidecar_image` is the prepared Chromium image; only headless runs use one.
-    pub fn start(mode: BrowserMode, sidecar_image: Option<&str>, dev_image: &str) -> Result<Self> {
+    /// `host_ports` are the project's `host_access` ports: Pi may reach them, so
+    /// the Chromium it drives may too.
+    pub fn start(
+        mode: BrowserMode,
+        sidecar_image: Option<&str>,
+        dev_image: &str,
+        host_ports: &std::collections::BTreeSet<u16>,
+    ) -> Result<Self> {
         if mode == BrowserMode::Headless && sidecar_image.is_none() {
             return Err(BrowserError::Operation(
                 "headless browser image is not prepared",
@@ -327,6 +351,8 @@ impl BrowserRun {
             _lease: lease,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             host: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            guards: Vec::new(),
         };
         *ACTIVE.lock().unwrap() = Some(run.owned.clone());
         // Even short-lived helpers need ownership before they start: killing a
@@ -346,7 +372,9 @@ impl BrowserRun {
             ));
         }
         match sidecar_image {
-            Some(image) if mode == BrowserMode::Headless => run.start_headless(image)?,
+            Some(image) if mode == BrowserMode::Headless => {
+                run.start_headless(image, dev_image, host_ports)?
+            }
             _ => run.start_host(&home, dev_image)?,
         }
         Ok(run)
@@ -364,7 +392,12 @@ impl BrowserRun {
         )?;
         Ok(())
     }
-    fn start_headless(&mut self, image: &str) -> Result<()> {
+    fn start_headless(
+        &mut self,
+        image: &str,
+        dev_image: &str,
+        host_ports: &std::collections::BTreeSet<u16>,
+    ) -> Result<()> {
         let run = self;
         let capability = random_hex(32)?;
         let server = serde_json::json!({
@@ -384,8 +417,36 @@ impl BrowserRun {
         )?;
         assets::extract_to(&run.owned.root)?;
         run.create_network()?;
+        // Pi drives this Chromium, which could otherwise open the host's own
+        // services through host.docker.internal. It gets the project's
+        // allowlist, not Pithos's own per-run ports.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let guarded = {
+            let guard = crate::docker::host_guard::HostGuard::start(
+                &crate::docker::host_guard::GuardSpec {
+                    name: run.owned.sidecar_holder(),
+                    image: dev_image.to_owned(),
+                    network_options: args(&[
+                        "--network",
+                        &run.owned.network(),
+                        "--network-alias",
+                        SIDECAR_ALIAS,
+                    ]),
+                    labels: vec![(LABEL.into(), run.owned.id.clone())],
+                    allowed_ports: host_ports.clone(),
+                },
+            )?;
+            let network = guard.network();
+            run.guards.push(guard);
+            Some(network)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let guarded = {
+            let _ = (dev_image, host_ports);
+            None
+        };
         checked(
-            &Self::sidecar_args(&run.owned, image)?,
+            &Self::sidecar_args(&run.owned, image, guarded.as_deref())?,
             "cannot start sandboxed browser sidecar",
         )?;
         let deadline = Instant::now() + Duration::from_secs(65);
@@ -499,7 +560,8 @@ impl BrowserRun {
         values.extend(args(&[dev_image, GATEWAY_TARGET]));
         Ok(values)
     }
-    fn sidecar_args(owned: &OwnedRun, image: &str) -> Result<Vec<OsString>> {
+    /// `guarded`: the holder's `container:<name>` network, if any.
+    fn sidecar_args(owned: &OwnedRun, image: &str, guarded: Option<&str>) -> Result<Vec<OsString>> {
         let mut values = args(&[
             "run",
             "-d",
@@ -508,10 +570,17 @@ impl BrowserRun {
             &owned.sidecar(),
             "--label",
             &format!("{LABEL}={}", owned.id),
-            "--network",
-            &owned.network(),
-            "--network-alias",
-            SIDECAR_ALIAS,
+        ]);
+        match guarded {
+            Some(network) => values.extend(args(&["--network", network])),
+            None => values.extend(args(&[
+                "--network",
+                &owned.network(),
+                "--network-alias",
+                SIDECAR_ALIAS,
+            ])),
+        }
+        values.extend(args(&[
             "--user",
             "501:20",
             "--cap-drop=ALL",
@@ -523,7 +592,7 @@ impl BrowserRun {
             "--pids-limit=512",
             "--tmpfs",
             "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
-        ]);
+        ]));
         values.push("--security-opt".into());
         let mut seccomp = OsString::from("seccomp=");
         seccomp.push(owned.root.join("browser/runtime/seccomp.json"));
@@ -549,13 +618,21 @@ impl BrowserRun {
         values[name + 1] = self.owned.dev().into();
         let mut extra = args(&[
             "--pull=never",
-            "--network",
-            &self.owned.network(),
-            "--network-alias",
-            DEV_ALIAS,
             "--label",
             &format!("{LABEL}={}", self.owned.id),
         ]);
+        match values.iter().position(|s| s == "--network") {
+            // Guarded: the dev holder owns the run network and the alias.
+            Some(network) => {
+                values[network + 1] = format!("container:{}", self.owned.dev_holder()).into();
+            }
+            None => extra.extend(args(&[
+                "--network",
+                &self.owned.network(),
+                "--network-alias",
+                DEV_ALIAS,
+            ])),
+        }
         for (source, target) in [
             (
                 self.owned.root.join("client.json"),
@@ -567,6 +644,32 @@ impl BrowserRun {
         }
         values.splice(1..1, extra);
         Ok(())
+    }
+    /// The dev container's holder: the run network and alias, plus the
+    /// run's own options. Host mode's bridge is one of Pi's host ports.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn dev_guard(
+        &self,
+        image: &str,
+        mut network_options: Vec<OsString>,
+        mut ports: std::collections::BTreeSet<u16>,
+    ) -> crate::docker::host_guard::GuardSpec {
+        network_options.extend(args(&[
+            "--network",
+            &self.owned.network(),
+            "--network-alias",
+            DEV_ALIAS,
+        ]));
+        if let Some(host) = &self.host {
+            ports.insert(host.bridge_port());
+        }
+        crate::docker::host_guard::GuardSpec {
+            name: self.owned.dev_holder(),
+            image: image.to_owned(),
+            network_options,
+            labels: vec![(LABEL.into(), self.owned.id.clone())],
+            allowed_ports: ports,
+        }
     }
     fn helper_args(&self, mut values: Vec<OsString>) -> Vec<OsString> {
         values.splice(
@@ -857,8 +960,20 @@ mod tests {
     #[test]
     fn sidecar_mode_security_and_mount_contract() {
         let (_dir, run) = fixture();
-        {
-            let values = BrowserRun::sidecar_args(&run, "image").unwrap();
+        for guarded in [None, Some("container:holder")] {
+            let values = BrowserRun::sidecar_args(&run, "image", guarded).unwrap();
+            let pairs: Vec<_> = values
+                .windows(2)
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect();
+            match guarded {
+                // The holder owns the network and the `browser` alias.
+                Some(network) => {
+                    assert!(pairs.contains(&("--network".into(), network.into())));
+                    assert!(!values.iter().any(|v| v == "--network-alias"));
+                }
+                None => assert!(pairs.contains(&("--network-alias".into(), SIDECAR_ALIAS.into()))),
+            }
             let text = values
                 .iter()
                 .map(|x| x.to_string_lossy())

@@ -113,6 +113,7 @@ else:
             extensions: None,
             postgres: None,
             env: None,
+            host_ports: Default::default(),
         }
     }
     fn endpoint(&self) -> BrokerEndpoint {

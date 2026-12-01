@@ -61,6 +61,15 @@ impl WebSession {
             .collect()
     }
 
+    /// The search broker's host TCP port, when Pi reaches it over TCP.
+    pub(crate) fn host_port(&self) -> Option<u16> {
+        #[cfg(target_os = "macos")]
+        if let Self::Ready(broker) = self {
+            return Some(broker.port());
+        }
+        None
+    }
+
     pub(crate) fn socket_source(&self) -> Option<&Path> {
         #[cfg(target_os = "linux")]
         if let Self::Ready(broker) = self {

@@ -1,4 +1,11 @@
 #!/usr/bin/python3
+# The host guard's calls: see tests/fixtures/fake-guard.py.
+import os as _os, sys as _sys
+_guard = {'__name__': 'fake_guard'}
+exec(open(_os.path.join(_os.path.dirname(_os.path.realpath(_sys.argv[0])), 'fake-guard')).read(), _guard)
+_code = _guard['handle'](_sys.argv)
+if _code is not None:
+    _sys.exit(_code)
 """Fake the external Docker boundary; never start containers or read secrets."""
 import fcntl
 import hashlib

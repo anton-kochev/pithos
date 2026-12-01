@@ -1,5 +1,7 @@
 //! Invocation-level fake Docker coverage; never provisions a real container.
 #![cfg(unix)]
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use assert_cmd::Command;
 use pithos::browser::{BrowserClientLayer, BrowserMode, BrowserSelection};
 use serde_json::{Value, json};
@@ -81,6 +83,7 @@ impl Fixture {
 "#);
         fs::write(bin.join("docker"), script).unwrap();
         fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
+        fake_guard::install(&bin);
         let f = Self { root, project, bin };
         f.set(json!({"resources":{}, "calls":[], "images":{hash(BrowserClientLayer::Absent):id('b'), hash(BrowserClientLayer::Included):id('d')}}));
         f

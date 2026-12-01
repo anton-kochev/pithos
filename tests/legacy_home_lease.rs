@@ -1,4 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 #[path = "fixtures/canonical_temp.rs"]
 mod tempfile;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
@@ -26,6 +28,7 @@ fn legacy_child() {
                 pithos::browser::BrowserMode::Headless,
                 Some("browser-image"),
                 "dev-image",
+                &Default::default(),
             )
             .unwrap(),
         )
@@ -166,9 +169,13 @@ if args[:2] in [['volume', 'inspect'], ['image', 'inspect']] or args[0] == 'ps':
 "#;
     fs::write(
         &docker,
-        format!("{observer}\n{}", include_str!("fixtures/browser-docker.py")),
+        fake_guard::hooked(
+            &format!("{observer}\n{}", include_str!("fixtures/browser-docker.py")),
+            fake_guard::PY_HOOK,
+        ),
     )
     .unwrap();
+    fake_guard::install(home.path());
     fs::set_permissions(docker, fs::Permissions::from_mode(0o700)).unwrap();
     home
 }
@@ -712,10 +719,16 @@ fn run_persists_marker_before_initialization() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join("project")).unwrap();
     let docker = home.path().join("docker");
+    fake_guard::install(home.path());
     fs::write(
         &docker,
         r#"#!/usr/bin/python3
 import os, pathlib, sys
+guard = {'__name__': 'fake_guard'}
+exec(open(os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'fake-guard')).read(), guard)
+code = guard['handle'](sys.argv)
+if code is not None:
+    sys.exit(code)
 if sys.argv[1] != 'run':
     sys.exit(0)
 root = pathlib.Path(os.environ['HOME']) / '.pithos-home-leases'

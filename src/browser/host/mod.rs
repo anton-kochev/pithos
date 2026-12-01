@@ -45,6 +45,11 @@ impl HostBrowser {
         Ok(Self { bridge, profile })
     }
 
+    /// The bridge's Mac loopback port, reached from Pi's container.
+    pub fn bridge_port(&self) -> u16 {
+        self.bridge.port()
+    }
+
     pub fn profile(&self) -> &Path {
         self.profile.profile()
     }

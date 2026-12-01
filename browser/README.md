@@ -135,7 +135,9 @@ container. So an app configured for its own `localhost` origins (CORS, OAuth
 redirects, WebAuthn) works unchanged, and `localhost` stays a secure context.
 `127.0.0.1` is still the sidecar itself. Do not publish the app to the Mac just
 for this connection. The bridge permits Internet and other services on that
-network; it is not comprehensive egress/SSRF filtering.
+network; it is not comprehensive egress/SSRF filtering. Like Pi's container,
+the sidecar cannot reach your machine's own services, except ports listed in
+`host_access` (see "Host guard" in the top-level README).
 
 Every tab has a virtual passkey authenticator. It verifies the user without a
 prompt, a passkey created in one tab is available in the others, and all of them
