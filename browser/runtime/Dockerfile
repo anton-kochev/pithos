@@ -6,7 +6,7 @@ WORKDIR /opt/pithos-browser
 COPY browser/package.json browser/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && node node_modules/playwright/cli.js install --with-deps --no-shell chromium \
-    && apt-get update && apt-get install -y --no-install-recommends tini xvfb openbox x11vnc x11-utils \
+    && apt-get update && apt-get install -y --no-install-recommends tini \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
     && useradd --uid 501 --gid 20 --no-create-home --home-dir /tmp/browser-home browser
 COPY browser/runtime/ ./runtime/

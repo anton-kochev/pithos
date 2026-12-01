@@ -2,6 +2,8 @@ mod build;
 mod daemon;
 mod home_admission;
 mod home_lease;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod host_guard;
 pub use home_lease::{HomeLease, LegacyHomeUse};
 mod identity;
 mod image;
@@ -24,8 +26,8 @@ pub use image::{
 pub use managed::image_cache as managed_image_cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use managed::probes::{
-    AppInputs, AppLogs, AppState, BrowserInputs, HomeRejection, PI_EXTENSION, PiBrowser, PiInputs,
-    PostgresInputs, ProbeError as OwnedProbeError, RunNetwork,
+    AppInputs, AppLogs, AppState, BrowserInputs, GatewayInputs, HomeRejection, PI_EXTENSION,
+    PiBrowser, PiInputs, PostgresInputs, ProbeError as OwnedProbeError, RunNetwork,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use managed::{AppBuild, PostgresImage};

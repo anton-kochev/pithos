@@ -5,7 +5,7 @@ use tempfile::tempdir;
 
 #[test]
 fn enabled_launch_and_build_emit_client_but_fail_before_services_without_docker() {
-    for mode in ["interactive", "headless"] {
+    for mode in ["headless"] {
         for mut args in [
             vec![],
             vec!["run", "bash", "-c", "exit 7"],
@@ -115,7 +115,7 @@ fn enabled_cache_only_launch_never_bootstrap_pulls_a_missing_base() {
     );
     assert!(
         String::from_utf8_lossy(&result.get_output().stderr)
-            .contains("pithos build --browser=interactive"),
+            .contains("pithos build --browser=headless"),
         "base recovery must retain opt-in"
     );
     let calls = fs::read_to_string(dir.path().join("docker-calls")).unwrap();
@@ -160,7 +160,7 @@ fn help_describes_invocation_selection_build_and_disabled_info_scope() {
         .clone();
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("--browser=interactive") && text.contains("--browser=headless"),
+        text.contains("--browser[=headless|host]") && !text.contains("interactive"),
         "{text}"
     );
     assert!(text.contains("build:  --rebuild, --browser"), "{text}");

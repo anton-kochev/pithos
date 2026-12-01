@@ -12,7 +12,26 @@ export function validateEndpoint(value) {
   if (typeof value !== 'string' || !value.startsWith(prefix) || value.length !== prefix.length + 64 || /[^a-f0-9]/.test(value.slice(prefix.length))) throw new Error('Invalid owned browser connection');
   return value;
 }
+const hex64 = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+// Host mode: the Pithos bridge on the Mac, reached through Docker Desktop.
+// The token admits one client to this run's bridge; it is not a Chrome login.
+export function validateHost(settings) {
+  const match = typeof settings?.endpoint === 'string' && /^ws:\/\/host\.docker\.internal:([1-9][0-9]{0,4})\/cdp$/.exec(settings.endpoint);
+  if (Object.keys(settings).sort().join() !== 'endpoint,mode,token' || settings.mode !== 'host' || !match || Number(match[1]) > 65535 || !hex64(settings.token)) throw new Error('Invalid owned browser connection');
+  return settings;
+}
+/** The validated connection: its mode, Playwright browser settings and the secrets to redact. */
+export function connection(settings) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Invalid browser connection file');
+  if (Object.keys(settings).join() === 'endpoint') {
+    const endpoint = validateEndpoint(settings.endpoint);
+    return { mode: 'headless', endpoint, token: endpoint.split('/').at(-1), browser: { browserName: 'chromium', remoteEndpoint: endpoint } };
+  }
+  const { endpoint, token } = validateHost(settings);
+  return { mode: 'host', endpoint, token, browser: { browserName: 'chromium', cdpEndpoint: endpoint, cdpHeaders: { Authorization: `Bearer ${token}` }, cdpTimeout: 15000 } };
+}
 export function argumentsFor(input, artifacts) {
+  if (input[0] === 'mode' && input.length === 1) return input;
   if (!commands.has(input[0])) throw new Error('Unsupported browser command; use pithos-browser help');
   if (input.length > 16 || input.some(x => typeof x !== 'string' || x.length > 16384 || x.includes('\0'))) throw new Error('Browser arguments exceed limits');
   return input.map((value, index) => {
@@ -23,8 +42,7 @@ export function argumentsFor(input, artifacts) {
     throw new Error('Browser launch/session/config overrides are not supported');
   });
 }
-export function redact(text, endpoint) {
-  const token = endpoint.split('/').at(-1);
+export function redact(text, endpoint, token = endpoint.split('/').at(-1)) {
   return String(text ?? '').split(endpoint).join('[browser connection]').split(token).join('[capability]').replace(/wss?:\/\/[^\s<>"']+/g, '[browser connection]');
 }
 // The connection file must be a small private regular file owned by this
@@ -53,14 +71,14 @@ export async function invoke(input, { root = '/tmp/pithos-browser', config = '/r
   const artifacts = path.join(root, 'artifacts');
   const args = argumentsFor(input, artifacts);
   const handle = await open(config, constants.O_RDONLY | constants.O_NOFOLLOW);
-  let endpoint;
+  let owned;
   try {
     const info = await handle.stat();
     if (!privateConnection(info, process.getuid())) throw new Error('Browser connection file is not private');
-    const settings = JSON.parse(await handle.readFile('utf8'));
-    if (Object.keys(settings).join() !== 'endpoint') throw new Error('Invalid browser connection file');
-    endpoint = validateEndpoint(settings.endpoint);
+    owned = connection(JSON.parse(await handle.readFile('utf8')));
   } finally { await handle.close(); }
+  const { endpoint, token } = owned;
+  if (args[0] === 'mode') return { code: 0, stdout: `${owned.mode}\n`, stderr: '' };
   for (const dir of [root, artifacts, path.join(root,'home'), path.join(root,'cache'), path.join(root,'tmp')]) await privateDirectory(dir);
   // Serialize commands in this run, so config writes and open/close cannot race.
   // A killed wrapper leaves this private lock: restart Pithos rather than guessing
@@ -73,13 +91,13 @@ export async function invoke(input, { root = '/tmp/pithos-browser', config = '/r
   let uncertain = false;
   try {
   const ownedConfig = path.join(root, 'cli.json');
-  await privateFile(ownedConfig, JSON.stringify({ browser: { browserName: 'chromium', remoteEndpoint: endpoint }, outputDir: artifacts, timeouts: { action: 10000, navigation: 20000 } }));
+  await privateFile(ownedConfig, JSON.stringify({ browser: owned.browser, outputDir: artifacts, timeouts: { action: 10000, navigation: 20000 } }));
   // Neither project config nor Pi's persistent home can supply CLI settings.
   // Infrastructure Node also starts the daemon using this sanitized PATH.
   const env = { PATH: '/usr/bin:/bin', HOME: path.join(root,'home'), XDG_CACHE_HOME: path.join(root,'cache'), TMPDIR: path.join(root,'tmp'), PLAYWRIGHT_BROWSERS_PATH: path.join(root,'no-local-browsers'), PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', LANG: 'C.UTF-8' };
   try {
     const result = await execute('/usr/bin/node', [cli, '-s=pithos', ...args, ...(args[0] === 'open' ? [`--config=${ownedConfig}`] : [])], { env, cwd: root, timeout: 45000, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL' });
-    return { code: 0, stdout: redact(result.stdout, endpoint), stderr: redact(result.stderr, endpoint) };
+    return { code: 0, stdout: redact(result.stdout, endpoint, token), stderr: redact(result.stderr, endpoint, token) };
   } catch (error) {
     // A killed client may leave its daemon action running. Keep the lock and
     // discard potentially truncated output rather than exposing a partial token
@@ -87,8 +105,8 @@ export async function invoke(input, { root = '/tmp/pithos-browser', config = '/r
     uncertain = Boolean(error.killed || error.signal || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
     if (uncertain) return {code:1,stdout:'',stderr:'Browser command interrupted or output limit exceeded; outcome is uncertain. Restart Pithos before further commands.\n'};
     // Never stringify the child Error: it contains argv and unredacted output.
-    return { code: 1, stdout: redact(error.stdout, endpoint), stderr: redact(error.stderr, endpoint) + '\nBrowser command failed or timed out; no local-browser fallback.\n' };
+    return { code: 1, stdout: redact(error.stdout, endpoint, token), stderr: redact(error.stderr, endpoint, token) + '\nBrowser command failed or timed out; no local-browser fallback.\n' };
   }
   } finally { if (!uncertain) await rmdir(lock); }
 }
-export const help = `pithos-browser <command> [arguments]\nOwned remote-only Playwright session. Commands: ${[...commands].join(', ')}.\nScreenshot: pithos-browser screenshot --filename=page.png\nArtifacts: /tmp/pithos-browser/artifacts (ephemeral, readable by Pi).\nNo endpoint/config/session overrides, installs, profile imports, or global cleanup.\n`;
+export const help = `pithos-browser <command> [arguments]\nOwned remote-only Playwright session. Commands: mode, ${[...commands].join(', ')}.\nMode: pithos-browser mode prints headless (sandboxed Chromium) or host (a Chrome window the human can see).\nScreenshot: pithos-browser screenshot --filename=page.png\nArtifacts: /tmp/pithos-browser/artifacts (ephemeral, readable by Pi).\nNo endpoint/config/session overrides, installs, profile imports, or global cleanup.\n`;

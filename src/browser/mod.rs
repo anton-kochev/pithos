@@ -2,8 +2,10 @@
 mod selection;
 pub use selection::{BrowserClientLayer, BrowserMode, BrowserSelection};
 pub mod assets;
+pub mod command;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod host;
 mod process;
-pub mod viewer;
 
 use crate::output::{Style, narrate};
 use fs2::FileExt;
@@ -56,6 +58,16 @@ const HSTS_PRELOADED_LABELS: &[&str] = &[
     "insurance",
 ];
 const SKILL_TARGET: &str = "/home/pi/.agents/skills/pithos-browser";
+#[cfg(target_os = "macos")]
+const GATEWAY_TARGET: &str = "/run/pithos-browser/gateway.mjs";
+/// Host mode's private state under `$HOME`: the dedicated Chrome profile and
+/// its run lock. It must never be reachable from a container bind mount.
+pub const HOST_STATE_DIR: &str = ".config/pithos/browser";
+
+/// The dedicated host profile as shown to the human, never as a mount source.
+pub fn host_profile_display() -> String {
+    format!("~/{HOST_STATE_DIR}/profile")
+}
 static ACTIVE: Mutex<Option<OwnedRun>> = Mutex::new(None);
 static OPERATION: Mutex<()> = Mutex::new(());
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -100,6 +112,9 @@ pub enum BrowserError {
     Operation(&'static str),
     #[error("browser image is not cached; run `pithos build --browser` without --no-build")]
     CacheMiss,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error(transparent)]
+    Guard(#[from] crate::docker::host_guard::GuardError),
 }
 type Result<T> = std::result::Result<T, BrowserError>;
 fn checked(values: &[OsString], stage: &'static str) -> Result<String> {
@@ -134,7 +149,7 @@ pub fn cached_base_id() -> io::Result<String> {
     ))
 }
 
-/// Prepare images only; no networks, run state, credentials or viewer.
+/// Prepare images only; no networks, run state or credentials.
 pub fn ensure_image(cache_only: bool, rebuild: bool, style: Style) -> Result<String> {
     let tag = image_tag();
     let cached = docker(&args(&["image", "inspect", &tag]))?.success;
@@ -147,7 +162,7 @@ pub fn ensure_image(cache_only: bool, rebuild: bool, style: Style) -> Result<Str
     narrate(
         style,
         "» browser:",
-        "preparing pinned client/Chromium image (first build downloads browser and display dependencies)",
+        "preparing pinned client/Chromium image (first build downloads the browser and its dependencies)",
     );
     let context = crate::docker::stage_run_directory(&std::env::current_dir()?)?;
     assets::extract_to(context.path())?;
@@ -177,6 +192,13 @@ impl OwnedRun {
     }
     fn dev(&self) -> String {
         format!("pithos-browser-{}-dev", self.id)
+    }
+    /// Holders own the guarded containers' network namespaces.
+    fn dev_holder(&self) -> String {
+        format!("pithos-browser-{}-dev-net", self.id)
+    }
+    fn sidecar_holder(&self) -> String {
+        format!("pithos-browser-{}-browser-net", self.id)
     }
     /// Check the label and immutable ID together, then remove that ID. A name
     /// can be reassigned between inspect and remove; it is not an ownership token.
@@ -253,10 +275,14 @@ impl OwnedRun {
     fn cleanup(&self) -> bool {
         let dev = self.remove("container", &self.dev());
         let browser = self.remove("container", &self.sidecar());
+        // Holders stop by themselves when their Pithos exits; remove them
+        // here too, so the network has no endpoints left.
+        let holders = self.remove("container", &self.dev_holder())
+            & self.remove("container", &self.sidecar_holder());
         let network = self.remove("network", &self.network());
         // Keep the lease record if the engine is unavailable; a later enabled
         // invocation retries cleanup before it creates any new browser state.
-        if dev && browser && network {
+        if dev && browser && holders && network {
             match fs::remove_dir_all(&self.root) {
                 Ok(()) => true,
                 Err(e) => e.kind() == io::ErrorKind::NotFound,
@@ -271,10 +297,33 @@ impl OwnedRun {
 pub struct BrowserRun {
     owned: OwnedRun,
     _lease: File,
-    viewer_url: Option<String>,
+    /// Host mode's Chrome and bridge; closed before the run's containers.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    host: Option<host::HostBrowser>,
+    /// The headless sidecar's host guard. Dropped after `cleanup`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    guards: Vec<crate::docker::host_guard::HostGuard>,
 }
 impl BrowserRun {
-    pub fn start(mode: BrowserMode, image: &str, dev_image: &str) -> Result<Self> {
+    /// `sidecar_image` is the prepared Chromium image; only headless runs use one.
+    /// `host_ports` are the project's `host_access` ports: Pi may reach them, so
+    /// the Chromium it drives may too.
+    pub fn start(
+        mode: BrowserMode,
+        sidecar_image: Option<&str>,
+        dev_image: &str,
+        host_ports: &std::collections::BTreeSet<u16>,
+    ) -> Result<Self> {
+        if mode == BrowserMode::Headless && sidecar_image.is_none() {
+            return Err(BrowserError::Operation(
+                "headless browser image is not prepared",
+            ));
+        }
+        if mode == BrowserMode::Host && !cfg!(target_os = "macos") {
+            return Err(BrowserError::Operation(
+                "--browser=host requires macOS with Docker Desktop",
+            ));
+        }
         let _operation = OPERATION.lock().unwrap();
         let home =
             std::env::var_os("HOME")
@@ -282,7 +331,8 @@ impl BrowserRun {
                 .ok_or(BrowserError::Operation(
                     "HOME is required for private browser leases",
                 ))?;
-        let state = PathBuf::from(home).join(".pithos-browser-runs");
+        let home = PathBuf::from(home);
+        let state = home.join(".pithos-browser-runs");
         private_dir(&state)?;
         recover(&state)?;
         let owned = OwnedRun {
@@ -299,7 +349,10 @@ impl BrowserRun {
         let mut run = Self {
             owned,
             _lease: lease,
-            viewer_url: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            host: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            guards: Vec::new(),
         };
         *ACTIVE.lock().unwrap() = Some(run.owned.clone());
         // Even short-lived helpers need ownership before they start: killing a
@@ -318,44 +371,82 @@ impl BrowserRun {
                 "browser skill requires Pi >= 0.84.4; update pi.version and rebuild",
             ));
         }
-        let capability = random_hex(32)?;
-        let password = if mode == BrowserMode::Interactive {
-            Some(random_hex(32)?)
-        } else {
-            None
-        };
-        let server = format!(
-            "{{\"mode\":\"{}\",\"runId\":\"{}\",\"capability\":\"{}\"{}}}",
-            mode.as_str(),
-            run.owned.id,
-            capability,
-            password
-                .as_ref()
-                .map(|p| format!(",\"password\":\"{p}\""))
-                .unwrap_or_default()
-        );
-        private_file(&run.owned.root.join("server.json"), server.as_bytes())?;
-        private_file(
-            &run.owned.root.join("client.json"),
-            format!("{{\"endpoint\":\"ws://browser:3000/{capability}\"}}").as_bytes(),
-        )?;
-        if let Some(password) = password {
-            private_file(&run.owned.root.join("viewer-password"), password.as_bytes())?;
+        match sidecar_image {
+            Some(image) if mode == BrowserMode::Headless => {
+                run.start_headless(image, dev_image, host_ports)?
+            }
+            _ => run.start_host(&home, dev_image)?,
         }
-        assets::extract_to(&run.owned.root)?;
-        let network = run.owned.network();
+        Ok(run)
+    }
+    fn create_network(&self) -> Result<()> {
         checked(
             &args(&[
                 "network",
                 "create",
                 "--label",
-                &format!("{LABEL}={}", run.owned.id),
-                &network,
+                &format!("{LABEL}={}", self.owned.id),
+                &self.owned.network(),
             ]),
             "cannot create browser network",
         )?;
+        Ok(())
+    }
+    fn start_headless(
+        &mut self,
+        image: &str,
+        dev_image: &str,
+        host_ports: &std::collections::BTreeSet<u16>,
+    ) -> Result<()> {
+        let run = self;
+        let capability = random_hex(32)?;
+        let server = serde_json::json!({
+            "mode": BrowserMode::Headless.as_str(),
+            "runId": run.owned.id,
+            "capability": capability,
+        });
+        private_file(
+            &run.owned.root.join("server.json"),
+            server.to_string().as_bytes(),
+        )?;
+        private_file(
+            &run.owned.root.join("client.json"),
+            serde_json::json!({"endpoint": format!("ws://browser:3000/{capability}")})
+                .to_string()
+                .as_bytes(),
+        )?;
+        assets::extract_to(&run.owned.root)?;
+        run.create_network()?;
+        // Pi drives this Chromium, which could otherwise open the host's own
+        // services through host.docker.internal. It gets the project's
+        // allowlist, not Pithos's own per-run ports.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let guarded = {
+            let guard = crate::docker::host_guard::HostGuard::start(
+                &crate::docker::host_guard::GuardSpec {
+                    name: run.owned.sidecar_holder(),
+                    image: dev_image.to_owned(),
+                    network_options: args(&[
+                        "--network",
+                        &run.owned.network(),
+                        "--network-alias",
+                        SIDECAR_ALIAS,
+                    ]),
+                    labels: vec![(LABEL.into(), run.owned.id.clone())],
+                    allowed_ports: host_ports.clone(),
+                },
+            )?;
+            let network = guard.network();
+            run.guards.push(guard);
+            Some(network)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let guarded = {
+            let _ = (dev_image, host_ports);
+            None
+        };
         checked(
-            &Self::sidecar_args(&run.owned, mode, image)?,
+            &Self::sidecar_args(&run.owned, image, guarded.as_deref())?,
             "cannot start sandboxed browser sidecar",
         )?;
         let deadline = Instant::now() + Duration::from_secs(65);
@@ -380,31 +471,64 @@ impl BrowserRun {
             }
             thread::sleep(Duration::from_millis(250));
         }
-        if mode == BrowserMode::Interactive {
-            let address = checked(
-                &args(&["port", &run.owned.sidecar(), "6080/tcp"]),
-                "cannot resolve loopback viewer port",
-            )?;
-            if !valid_viewer_address(&address) {
-                return Err(BrowserError::Operation(
-                    "viewer was not published exclusively on IPv4 loopback",
-                ));
-            }
-            run.viewer_url = Some(format!("http://{address}/"));
-        }
-        let password_path = run.password_path();
-        let metadata =
-            viewer::metadata(run.viewer_url().map(|url| (url, password_path.as_path())))?;
         private_file(
             &run.owned
                 .root
                 .join("browser/skills")
-                .join(viewer::METADATA_FILE),
-            &metadata,
+                .join(command::METADATA_FILE),
+            &command::metadata(BrowserMode::Headless, None)?,
         )?;
-        Ok(run)
+        Ok(())
     }
-    fn sidecar_args(owned: &OwnedRun, mode: BrowserMode, image: &str) -> Result<Vec<OsString>> {
+    #[cfg(not(target_os = "macos"))]
+    fn start_host(&mut self, _home: &Path, _dev_image: &str) -> Result<()> {
+        Err(BrowserError::Operation(
+            "--browser=host requires macOS with Docker Desktop",
+        ))
+    }
+    /// The run gateway on the run network, then Chrome on the Mac, proxied
+    /// through the gateway for dotless and loopback hosts only.
+    #[cfg(target_os = "macos")]
+    fn start_host(&mut self, home: &Path, dev_image: &str) -> Result<()> {
+        assets::extract_to(&self.owned.root)?;
+        self.create_network()?;
+        checked(
+            &Self::gateway_args(&self.owned, dev_image)?,
+            "cannot start the host browser gateway",
+        )?;
+        let address = checked(
+            &args(&["port", &self.owned.sidecar(), "8080/tcp"]),
+            "cannot resolve the host browser gateway port",
+        )?;
+        let port = loopback_port(&address).ok_or(BrowserError::Operation(
+            "host browser gateway was not published exclusively on IPv4 loopback",
+        ))?;
+        wait_for_gateway(port)?;
+        let browser = host::HostBrowser::start(
+            home,
+            &home.join(HOST_STATE_DIR),
+            port,
+            self.owned.root.join("chrome.log"),
+        )?;
+        private_file(
+            &self.owned.root.join("client.json"),
+            browser.client_config().to_string().as_bytes(),
+        )?;
+        private_file(
+            &self
+                .owned
+                .root
+                .join("browser/skills")
+                .join(command::METADATA_FILE),
+            &command::metadata(BrowserMode::Host, Some(browser.profile()))?,
+        )?;
+        self.host = Some(browser);
+        Ok(())
+    }
+    /// The dev image's own Node runs the bundled gateway, locked down like the
+    /// sidecar. Its one published port is IPv4 loopback on the Mac.
+    #[cfg(target_os = "macos")]
+    fn gateway_args(owned: &OwnedRun, dev_image: &str) -> Result<Vec<OsString>> {
         let mut values = args(&[
             "run",
             "-d",
@@ -415,8 +539,48 @@ impl BrowserRun {
             &format!("{LABEL}={}", owned.id),
             "--network",
             &owned.network(),
-            "--network-alias",
-            SIDECAR_ALIAS,
+            "--user",
+            "501:20",
+            "--cap-drop=ALL",
+            "--security-opt",
+            "no-new-privileges=true",
+            "--read-only",
+            "--memory=128m",
+            "--pids-limit=64",
+            "-p",
+            "127.0.0.1::8080",
+            "--entrypoint",
+            "/usr/bin/node",
+            "--mount",
+        ]);
+        values.push(readonly_bind(
+            &owned.root.join("browser/runtime/gateway.mjs"),
+            GATEWAY_TARGET,
+        )?);
+        values.extend(args(&[dev_image, GATEWAY_TARGET]));
+        Ok(values)
+    }
+    /// `guarded`: the holder's `container:<name>` network, if any.
+    fn sidecar_args(owned: &OwnedRun, image: &str, guarded: Option<&str>) -> Result<Vec<OsString>> {
+        let mut values = args(&[
+            "run",
+            "-d",
+            "--pull=never",
+            "--name",
+            &owned.sidecar(),
+            "--label",
+            &format!("{LABEL}={}", owned.id),
+        ]);
+        match guarded {
+            Some(network) => values.extend(args(&["--network", network])),
+            None => values.extend(args(&[
+                "--network",
+                &owned.network(),
+                "--network-alias",
+                SIDECAR_ALIAS,
+            ])),
+        }
+        values.extend(args(&[
             "--user",
             "501:20",
             "--cap-drop=ALL",
@@ -428,7 +592,7 @@ impl BrowserRun {
             "--pids-limit=512",
             "--tmpfs",
             "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
-        ]);
+        ]));
         values.push("--security-opt".into());
         let mut seccomp = OsString::from("seccomp=");
         seccomp.push(owned.root.join("browser/runtime/seccomp.json"));
@@ -440,17 +604,8 @@ impl BrowserRun {
                 "/run/pithos-browser/server.json",
             )?,
         ]);
-        if mode == BrowserMode::Interactive {
-            values.extend(args(&["-p", "127.0.0.1::6080"]));
-        }
         values.push(image.into());
         Ok(values)
-    }
-    pub fn viewer_url(&self) -> Option<&str> {
-        self.viewer_url.as_deref()
-    }
-    pub fn password_path(&self) -> PathBuf {
-        self.owned.root.join("viewer-password")
     }
     pub fn dev_name(&self) -> String {
         self.owned.dev()
@@ -463,13 +618,21 @@ impl BrowserRun {
         values[name + 1] = self.owned.dev().into();
         let mut extra = args(&[
             "--pull=never",
-            "--network",
-            &self.owned.network(),
-            "--network-alias",
-            DEV_ALIAS,
             "--label",
             &format!("{LABEL}={}", self.owned.id),
         ]);
+        match values.iter().position(|s| s == "--network") {
+            // Guarded: the dev holder owns the run network and the alias.
+            Some(network) => {
+                values[network + 1] = format!("container:{}", self.owned.dev_holder()).into();
+            }
+            None => extra.extend(args(&[
+                "--network",
+                &self.owned.network(),
+                "--network-alias",
+                DEV_ALIAS,
+            ])),
+        }
         for (source, target) in [
             (
                 self.owned.root.join("client.json"),
@@ -481,6 +644,32 @@ impl BrowserRun {
         }
         values.splice(1..1, extra);
         Ok(())
+    }
+    /// The dev container's holder: the run network and alias, plus the
+    /// run's own options. Host mode's bridge is one of Pi's host ports.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn dev_guard(
+        &self,
+        image: &str,
+        mut network_options: Vec<OsString>,
+        mut ports: std::collections::BTreeSet<u16>,
+    ) -> crate::docker::host_guard::GuardSpec {
+        network_options.extend(args(&[
+            "--network",
+            &self.owned.network(),
+            "--network-alias",
+            DEV_ALIAS,
+        ]));
+        if let Some(host) = &self.host {
+            ports.insert(host.bridge_port());
+        }
+        crate::docker::host_guard::GuardSpec {
+            name: self.owned.dev_holder(),
+            image: image.to_owned(),
+            network_options,
+            labels: vec![(LABEL.into(), self.owned.id.clone())],
+            allowed_ports: ports,
+        }
     }
     fn helper_args(&self, mut values: Vec<OsString>) -> Vec<OsString> {
         values.splice(
@@ -545,17 +734,29 @@ impl BrowserRun {
         command.spawn()
     }
     pub fn healthy(&self) -> bool {
+        // The host gateway has no image healthcheck; running is enough. A
+        // quit Chrome is not a failure: the next client starts it again.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let expected = if self.host.is_some() {
+            "true "
+        } else {
+            "true healthy"
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let expected = "true healthy";
         docker(&args(&[
             "inspect",
             "--format",
             "{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
             &self.owned.sidecar(),
         ]))
-        .is_ok_and(|r| r.success && r.stdout == "true healthy")
+        .is_ok_and(|r| r.success && r.stdout.trim_end() == expected.trim_end())
     }
 }
 impl Drop for BrowserRun {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(self.host.take());
         if !self.owned.cleanup() {
             eprintln!(
                 "browser: cleanup incomplete; the next enabled launch will retry owned stale resources"
@@ -631,10 +832,45 @@ fn valid_run_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn valid_viewer_address(value: &str) -> bool {
+/// `127.0.0.1:<port>` exactly, as `docker port` prints a loopback binding.
+#[cfg(target_os = "macos")]
+fn loopback_port(value: &str) -> Option<u16> {
     value
         .strip_prefix("127.0.0.1:")
-        .is_some_and(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+}
+/// Ready when the published gateway answers its health check from the Mac.
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_for_gateway(port: u16) -> Result<()> {
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if CANCELLED.load(Ordering::SeqCst) {
+            return Err(BrowserError::Operation("interrupted"));
+        }
+        let ready = std::net::TcpStream::connect_timeout(
+            &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+            Duration::from_secs(1),
+        )
+        .and_then(|mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            stream.write_all(b"GET /healthz HTTP/1.0\r\n\r\n")?;
+            let mut reply = Vec::new();
+            stream.take(256).read_to_end(&mut reply)?;
+            Ok(reply.starts_with(b"HTTP/1.1 200 "))
+        })
+        .unwrap_or(false);
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(BrowserError::Operation(
+                "host browser gateway did not become ready",
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 fn supported_pi(version: &str) -> bool {
     let numbers: Option<Vec<u32>> = version.split('.').map(|v| v.parse().ok()).collect();
@@ -724,8 +960,20 @@ mod tests {
     #[test]
     fn sidecar_mode_security_and_mount_contract() {
         let (_dir, run) = fixture();
-        for mode in [BrowserMode::Headless, BrowserMode::Interactive] {
-            let values = BrowserRun::sidecar_args(&run, mode, "image").unwrap();
+        for guarded in [None, Some("container:holder")] {
+            let values = BrowserRun::sidecar_args(&run, "image", guarded).unwrap();
+            let pairs: Vec<_> = values
+                .windows(2)
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect();
+            match guarded {
+                // The holder owns the network and the `browser` alias.
+                Some(network) => {
+                    assert!(pairs.contains(&("--network".into(), network.into())));
+                    assert!(!values.iter().any(|v| v == "--network-alias"));
+                }
+                None => assert!(pairs.contains(&("--network-alias".into(), SIDECAR_ALIAS.into()))),
+            }
             let text = values
                 .iter()
                 .map(|x| x.to_string_lossy())
@@ -738,28 +986,17 @@ mod tests {
             assert!(!text.contains("docker.sock"));
             assert!(!text.contains("/workspace"));
             assert!(!text.contains("/home/pi"));
-            assert_eq!(
-                text.contains("127.0.0.1::6080"),
-                mode == BrowserMode::Interactive
-            );
+            assert!(!text.contains("-p "));
+            assert!(!text.contains("::6080"));
             assert!(!text.contains("::3000"));
             assert!(!text.contains("::5900"));
         }
     }
     #[test]
-    fn viewer_and_run_identity_validation() {
+    fn run_identity_and_pi_version_validation() {
         assert!(valid_run_id(&"a".repeat(32)));
         for id in ["", "../x", "not-an-owned-run"] {
             assert!(!valid_run_id(id));
-        }
-        assert!(valid_viewer_address("127.0.0.1:1234"));
-        for value in [
-            "0.0.0.0:1234",
-            "127.0.0.1:0",
-            "127.0.0.1:65536",
-            "127.0.0.1:1234\n0.0.0.0:1234",
-        ] {
-            assert!(!valid_viewer_address(value));
         }
         assert!(supported_pi("0.84.4"));
         assert!(supported_pi("0.85.1"));

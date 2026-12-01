@@ -15,6 +15,8 @@ const CONTROL_DIRS: &[&str] = &[
     RUN_FILES,
     ".pithos-broker",
     ".pithos-browser-runs",
+    // The dedicated host Chrome profile holds that browser's sign-ins.
+    crate::browser::HOST_STATE_DIR,
     ".pithos-home-leases",
     ".docker",
 ];

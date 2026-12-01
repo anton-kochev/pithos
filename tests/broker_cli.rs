@@ -284,7 +284,7 @@ fn config_cannot_grant_broker_or_docker_authority() {
         assert_eq!(
             String::from_utf8_lossy(&result.get_output().stderr),
             format!(
-                "» ERROR: .pithos: unknown top-level key `{key}`; valid keys: `toolchains`, `extras`, `pi`, `sessions`, `postgres`, `env`\n"
+                "» ERROR: .pithos: unknown top-level key `{key}`; valid keys: `toolchains`, `extras`, `pi`, `sessions`, `postgres`, `env`, `host_access`\n"
             )
         );
         assert_eq!(fixture.snapshot(), before);
@@ -369,7 +369,7 @@ fn early_broker_dispatch_keeps_explicit_browser_selection_in_managed_lookup() {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
     let raw = b"toolchains: {}\n";
     for grant in ["--broker=status", "--broker=workspace"] {
-        for flag in ["--browser", "--browser=interactive", "--browser=headless"] {
+        for flag in ["--browser", "--browser=headless"] {
             let f = Fixture::new(Some(std::str::from_utf8(raw).unwrap()));
             // Replace only our fixture symlink, never its installed target.
             fs::remove_file(f.bin.join("docker")).unwrap();

@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "about": "What Pi may send to the host Chrome through the Pithos bridge. Page-scoped domains are allowed whole, minus the denied methods. Browser and Target can reach the whole browser, so only the listed methods pass. A command without a sessionId runs on the browser target and reaches every tab, the human's included: there only Browser and Target methods and the sessionless list pass. Everything else is refused.",
+  "domains": [
+    "CSS",
+    "Console",
+    "DOM",
+    "Debugger",
+    "Emulation",
+    "Fetch",
+    "HeapProfiler",
+    "IO",
+    "Input",
+    "Inspector",
+    "Log",
+    "Network",
+    "Page",
+    "Profiler",
+    "Runtime",
+    "Security",
+    "Storage",
+    "Tracing"
+  ],
+  "methods": [
+    "Browser.cancelDownload",
+    "Browser.close",
+    "Browser.getVersion",
+    "Browser.getWindowBounds",
+    "Browser.getWindowForTarget",
+    "Browser.resetPermissions",
+    "Browser.setDownloadBehavior",
+    "Browser.setWindowBounds",
+    "Target.activateTarget",
+    "Target.attachToTarget",
+    "Target.closeTarget",
+    "Target.createTarget",
+    "Target.detachFromTarget",
+    "Target.getBrowserContexts",
+    "Target.getTargetInfo",
+    "Target.getTargets",
+    "Target.setAutoAttach",
+    "Target.setDiscoverTargets"
+  ],
+  "sessionless": [
+    "Storage.clearCookies",
+    "Storage.getCookies",
+    "Storage.setCookies"
+  ],
+  "deny": [
+    "DOM.setFileInputFiles",
+    "Network.continueInterceptedRequest",
+    "Network.setRequestInterception"
+  ]
+}

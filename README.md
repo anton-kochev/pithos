@@ -52,7 +52,7 @@ pithos help                                 # full command reference
 pithos version                              # print the pithos version
 ```
 
-Pithos owns `--rebuild`, `--no-build`, `--tmux`, `--browser[=interactive|headless]`
+Pithos owns `--rebuild`, `--no-build`, `--tmux`, `--browser[=headless|host]`
 (and the explicit broker grants below). Any other leading option
 starts an opaque argument tail that is forwarded verbatim to Pi, so Pithos also
 works with flags added by newer Pi versions or extensions. Put Pithos options
@@ -222,25 +222,47 @@ is authoritative.
 Browser access is **explicit for each invocation**, not a project default:
 
 ```sh
-pithos --browser                 # interactive Chromium with a loopback viewer
-pithos --browser=interactive     # the same explicit interactive selection
-pithos --browser=headless        # Chromium without a display or viewer
+pithos --browser                 # headless Chromium in a sandboxed sidecar
+pithos --browser=headless        # the same explicit headless selection
+pithos --browser=host            # Pi drives a dedicated Chrome window on this Mac
 pithos build --browser           # prepare client/sidecar images; no services
-pithos --browser --no-build      # cache-only interactive launch
-pithos run --browser bash        # explicit command with browser access
+pithos --browser --no-build      # cache-only headless launch
+pithos run --browser=host bash   # explicit command with browser access
 ```
 
-Without a browser flag, runs and builds are browser-disabled. First use prepares
-an isolated Chromium sidecar image and optional client layer; matching caches are
-reused, and interactive/headless modes share those images. An interactive run
-reports an authenticated loopback viewer; headless starts no display or viewer.
-Inside Pi, `/browser` re-displays the current run's viewer URL and host
-password-file path without reading or revealing the password.
-`--no-build` never fetches missing browser assets. No pithos-kit package or
-second-terminal helper is required. `pithos info` assesses the browser-disabled
-image, not live browser availability or a saved mode.
+Without a browser flag, runs and builds are browser-disabled. Inside Pi,
+`/browser` shows which browser the run has, and `pithos-browser mode` tells Pi.
 
-**Migration:** remove any top-level `browser:` entry from `.pithos`, even if it
+**Headless** starts an isolated Chromium sidecar with no display. First use
+prepares its image; matching caches are reused.
+
+**Host** (macOS with Docker Desktop, Google Chrome installed) opens a separate
+Chrome window with its own persistent profile in
+`~/.config/pithos/browser/profile`. Your everyday Chrome and its sign-ins are
+untouched; sign in to what Pi needs in that window once and it sticks. Pithos
+holds Chrome's control pipe itself, so no debugging port exists for other
+processes or containers. Pi reaches it through a per-run, token-gated bridge
+that:
+
+- shows Pi only the tabs it opened, their popups and frames, never your tabs;
+- refuses `file:` and other non-web URLs, downloads, file uploads and drops,
+  permission grants, extensions and browser-wide sessions;
+- routes `localhost`, `pithos-app` and `pithos-app-<hash>` into the run through
+  a small locked-down gateway container, so `http://localhost:<port>` reaches an
+  app Pi serves on `0.0.0.0` (as in headless mode). Other sites load from
+  your Mac through a Pithos filter that refuses your Mac's own addresses:
+  `127.0.0.1` and other loopback hosts, `0.0.0.0`, your Mac's network
+  addresses, and public names that resolve to them (such as `localtest.me`).
+  Your Mac's local services are out of reach, `host_access` ports included.
+
+Pi can still act as you on any site signed in to that profile and change its
+site data; treat those sign-ins accordingly. One run at a time may use the host
+browser. Quitting the window is fine: the next browser command opens it again.
+Exiting Pithos closes it. It works with `--broker` too.
+
+**Migration:** interactive mode and its loopback viewer were removed;
+`--browser=interactive` is refused. Use `--browser=host` to watch Pi work, or
+`--browser` for headless. Remove any top-level `browser:` entry from `.pithos`, even if it
 says `enabled: false`. It is now rejected with migration guidance. Put the browser
 flag before Pi options or a container command; duplicate selections and invalid
 modes are errors. Flags after `--pi`, `--`, or another opaque tail are not Pithos
@@ -262,7 +284,7 @@ broker runs every Docker operation for it:
 ```sh
 pithos --broker=workspace   # Pi plus app tools and project services
 pithos --broker=status      # Pi plus a read-only broker status endpoint only
-pithos --broker=workspace --browser           # app tools plus interactive browser
+pithos --broker=workspace --browser           # app tools plus headless browser
 pithos --broker=status --browser=headless     # read-only broker plus headless browser
 ```
 
@@ -272,8 +294,8 @@ Linux is not verified yet.
 - **Pi only.** A broker run launches Pi with its fixed command. `--tmux`,
   `--rebuild`, `--no-build`, Pi arguments and container commands are refused.
   `.pithos` must already exist. `pi.extensions` work as usual; add a browser
-  flag explicitly to either broker grant. Interactive runs print the viewer URL
-  at startup. Workspace app/Postgres networking remains available without a browser.
+  flag explicitly to either broker grant.
+  Workspace app/Postgres networking remains available without a browser.
   `pithos build --browser` prewarms legacy images, not broker identity-specific images.
 - **App tools** (`--broker=workspace` only). Pi gets `pithos_app_build`,
   `pithos_app_run`, `pithos_app_status`, `pithos_app_logs` and
@@ -347,6 +369,35 @@ and exposes it to Pi. Take a screenshot to your host clipboard, then press
 running container and protected by a random per-run token; only image data is
 exposed. Linux hosts require `wl-paste` or `xclip`; macOS and Windows use built-in
 clipboard tools.
+
+### Host guard
+
+Pi can't reach services on your machine. Without a guard, Docker Desktop for
+macOS lets any container reach everything listening on your Mac through
+`host.docker.internal` (or Docker Desktop's host IP), including services bound
+only to `127.0.0.1`; on Linux, a container reaches every service bound to a
+host address. Before Pi starts, Pithos loads firewall rules into the network
+of each container that runs Pi's code or that Pi drives (Pi itself, the
+headless browser, and the broker's apps and Postgres). They reject traffic to
+your machine's addresses, except Pithos's own per-run services: clipboard, web
+search, the broker and the host browser bridge. The rules are loaded by a
+short-lived helper; nothing Pi runs can change them. If Pithos can't apply
+the rules and prove a test port on your machine is unreachable, the run does
+not start.
+
+To let Pi, its headless browser and the broker's apps reach a service on your
+machine, list its port in `.pithos`:
+
+```yaml
+host_access:
+  ports: [5432] # e.g. Postgres on your Mac, at host.docker.internal:5432
+```
+
+Pithos prints the allowed ports at launch. The internet and other machines on
+your network stay reachable. The guard needs `iptables` in the base image; a
+normal launch refreshes the base and rebuilds the project image. Runs on other
+platforms are not guarded. Verified on Docker Desktop for macOS; native Linux
+is not verified yet.
 
 ### Observing the agent (`--tmux`)
 
@@ -473,6 +524,13 @@ UI. To use it, declare Atlas as shown above, restart Pithos, and run
 For Pi stalls, silent print-mode runs, session recovery, and Pithos Kit
 extension diagnostics, see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
+- **"host guard: … base image predates the Pithos host guard"**: the base image
+  has no `iptables`. Launch without `--no-build` to refresh the published base,
+  or run `pithos rebuild-base` from the Pithos source tree.
+- **Pi can't reach a service on your machine** (a database or API on
+  `host.docker.internal`): the [host guard](#host-guard) blocks it. List its
+  port under `host_access.ports` in `.pithos`.
+
 ## What's in the container
 
 The base image bundles Node 24 for Pithos infrastructure and the Pi coding agent,
@@ -510,3 +568,10 @@ pithos run -- env GIT_USER_NAME="Your Name" GIT_USER_EMAIL="you@example.com" boo
 It sets your git identity and walks through the `gh auth login` device flow. The
 token persists in the project's named volume and is accessible inside Pi's
 container, so this is a one-time step per project.
+
+**Network reach.** Pi's container reaches the internet and other machines on
+your network. The [host guard](#host-guard) blocks services on your own
+machine, except Pithos's per-run services (each behind a per-run token) and
+ports you list in `host_access`. With `--browser=host`, Chrome runs on your
+Mac; a Pithos filter keeps it off your Mac's own services (see
+[Browser access](#browser-access-experimental)).

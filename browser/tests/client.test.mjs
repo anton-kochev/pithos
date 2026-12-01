@@ -6,7 +6,7 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import { invoke, argumentsFor, redact, validateEndpoint, privateConnection } from '../client/client.mjs';
+import { invoke, argumentsFor, redact, validateEndpoint, validateHost, connection, privateConnection } from '../client/client.mjs';
 
 const token = 'a'.repeat(64);
 const endpoint = `ws://browser:3000/${token}`;
@@ -85,5 +85,50 @@ test('CLI uses private config, a fixed session and sanitized environment/output'
       return {stdout:'snapshot',stderr:''};
     }});
     assert.equal(snapshot.code,0);
+  } finally { await rm(root, {recursive:true,force:true}); }
+});
+
+const hostSettings = {mode:'host', endpoint:'ws://host.docker.internal:49152/cdp', token};
+test('host mode accepts only the Pithos bridge on host.docker.internal with a full token', () => {
+  assert.deepEqual(validateHost(hostSettings), hostSettings);
+  for (const extra of [
+    {endpoint:'ws://host.docker.internal:49152/json'}, {endpoint:'ws://example.com:49152/cdp'},
+    {endpoint:'ws://host.docker.internal:0/cdp'}, {endpoint:'ws://host.docker.internal:65536/cdp'},
+    {endpoint:'wss://host.docker.internal:49152/cdp'}, {endpoint:'ws://host.docker.internal:49152/cdp?x'},
+    {endpoint:'ws://host.docker.internal:49152/cdp\n'}, {token:token.slice(1)}, {token:token.toUpperCase()},
+    {mode:'headless'}, {extra:1},
+  ]) assert.throws(() => connection({...hostSettings, ...extra}), JSON.stringify(extra));
+  const owned = connection(hostSettings);
+  assert.equal(owned.mode, 'host');
+  assert.deepEqual(owned.browser, {browserName:'chromium', cdpEndpoint:hostSettings.endpoint, cdpHeaders:{Authorization:`Bearer ${token}`}, cdpTimeout:15000});
+  assert.equal(connection({endpoint}).mode, 'headless');
+  for (const bad of [null, [], 'x', {}]) assert.throws(() => connection(bad));
+});
+test('host mode writes a CDP config and never prints the bridge token', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pithos-client-host-'));
+  const config = path.join(root, 'secret.json');
+  await writeFile(config, JSON.stringify(hostSettings), {mode: 0o400});
+  try {
+    const mode = await invoke(['mode'], {root:path.join(root,'state'), config, execute: async () => { throw new Error('mode must not start the CLI'); }});
+    assert.deepEqual(mode, {code:0, stdout:'host\n', stderr:''});
+    const result = await invoke(['open'], { root: path.join(root,'state'), config, execute: async (_file,args) => {
+      assert.equal(args.some(a => a.includes(token)), false);
+      const settings = JSON.parse(await readFile(args.at(-1).slice('--config='.length), 'utf8'));
+      assert.equal(settings.browser.cdpEndpoint, hostSettings.endpoint);
+      assert.equal(settings.browser.remoteEndpoint, undefined);
+      throw {stdout: `Authorization: Bearer ${token}`, stderr: `connect ${hostSettings.endpoint}`, code: 1};
+    }});
+    assert.equal(result.code, 1);
+    assert.equal(JSON.stringify(result).includes(token), false);
+    assert.equal(JSON.stringify(result).includes('49152'), false);
+    assert.throws(() => argumentsFor(['mode', 'x'], '/a'));
+  } finally { await rm(root, {recursive:true,force:true}); }
+});
+test('headless mode reports itself', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pithos-client-mode-'));
+  const config = path.join(root, 'secret.json');
+  await writeFile(config, JSON.stringify({endpoint}), {mode: 0o400});
+  try {
+    assert.equal((await invoke(['mode'], {root:path.join(root,'state'), config})).stdout, 'headless\n');
   } finally { await rm(root, {recursive:true,force:true}); }
 });

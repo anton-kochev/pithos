@@ -2,6 +2,8 @@
 #[path = "fixtures/bounded.rs"]
 mod bounded;
 
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use pithos::{
     broker::{
         credential::RunCredential,
@@ -89,6 +91,14 @@ a=sys.argv[5:]
 def emit(v): print(json.dumps(v))
 def opt(k): return a[a.index(k)+1]
 def mode(k): return (root/k).exists()
+# The live holder (see fixtures/fake-guard.py) whose namespace `network` names.
+def holder_of(network):
+    assert network.startswith('container:'), network
+    state=pathlib.Path(os.path.dirname(os.path.realpath(sys.argv[0])))/'fake-guard-state'
+    for marker in state.iterdir():
+        if hashlib.sha256(marker.name.encode()).hexdigest()==network.split(':',1)[1]:
+            return json.loads(marker.read_text())
+    raise AssertionError('no live holder for '+network)
 # A workspace-grant coordinator always puts Pi on the owned run network.
 def on_network(): return mode('network') or (mode('host-coordinator') and not mode('host-status'))
 def home_volume(): return __HOST_VOLUME__ if mode('host-coordinator') else 'pi-home'
@@ -159,7 +169,10 @@ elif a[0]=='run':
     mounts=[]; hosts=[]
     extra_host_indices=[i for i,v in enumerate(a) if v=='--add-host']
     assert not any(v.startswith('--add-host=') for v in a)
-    extra_hosts=[a[i+1] for i in extra_host_indices]
+    # Pi's container joins its holder; the holder carries network options.
+    assert not extra_host_indices and '--network-alias' not in a and '--network=bridge' not in a
+    holder=holder_of(opt('--network')) if pi else []
+    extra_hosts=[holder[i+1] for i,v in enumerate(holder) if v=='--add-host']
     for i,v in enumerate(a):
         if v!='--mount': continue
         kv=dict((p.split('=',1)+[''])[:2] for p in next(csv.reader([a[i+1]])))
@@ -179,11 +192,12 @@ elif a[0]=='run':
     if pi:
         assert all(os.isatty(fd) for fd in [0,1,2]) and os.tcgetpgrp(0)==os.getpgrp()
         assert '-it' in a and '--read-only' not in a
+        def hopt(k): return holder[holder.index(k)+1]
         if on_network():
             network=json.loads((root/'network.json').read_text())['name']
-            assert '--network=bridge' not in a and opt('--network')==network and opt('--network-alias')=='pithos-app'
+            assert '--network=bridge' not in holder and hopt('--network')==network and hopt('--network-alias')=='pithos-app'
         else:
-            assert '--network=bridge' in a and '--network' not in a
+            assert '--network=bridge' in holder and '--network' not in holder
         assert opt('--workdir')==str(root/'work,\"space')
         # A workspace-grant coordinator also mounts the broker's Pi extension.
         extension=(mode('host-coordinator') and not mode('host-status')) or mode('viewer-workspace')
@@ -208,17 +222,14 @@ elif a[0]=='run':
             assert by['/run/pithos-browser/skills']['Source']==str(skills)
             assert by['/run/pithos-browser/client.json']['Source']==str(skills.parent/'client.json')
             assert not by['/run/pithos-browser/skills']['RW'] and not by['/run/pithos-browser/client.json']['RW']
-            assert (skills/'viewer.mjs').is_file() and (skills/'browser-automation/SKILL.md').is_file()
-            assert not (skills/'server.json').exists() and not (skills/'viewer-password').exists()
-            metadata=json.loads((skills/'viewer.json').read_text())
-            expected={'version':1,'mode':'headless'} if mode('viewer-headless') else {
-                'version':1,'mode':'interactive','url':'http://127.0.0.1:'+(root/'viewer-port').read_text()+'/',
-                'passwordPath':str(skills.parent/'viewer-password')}
-            assert metadata==expected, metadata
+            assert (skills/'browser-command.mjs').is_file() and (skills/'browser-automation/SKILL.md').is_file()
+            assert not (skills/'server.json').exists() and not (skills.parent/'viewer-password').exists()
+            metadata=json.loads((skills/'browser.json').read_text())
+            assert metadata=={'version':2,'mode':'headless'}, metadata
             server=json.loads((skills.parent/'server.json').read_text())
             assert server['capability'] not in json.dumps(metadata)
-            assert server.get('password','no-password-canary') not in json.dumps(metadata)
-            assert all(m['Source'] not in [str(skills.parent/'server.json'),str(skills.parent/'viewer-password')] for m in mounts)
+            assert 'password' not in server
+            assert all(m['Source']!=str(skills.parent/'server.json') for m in mounts)
             (root/'metadata-observed.json').write_text(json.dumps(metadata))
         ws=str(root/'work,\"space')
         assert by[ws]['Source']==ws and by[ws]['RW'] and '/workspace' not in by
@@ -274,13 +285,13 @@ elif a[0]=='run':
         expected_hosts=['host.docker.internal:'+gateway] if access=='linux-host-gateway' else []
         assert extra_hosts==expected_hosts
         if access=='linux-host-gateway': assert r['spec']['operation']['gateway']==gateway
-        assert all(i<a.index(__IMAGE__) for i in extra_host_indices)
+        assert all(i<holder.index(holder[-1]) for i,v in enumerate(holder) if v=='--add-host')
         assert not any(k.startswith('DOCKER_') or k.startswith('PITHOS_') for k in os.environ)
         if mode('host-coordinator'): assert (set(os.environ) - set(('__CF_USER_TEXT_ENCODING','SDKROOT','CPATH','LIBRARY_PATH','MANPATH'))).issubset({'LC_CTYPE'})
         expected_cmd=(__PI_LAUNCH_ARGV__+(['--extension','/run/pithos-broker/extension.mjs'] if extension else []) if mode('host-coordinator') else ['pi','private-host-prompt'] if mode('explicit') else ['pi','--skill','/run/pithos-browser/skills/browser-automation'] if mode('browser') else ['pi','--session-dir','/home/pi/.pi/agent/sessions'])
         if mode('viewer-runtime') and not mode('viewer-empty-command'): expected_cmd=__PI_LAUNCH_ARGV__
         if mode('viewer-workspace'): expected_cmd+=['--extension','/run/pithos-broker/extension.mjs']
-        if mode('viewer-runtime'): expected_cmd+=['--extension','/run/pithos-browser/skills/viewer.mjs']
+        if mode('viewer-runtime'): expected_cmd+=['--extension','/run/pithos-browser/skills/browser-command.mjs']
         assert cmd==expected_cmd, cmd
         credential=json.loads((root/'credential/broker-client.json').read_text())
         token=credential['token']; endpoint=credential['endpoint']
@@ -295,7 +306,7 @@ elif a[0]=='run':
     cid=format(len(manifest['resources']),'064x')
     c={'id':cid,'name':'/'+r['name'],'image':__IMAGE__,
        'config':{'Image':__IMAGE__,'User':__USER__,'Entrypoint':[entry],'Cmd':cmd,'Labels':labels,'Volumes':None,'Tty':pi,'OpenStdin':pi,'AttachStdin':pi,'AttachStdout':pi,'AttachStderr':pi,'StdinOnce':pi,'WorkingDir':r['spec']['operation']['workspace'] if pi else ''},
-       'host':{'NetworkMode':(opt('--network') if on_network() else 'bridge') if pi else 'none','ReadonlyRootfs':not pi,'Privileged':False,'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges'],'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'','IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':extra_hosts or None},
+       'host':{'NetworkMode':opt('--network') if pi else 'none','ReadonlyRootfs':not pi,'Privileged':False,'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges'],'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'','IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':extra_hosts or None},
        'mounts':mounts,'state':{'Status':'running' if pi and mode('detached') else 'exited','Running':pi and mode('detached'),'ExitCode':0,'Error':'','OOMKilled':False,'Dead':False}}
     if pi and mode('engine-failed'): c['state']['ExitCode']=7
     # Docker Desktop may record shared host paths under its VM mount.
@@ -340,7 +351,7 @@ elif a[:2]==['container','rm']:
     r=json.loads((root/'run/resources.json').read_text())['resources'][-1]
     assert r['local_reaped'] and r['observed_id']==c['id']
     if mode('viewer-runtime') and c['config']['Tty']:
-        assert (root/'credential/browser/skills/viewer.json').exists(), 'files must outlive Pi'
+        assert (root/'credential/browser/skills/browser.json').exists(), 'files must outlive Pi'
     (root/'container.json').unlink()
 else: sys.exit(99)
 "#
@@ -361,7 +372,12 @@ else: sys.exit(99)
                 identity(),
                 &ImmutableImageId::new(&format!("sha256:{}", "b".repeat(64))).unwrap(),
             ).unwrap()).unwrap());
-        fs::write(root.path().join("docker"), script).unwrap();
+        fs::write(
+            root.path().join("docker"),
+            fake_guard::hooked(&script, fake_guard::PY_HOOK),
+        )
+        .unwrap();
+        fake_guard::install(root.path());
         fs::set_permissions(
             root.path().join("docker"),
             fs::Permissions::from_mode(0o700),
@@ -374,13 +390,15 @@ else: sys.exit(99)
         }
     }
     fn docker(&self, shutdown: Shutdown) -> ManagedDocker {
-        ManagedDocker::new(
+        let mut docker = ManagedDocker::new(
             &self.root.path().join("docker"),
             &format!("unix://{}", self.root.path().join("socket").display()),
             &self.root.path().join("config"),
             shutdown,
         )
-        .unwrap()
+        .unwrap();
+        docker.configure_host_guard(&image(), Default::default());
+        docker
     }
     fn workspace(&self) -> PathBuf {
         self.root.path().join("work,\"space")
@@ -455,9 +473,7 @@ fn pi_fixture() {
         if mode.ends_with("-status") {
             f.mode("host-status");
         }
-        let browser = if mode.contains("interactive") {
-            pithos::browser::BrowserSelection::Enabled(pithos::browser::BrowserMode::Interactive)
-        } else if mode.contains("headless") {
+        let browser = if mode.contains("headless") {
             pithos::browser::BrowserSelection::Enabled(pithos::browser::BrowserMode::Headless)
         } else {
             pithos::browser::BrowserSelection::Disabled
@@ -604,14 +620,8 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
             )
             .unwrap();
             assert_eq!(observed["mode"], mode.as_str());
-            assert_eq!(
-                observed["published"],
-                mode == pithos::browser::BrowserMode::Interactive
-            );
-            assert_eq!(
-                observed.get("password").is_some(),
-                mode == pithos::browser::BrowserMode::Interactive
-            );
+            assert_eq!(observed["published"], false);
+            assert!(observed.get("password").is_none());
             let deadline = Instant::now() + Duration::from_secs(10);
             let terminal = loop {
                 let poll = failure.poll_cleanup();
@@ -839,6 +849,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
                 extensions: None,
                 postgres: None,
                 env: None,
+                host_ports: Default::default(),
             },
         )
         .unwrap();
@@ -1077,6 +1088,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
             workspace: &f.workspace(),
             credential: &c,
             command: &command,
+            host_ports: &[],
             host_access: if mode == "docker-desktop" || mode == "desktop-extra-hosts" {
                 HostAccess::DockerDesktop
             } else {
@@ -1251,6 +1263,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
                     workspace: &f.workspace(),
                     credential: &c,
                     command: &command,
+                    host_ports: &[],
                     host_access: HostAccess::Offline,
                     network: None,
                     browser: None,
@@ -1331,6 +1344,7 @@ fn browser_fixture(f: &Fixture, mode: &str) {
             workspace: &f.workspace(),
             credential: &c,
             command: &command,
+            host_ports: &[],
             host_access: HostAccess::Offline,
             network: Some(&network),
             browser: with_files.then_some(PiBrowser {
@@ -1671,6 +1685,7 @@ fn start_requires_matching_probes_and_rechecks_host_paths_and_home_before_intent
                         workspace: &f.workspace(),
                         credential: &c,
                         command: &[],
+                        host_ports: &[],
                         host_access: HostAccess::Offline,
                         network: None,
                         browser: None,
@@ -1803,6 +1818,7 @@ fn start_requires_matching_probes_and_rechecks_host_paths_and_home_before_intent
                     &c
                 },
                 command: &command,
+                host_ports: &[],
                 host_access: HostAccess::Offline,
                 network: None,
                 browser: None,
@@ -1851,6 +1867,7 @@ fn workspace_cannot_mutate_a_frozen_docker_selection_alias() {
         shutdown.clone(),
     )
     .unwrap();
+    docker.configure_host_guard(&image(), Default::default());
     let mut m = f.manifest();
     let c = f.credential();
     let volume = VolumeName::new("pi-home").unwrap();
@@ -1870,6 +1887,7 @@ fn workspace_cannot_mutate_a_frozen_docker_selection_alias() {
                     workspace: &f.workspace(),
                     credential: &c,
                     command: &[],
+                    host_ports: &[],
                     host_access: HostAccess::Offline,
                     network: None,
                     browser: None,
@@ -1921,10 +1939,8 @@ fn known_interactive_preexec_failures_leave_no_daemon_debt() {
 
 #[test]
 fn selected_host_coordinator_propagates_image_mode_files_and_fatal_cleanup() {
-    for mode in ["interactive", "headless"] {
-        for grant in ["status", "workspace"] {
-            run_fixture(&format!("host-coordinator-{mode}-{grant}"));
-        }
+    for grant in ["status", "workspace"] {
+        run_fixture(&format!("host-coordinator-headless-{grant}"));
     }
 }
 
@@ -1936,7 +1952,10 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
 
     f.mode("viewer-runtime");
     f.mode("network");
-    let headless = mode.contains("headless");
+    assert!(
+        mode.contains("headless"),
+        "managed browser runtimes are headless"
+    );
     let workspace = mode.contains("workspace");
     let empty_command = mode.contains("empty-command") || mode.contains("empty-image-command");
     let command_failure = mode.contains("empty-image-command");
@@ -1945,9 +1964,6 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
     }
     if empty_command {
         f.mode("viewer-empty-command");
-    }
-    if headless {
-        f.mode("viewer-headless");
     }
     if workspace {
         f.mode("viewer-workspace");
@@ -1958,10 +1974,9 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
     if mode.contains("write-symlink") {
         f.mode("viewer-write-symlink");
     }
-    fs::write(f.root.path().join("viewer-port"), "49153").unwrap();
     fs::write(f.root.path().join("metadata-canary"), "must not overwrite").unwrap();
     let executable = f.root.path().join("docker");
-    let extra = include_str!("fixtures/broker-viewer-docker.py")
+    let extra = include_str!("fixtures/broker-browser-docker.py")
         .replace(
             "__USER__",
             &serde_json::to_string(&identity().docker_user()).unwrap(),
@@ -2004,17 +2019,14 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
             },
             interactive_limits: InteractiveLimits::default(),
             browser: Some(RuntimeBrowser {
-                mode: if headless {
-                    BrowserMode::Headless
-                } else {
-                    BrowserMode::Interactive
-                },
-                image: ImmutableImageId::new(&format!("sha256:{}", "c".repeat(64))).unwrap(),
+                mode: BrowserMode::Headless,
+                image: Some(ImmutableImageId::new(&format!("sha256:{}", "c".repeat(64))).unwrap()),
             }),
             stage_root: None,
             extensions: workspace.then(|| "x\tnpm:1.0\n".into()),
             postgres: None,
             env: None,
+            host_ports: Default::default(),
         },
     )
     .unwrap();
@@ -2044,7 +2056,6 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
         );
     } else {
         result.unwrap();
-        assert_eq!(runtime.browser_viewer().is_none(), headless);
         let cleanup = runtime.run_until_terminal(Duration::from_millis(2));
         let error = fs::read_to_string(f.root.path().join("docker-error")).unwrap_or_default();
         assert!(error.is_empty(), "fake Docker contract: {error}");
@@ -2055,10 +2066,7 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
             &fs::read(f.root.path().join("metadata-observed.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            metadata["mode"],
-            if headless { "headless" } else { "interactive" }
-        );
+        assert_eq!(metadata["mode"], "headless");
     }
     assert_eq!(
         fs::read_to_string(f.root.path().join("metadata-canary")).unwrap(),
@@ -2084,7 +2092,7 @@ fn viewer_runtime_fixture(f: &Fixture, mode: &str) {
 #[test]
 fn broker_browser_metadata_write_failure_uses_normal_cleanup() {
     run_fixture("viewer-runtime-headless-write-file");
-    run_fixture("viewer-runtime-interactive-write-symlink");
+    run_fixture("viewer-runtime-headless-write-symlink");
 }
 
 #[test]
@@ -2096,21 +2104,17 @@ fn broker_browser_empty_image_command_is_rejected_before_pi_start() {
 fn broker_browser_empty_command_keeps_the_immutable_image_default() {
     for mode in [
         "viewer-runtime-headless-status-empty-command",
-        "viewer-runtime-interactive-status-empty-command",
         "viewer-runtime-headless-workspace-empty-command",
-        "viewer-runtime-interactive-workspace-empty-command",
     ] {
         run_fixture(mode);
     }
 }
 
 #[test]
-fn broker_browser_viewer_is_ready_before_pi_start() {
+fn broker_browser_is_ready_before_pi_start() {
     for mode in [
         "viewer-runtime-headless-status",
-        "viewer-runtime-interactive-status",
         "viewer-runtime-headless-workspace",
-        "viewer-runtime-interactive-workspace",
     ] {
         run_fixture(mode);
     }

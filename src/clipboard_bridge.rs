@@ -56,6 +56,11 @@ impl ClipboardBridge {
 
     /// URL visible from inside Docker. The bearer token is embedded in the path
     /// so the shell shim can stay dependency-free.
+    /// The host TCP port the container reaches the bridge on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub fn container_url(&self) -> String {
         container_url(self.port, &self.token)
     }

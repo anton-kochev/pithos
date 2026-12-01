@@ -145,7 +145,7 @@ fn host_inputs_validation_child_fixture() {
     for (yaml, selection, expected) in [
         (
             base.as_slice(),
-            BrowserSelection::Enabled(BrowserMode::Interactive),
+            BrowserSelection::Enabled(BrowserMode::Host),
             [launch.clone(), skill.clone()].concat(),
         ),
         (

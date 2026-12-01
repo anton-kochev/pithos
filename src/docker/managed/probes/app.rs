@@ -82,6 +82,17 @@ impl ManagedDocker {
         image_cache::verify_app(self, inputs.image, &run, inputs.app)?;
         let host = crate::broker::app::app_host(&run, inputs.app);
         let user = HostIdentity::new(APP_USER.0, APP_USER.1).map_err(|_| ProbeError::Failed)?;
+        // The app is Pi's code: it reaches the host only on the project's
+        // `host_access` ports. Its holder owns the network and the alias.
+        let guard = self.start_guard(
+            &[
+                "--network".into(),
+                inputs.network.name().to_owned(),
+                "--network-alias".into(),
+                host.clone(),
+            ],
+            self.project_ports(),
+        )?;
         let spec = spec(
             inputs.image,
             user,
@@ -89,6 +100,7 @@ impl ManagedDocker {
                 network: inputs.network.name().to_owned(),
                 logical: inputs.app.to_owned(),
                 host: host.clone(),
+                holder: Some(guard.id().to_owned()),
             },
             inputs.command,
         )?;
@@ -102,9 +114,7 @@ impl ManagedDocker {
         }
         args.extend([
             "--network".into(),
-            inputs.network.name().to_owned(),
-            "--network-alias".into(),
-            host.clone(),
+            guard.network(),
             "--user".into(),
             user.docker_user(),
             "--cap-drop=ALL".into(),
@@ -117,6 +127,7 @@ impl ManagedDocker {
             r.image.clone(),
         ]);
         args.extend(inputs.command.iter().cloned());
+        self.guards.push((r.name.clone(), guard));
         let stdout = self.spawn_owned(resources, &mut r, &args)?;
         let id = self.observe_created(resources, &mut r, &stdout)?;
         let deadline = std::time::Instant::now() + START_TIMEOUT;
@@ -227,7 +238,10 @@ impl ManagedDocker {
         id: &str,
         budget: &mut CleanupBudget,
     ) -> Result<AppState, ProbeError> {
-        let ProbeKind::App { network, .. } = &r.spec.operation else {
+        let ProbeKind::App {
+            network, holder, ..
+        } = &r.spec.operation
+        else {
             return Err(ProbeError::Indeterminate);
         };
         let bytes =
@@ -246,7 +260,7 @@ impl ManagedDocker {
             || c["OpenStdin"] != false
             || !labels_match(&r.labels, &c["Labels"])
             || !null_or_empty_object(&c["Volumes"])
-            || h["NetworkMode"] != network.as_str()
+            || h["NetworkMode"] != network_mode(network, holder.as_deref())
             || h["ReadonlyRootfs"] != true
             || h["Privileged"] != false
             || h["PublishAllPorts"] != false

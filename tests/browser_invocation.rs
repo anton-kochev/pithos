@@ -1,5 +1,7 @@
 //! Invocation-level fake Docker coverage; never provisions a real container.
 #![cfg(unix)]
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 use assert_cmd::Command;
 use pithos::browser::{BrowserClientLayer, BrowserMode, BrowserSelection};
 use serde_json::{Value, json};
@@ -74,13 +76,14 @@ impl Fixture {
                 mount = dict(p.split('=', 1) for p in next(csv.reader([args[i+1]])) if '=' in p)
                 if mount.get('target') == '/home/pi/.agents/skills/pithos-browser':
                     assert 'readonly' in args[i+1]
-                    metadata = os.path.join(mount['source'], 'viewer.json')
-                    data['viewer_metadata'] = json.load(open(metadata))
-                    data['viewer_metadata_mode'] = os.stat(metadata).st_mode & 0o777
-                    assert os.path.isfile(os.path.join(mount['source'], 'viewer.mjs'))
+                    metadata = os.path.join(mount['source'], 'browser.json')
+                    data['command_metadata'] = json.load(open(metadata))
+                    data['command_metadata_mode'] = os.stat(metadata).st_mode & 0o777
+                    assert os.path.isfile(os.path.join(mount['source'], 'browser-command.mjs'))
 "#);
         fs::write(bin.join("docker"), script).unwrap();
         fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
+        fake_guard::install(&bin);
         let f = Self { root, project, bin };
         f.set(json!({"resources":{}, "calls":[], "images":{hash(BrowserClientLayer::Absent):id('b'), hash(BrowserClientLayer::Included):id('d')}}));
         f
@@ -104,7 +107,7 @@ impl Fixture {
 
 #[test]
 fn enabled_pi_retrieval_has_metadata_and_hint_before_start_even_with_tmux_and_opaque_tail() {
-    for mode in ["interactive", "headless"] {
+    for mode in ["headless"] {
         for tmux in [false, true] {
             let f = Fixture::new();
             let flag = format!("--browser={mode}");
@@ -132,23 +135,12 @@ fn enabled_pi_retrieval_has_metadata_and_hint_before_start_even_with_tmux_and_op
             expected.extend(pithos::dockerfile::PI_LAUNCH_ARGV.map(|s| json!(s)));
             expected.extend([
                 json!("--extension"),
-                json!(pithos::browser::viewer::LEGACY_EXTENSION),
+                json!(pithos::browser::command::LEGACY_EXTENSION),
             ]);
             expected.extend(tail.map(|s| json!(s)));
             assert_eq!(&dev[image + 1..], expected);
-            let metadata = &state["viewer_metadata"];
-            let expected = if mode == "interactive" {
-                let path = metadata["passwordPath"].as_str().unwrap();
-                assert!(
-                    std::path::Path::new(path)
-                        .starts_with(f.root.path().join(".pithos-browser-runs"))
-                );
-                json!({"version":1, "mode":mode, "url":"http://127.0.0.1:49152/", "passwordPath":path})
-            } else {
-                json!({"version":1, "mode":mode})
-            };
-            assert_eq!(metadata, &expected);
-            assert_eq!(state["viewer_metadata_mode"], 0o600);
+            assert_eq!(state["command_metadata"], json!({"version":2, "mode":mode}));
+            assert_eq!(state["command_metadata_mode"], 0o600);
             assert!(String::from_utf8_lossy(&output.stderr).contains("use /browser"));
             assert!(state["resources"].as_object().unwrap().is_empty());
             assert_eq!(
@@ -163,7 +155,8 @@ fn enabled_pi_retrieval_has_metadata_and_hint_before_start_even_with_tmux_and_op
 
 #[test]
 fn selected_legacy_run_starts_the_requested_mode_with_client_image() {
-    for mode in [BrowserMode::Interactive, BrowserMode::Headless] {
+    {
+        let mode = BrowserMode::Headless;
         let f = Fixture::new();
         let flag = format!("--browser={}", mode.as_str());
         let result = f
@@ -193,11 +186,9 @@ fn selected_legacy_run_starts_the_requested_mode_with_client_image() {
             !stderr.contains("use /browser"),
             "no injected extension for explicit commands"
         );
-        assert!(!dev.contains(&json!(pithos::browser::viewer::LEGACY_EXTENSION)));
-        assert_eq!(
-            stderr.contains("viewer: http://127.0.0.1:"),
-            mode == BrowserMode::Interactive
-        );
+        assert!(!dev.contains(&json!(pithos::browser::command::LEGACY_EXTENSION)));
+        assert!(!stderr.contains("viewer"));
+        assert!(stderr.contains("headless Chromium ready"));
         assert!(
             state["resources"].as_object().unwrap().is_empty(),
             "owned resources leaked: {state}"
@@ -306,7 +297,7 @@ fn builds_use_private_selected_dockerfile_despite_public_emission_race() {
 
 #[test]
 fn enabled_cache_only_misses_preserve_mode_in_recovery_without_fetching() {
-    for mode in ["interactive", "headless"] {
+    for mode in ["headless"] {
         for miss in ["project", "sidecar"] {
             let f = Fixture::new();
             let mut state = f.state();

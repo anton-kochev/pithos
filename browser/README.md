@@ -1,6 +1,6 @@
 # Optional browser access
 
-**Experimental implementation.** The launcher, client, sidecar, viewer and skill
+**Experimental implementation.** The launcher, client, sidecar, host bridge and skill
 are wired together. Historical Apple Silicon Docker Desktop results are recorded
 in [`VERIFICATION.md`](VERIFICATION.md); they predate CLI-only browser opt-in.
 The updated [`MACOS-ACCEPTANCE.md`](MACOS-ACCEPTANCE.md) instructions must be rerun
@@ -11,7 +11,7 @@ The pinned Playwright CLI currently requires an **alpha** runtime. Review the
 
 - [Enable](#enable-for-this-invocation)
 - [Migration](#migration-from-project-configuration)
-- [Viewer and handoff](#interactive-viewer-and-human-handoff)
+- [Host mode](#host-mode-a-dedicated-chrome-on-the-mac)
 - [Applications, CLI and screenshots](#local-applications-cli-and-screenshots)
 - [Isolation, lifecycle and troubleshooting](#isolation-lifecycle-and-troubleshooting)
 - [Verification](#verification-and-remaining-acceptance)
@@ -21,36 +21,36 @@ The pinned Playwright CLI currently requires an **alpha** runtime. Review the
 Keep `.pithos` browser-free (a minimal project uses `toolchains: {}`), then choose:
 
 ```sh
-pithos --browser                 # interactive (the bare flag's default)
-pithos --browser=interactive     # interactive with an authenticated viewer
-pithos --browser=headless        # true headless; no display or viewer
+pithos --browser                 # headless (the bare flag's default)
+pithos --browser=headless        # true headless Chromium sidecar
+pithos --browser=host            # a dedicated Chrome window on this Mac
 pithos build --browser           # prewarm client and sidecar images only
 pithos --browser --no-build      # launch from existing caches without fetching
 pithos run --browser bash        # explicit command with the same browser environment
-pithos --broker=workspace --browser          # managed Pi and app tools
+pithos --broker=workspace --browser          # managed Pi and app tools (headless)
 pithos --broker=status --browser=headless    # managed Pi and read-only broker
 ```
 
 First use builds the optional client layer and pinned sidecar image; subsequent
-launches reuse matching caches. Interactive/headless modes share enabled images,
+launches reuse matching caches. Headless and host modes share the client layer,
 while browser-disabled client images have separate fingerprints. No host
 Node/Python or pithos-kit package is needed. Selection is never persisted, and
 cannot change browser availability inside an already-running Pi session.
 
 - No browser flag: disabled. No browser build/download, client layer, skill,
-  browser-specific network, secret, sidecar, or viewer. Broker workspace runs still
+  browser-specific network, secret, sidecar, or gateway. Broker workspace runs still
   have the independent network needed for app tools and Postgres.
 - Only the three spellings above are accepted. Invalid equals-values and repeated
   selections are errors, even if both selections specify the same mode. Modes are
   not space-separated arguments: `pithos --browser headless` launches a command
-  named `headless` with an interactive browser.
+  named `headless` with a headless browser.
 - Put Pithos options first. `--pi`, `--`, a positional command, or an unowned
   leading option starts an opaque tail. For example, `pithos --pi --browser=headless`
   forwards the token to Pi without enabling a Pithos browser.
-- `pithos build --browser[=interactive|headless]` prepares enabled images but starts
-  no network, credentials, sidecar, or viewer. Plain `pithos build` is disabled.
+- `pithos build --browser[=headless|host]` prepares enabled images but starts
+  no network, credentials, sidecar, gateway or Chrome. Plain `pithos build` is disabled.
   This prewarms legacy images, not the broker's identity-specific Pi/sidecar caches.
-- `pithos --browser[=interactive|headless] --no-build` is cache-only for base,
+- `pithos --browser[=headless|host] --no-build` is cache-only for base,
   project, and sidecar images: missing assets fail with exit 4 without fetching.
   Prepare them with a flagged build, such as `pithos build --browser=headless`.
   Enabled helpers/dev containers use `--pull=never` to fail closed on cache races.
@@ -81,75 +81,60 @@ default-disabled wrappers; explicit `*_with_browser` variants select the client
 layer. Validated broker inputs offer a consuming `with_browser(selection)` builder
 before startup, not a toggle on a running coordinator.
 
-## Interactive viewer and human handoff
+## Host mode: a dedicated Chrome on the Mac
 
-The viewer's remote display frame and clipboard panel use the available window
-width without a fixed maximum-width cap. Gutters are 24px on each side, or 14px
-at viewport widths of 640px or less. The remote display area is `100vh` with no
-maximum-height cap on desktop and mobile. This height applies to the display area
-itself, not the entire page: headings remain above it, and the clipboard panel
-sits below the display card, reachable by scrolling.
+`--browser=host` needs macOS, Docker Desktop and Google Chrome in
+`/Applications` or `~/Applications`, and works with `--broker` as well as legacy
+launches. It is refused on other platforms. Interactive mode (Xvfb, VNC and the loopback viewer) was
+removed; `--browser=interactive` is refused with migration guidance.
 
-Clipboard transfer is explicit by default in both directions. Cmd+V (or Ctrl+V) over the
-remote display reads host text only for that paste gesture and sends it to the
-remote session. To move text copied in remote Chromium to the host, select/copy
-it remotely, then click **Copy remote text** in the clipboard panel. The button
-is available only while connected and after non-empty remote text arrives; the
-host browser may require clipboard permission or a secure context. A denied or
-unavailable write is reported without displaying the clipboard contents. Remote
-text stays in page memory only and is cleared on disconnect or window blur; the
-viewer never polls the host clipboard or uses a host native bridge.
+What runs:
 
-Optionally enable **Automatically copy remote text to host (best-effort)**.
-This unchecked-by-default option is held only in page memory (never persisted)
-and resets on disconnect. While enabled, each connected, non-empty remote
-clipboard event attempts a host write and may overwrite your host clipboard.
-Events can include selection updates, not only context-menu Copy actions.
-Enabling does not copy previously received text. Automatic writes may be blocked
-by browser permissions, secure-context rules, focus, or user-activation requirements;
-no permission/read API is requested for this feature. Use **Copy remote text**
-as the explicit fallback. Pending writes cannot be cancelled on disable or
-disconnect, and rapid events are not guaranteed to complete in order; stale
-completions do not replace newer status feedback.
+- **Chrome**, launched by Pithos with `--user-data-dir=~/.config/pithos/browser/profile`
+  and `--remote-debugging-pipe`. CDP exists only on fds 3 and 4, held by the
+  Pithos process: there is no debugging port for other processes or containers.
+  The profile persists across runs; a lock admits one run at a time. Chrome exits
+  when its pipe closes, including when Pithos is killed. If the human quits it,
+  the next browser command starts it again.
+- **The bridge**, a WebSocket on an ephemeral IPv4 loopback port reached from the
+  dev container as `ws://host.docker.internal:<port>/cdp`. It requires the run's
+  bearer token, refuses any `Origin` header and admits one client at a time.
+  `client.json` carries the endpoint and token; the token admits a client to
+  this bridge, not to Chrome or any website.
+- **The gateway**, a locked-down container from the dev image (`--read-only`,
+  no capabilities, 128 MiB) on the run network, published only on
+  `127.0.0.1`. The gateway maps `localhost` and `[::1]` to the dev
+  container and passes `pithos-app` and `pithos-app-<hash>`; it refuses
+  everything else, including `127.0.0.1` and `*.localhost`.
+- **The egress filter**, a SOCKS5 proxy inside Pithos on an ephemeral loopback
+  port (`src/browser/host/egress.rs`). Chrome sends every connection there,
+  loopback included, with the host name unresolved. Dotless and loopback hosts
+  go to the gateway. Any other name is resolved by Pithos and connected only to
+  addresses that are not the Mac's own (loopback, `0.0.0.0`, the Mac's
+  interface addresses, read per connection), so a public name that resolves to
+  `127.0.0.1` is refused. WebRTC is kept off non-proxied UDP. A refused or
+  unanswered connection shows as `ERR_SOCKS_CONNECTION_FAILED`.
 
-Interactive Chromium runs headed on a virtual display in a separate container.
-The launcher reports a URL such as `http://127.0.0.1:49152/` and a **host file
-path** containing the per-run viewer password. Read that file locally and enter
-the password yourself. Do not paste it into chat, command arguments, a viewer
-URL, or setup screenshots. The password file is not mounted in the dev container.
-The URL contains no credentials. Raw RPC, VNC and X11 are not host-published.
+What the bridge enforces (`browser/host/cdp-policy.json`, `src/browser/host/`):
 
-If that startup message scrolls away, type **`/browser`** inside Pi to show the
-current run's viewer URL and **host password-file path** again. It is a local UI
-notification, not a model request; it never reads or displays the password.
-Read the file on your host, not inside the container. The command works in both
-legacy and broker-managed Pi launches, including `--tmux`. It reports no viewer
-for a headless run; restart with `pithos --browser` if you need one.
+- Pi sees only tabs it created, their popups, and frames and workers inside
+  them. The human's tabs are hidden; when Chrome attaches to one the bridge lets
+  it run and detaches. A tab announced before its create reply is held until the
+  reply decides.
+- Page-scoped CDP domains pass; `Browser` and `Target` pass only listed methods.
+  Refused: non-web URLs (`file:`, `chrome:`, `view-source:`, `javascript:`),
+  file inputs and dropped files, permission grants, extensions, installed apps,
+  browser contexts, browser-wide and non-flattened sessions. Without a
+  `sessionId` a command reaches the whole browser, so there only the listed
+  `Browser` and `Target` methods and Playwright's cookie calls pass, and only
+  `Browser` events come back. Downloads are set to `deny` at start and every
+  later setting is rewritten to `deny`.
+- `Browser.close` ends the client, not Chrome. On disconnect the bridge stops
+  auto-attach and detaches every session, so no tab waits for a debugger.
 
-The bundled command is explicitly loaded for browser-enabled Pi launches, so
-Pi's `--no-extensions`/`-ne` (which disables discovered extensions) and
-`--no-skills` do not disable it. Browser-disabled launches and explicit container
-commands such as `pithos run --browser bash` do not automatically load it.
-`/reload` or switching Pi conversations retains the current invocation's
-connection details; a new Pithos invocation uses its own details. The command
-cannot retrieve a finished run or be added retroactively to an already-running
-Pi process launched by an older Pithos binary.
-
-The viewer uses a password form, run-specific HttpOnly/SameSite=Strict cookie,
-exact Origin-to-Host checks, and an IPv4-loopback Host allowlist. Each run has a
-separate cookie name and random credentials. Viewer transport is plain HTTP on
-Mac loopback, not TLS or a multi-user hosting service. As with other localhost
-cookie applications, do not treat unrelated local services as an adversarial
-security boundary. Never proxy/publish this viewer to other machines.
-
-Pause Pi's browser actions before intervening. After your confirmation, Pi must
-re-snapshot before continuing. Closing/reopening the viewer does not stop the
-browser session; closing the CLI session or exiting Pithos does. Human handoff is
-a coordination convention, not a hard exclusive-control lock.
-
-For true headless operation restart with `pithos --browser=headless`. It launches no Xvfb,
-window manager, VNC server, HTTP viewer or viewer port. An unopened interactive
-viewer is still headed mode; there is no live headless-to-headed promotion.
+Not enforced: Pi can act as the human on any site signed in to that profile,
+read or clear that profile's cookies and site data, and use the Mac's network.
+Use the profile for sign-ins you are content to let Pi use.
 
 ## Local applications, CLI and screenshots
 
@@ -160,7 +145,9 @@ container. So an app configured for its own `localhost` origins (CORS, OAuth
 redirects, WebAuthn) works unchanged, and `localhost` stays a secure context.
 `127.0.0.1` is still the sidecar itself. Do not publish the app to the Mac just
 for this connection. The bridge permits Internet and other services on that
-network; it is not comprehensive egress/SSRF filtering.
+network; it is not comprehensive egress/SSRF filtering. Like Pi's container,
+the sidecar cannot reach your machine's own services, except ports listed in
+`host_access` (see "Host guard" in the top-level README).
 
 Every tab has a virtual passkey authenticator. It verifies the user without a
 prompt, a passkey created in one tab is available in the others, and all of them
@@ -229,8 +216,7 @@ external gateway capability. This separation matters: a secret path on the nativ
 server alone is not authentication when `/json` reveals that path.
 
 Startup must pass effective Chromium sandbox diagnostics through the gateway,
-rejection of a wrong RPC capability, blocked discovery, and (in interactive mode)
-viewer authentication/Origin checks. Health checks also probe the required HTTP
+rejection of a wrong RPC capability and blocked discovery. Health checks also probe the required HTTP
 listeners rather than relying only on a stale readiness marker.
 Failures are reported with a curated stage, never raw capability-bearing errors.
 Do not retry with `--no-sandbox`, privileged mode, SYS_ADMIN, or host networking.
@@ -276,13 +262,24 @@ checks. Tests use fake Docker/loopback services, never public accounts. The earl
 Implemented tests cover parsing/default-off emission, packaging, mode/argv/mount
 contracts, Pi-version checks, cache-only misses, rollback, stale recovery,
 concurrent leases, ownership mismatches, SIGINT/SIGTERM cleanup, wrapper restrictions and
-redaction, effective-sandbox diagnostic parsing, viewer authentication and rejected
-cross-origin WebSockets, and authenticated VNC transport against a fake TCP server.
+redaction, and effective-sandbox diagnostic parsing. Host mode adds the CDP
+policy and its coverage of every method the pinned Playwright sends, tab
+ownership in the relay, the bridge against a fake Chrome on the same pipe
+protocol (token, Origin, one client, relaunch, close), the profile lock, and the
+gateway's routing.
+
+Host mode was exercised end to end on Apple Silicon with Docker Desktop and
+Chrome 158: Pi's `pithos-browser` opened its own tab, loaded a public site
+and a container app at `http://localhost:5000`, was refused
+`file:`, took a screenshot, and Chrome closed with the run. After the egress
+filter was added (2026-12-01), a public site and the dev app still loaded, and
+`localtest.me`, `127.0.0.1`, `[::1]`, `0.0.0.0`, `*.localhost` and the Mac's
+LAN address were refused (see [`VERIFICATION.md`](VERIFICATION.md)).
 
 See [`VERIFICATION.md`](VERIFICATION.md) for exact results and the observed
 parallel-test `ETXTBSY` failure (the affected test passes individually/serially).
 
-**Historical acceptance (before CLI-only opt-in):** the earlier version of
+**Historical acceptance (before CLI-only opt-in, and before interactive mode was removed):** the earlier version of
 [`MACOS-ACCEPTANCE.md`](MACOS-ACCEPTANCE.md) was exercised on Apple Silicon macOS
 with Docker Desktop — image build, Chromium
 sandbox verification, remote handshake and actions, screenshot delivery, the

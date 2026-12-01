@@ -26,3 +26,4 @@
 
 # Python bytecode (helper tests)
 __pycache__/
+/.pi/plans

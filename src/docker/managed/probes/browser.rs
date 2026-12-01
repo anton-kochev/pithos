@@ -12,7 +12,10 @@ const TMPFS: (&str, &str) = ("/tmp", "rw,nosuid,nodev,size=512m,mode=1777");
 const SHM_BYTES: i64 = 512 << 20;
 const MEMORY_BYTES: i64 = 2 << 30;
 const PIDS: i64 = 512;
-const VIEWER_PORT: &str = "6080/tcp";
+/// Interactive sidecars from releases before host mode published a loopback
+/// viewer. New runs never do; the shape is kept only so recovery after an
+/// upgrade still recognizes, and removes, such a sidecar.
+const LEGACY_VIEWER_PORT: &str = "6080/tcp";
 const READY_TIMEOUT: Duration = Duration::from_secs(65);
 const READY_POLL: Duration = Duration::from_millis(250);
 const NETWORK: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"driver":{{json .Driver}},"scope":{{json .Scope}},"internal":{{json .Internal}},"attachable":{{json .Attachable}},"ingress":{{json .Ingress}},"labels":{{json .Labels}},"containers":{{json .Containers}}}"#;
@@ -24,8 +27,6 @@ pub struct BrowserInputs<'a> {
     pub identity: HostIdentity,
     pub server: &'a Path,
     pub seccomp: &'a Path,
-    /// Interactive mode publishes the viewer on IPv4 loopback only.
-    pub viewer: bool,
 }
 impl std::fmt::Debug for BrowserInputs<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -280,13 +281,26 @@ impl ManagedDocker {
             inputs.identity,
             &crate::browser::assets::fingerprint_with_identity(inputs.identity),
         )?;
+        // Pi drives this Chromium, which could otherwise open the host's own
+        // services through host.docker.internal. Like the apps, it gets only
+        // the project's allowlist.
+        let guard = self.start_guard(
+            &[
+                "--network".into(),
+                network.name.clone(),
+                "--network-alias".into(),
+                "browser".into(),
+            ],
+            self.project_ports(),
+        )?;
         let spec = spec(
             inputs.image,
             inputs.identity,
             ProbeKind::Browser {
                 network: network.name.clone(),
                 server_source: server.clone(),
-                viewer: inputs.viewer,
+                viewer: false,
+                holder: Some(guard.id().to_owned()),
             },
             &[],
         )?;
@@ -305,9 +319,7 @@ impl ManagedDocker {
         mount.push(",readonly");
         args.extend([
             "--network".into(),
-            network.name.clone(),
-            "--network-alias".into(),
-            "browser".into(),
+            guard.network(),
             "--user".into(),
             inputs.identity.docker_user(),
             "--cap-drop=ALL".into(),
@@ -323,9 +335,6 @@ impl ManagedDocker {
             "--mount".into(),
             mount.into_string().map_err(|_| ProbeError::Failed)?,
         ]);
-        if inputs.viewer {
-            args.extend(["-p".into(), "127.0.0.1::6080".into()]);
-        }
         args.push(r.image.clone());
         // The bundled profile file is read by the CLI; recheck it last.
         if private_file(inputs.seccomp)
@@ -335,6 +344,7 @@ impl ManagedDocker {
         {
             return Err(ProbeError::Failed);
         }
+        self.guards.push((r.name.clone(), guard));
         let stdout = self.spawn_owned(resources, &mut r, &args)?;
         let id = self.observe_created(resources, &mut r, &stdout)?;
         let deadline = std::time::Instant::now() + READY_TIMEOUT;
@@ -351,45 +361,6 @@ impl ManagedDocker {
         }
     }
 
-    /// The loopback viewer URL of the recorded interactive sidecar.
-    pub fn browser_viewer(
-        &mut self,
-        resources: &ResourceManifest,
-        request: &str,
-    ) -> Result<String, ProbeError> {
-        let r = resources
-            .resources()
-            .iter()
-            .find(|r| {
-                r.request_id == request
-                    && matches!(r.spec.operation, ProbeKind::Browser { viewer: true, .. })
-                    && !r.removed
-                    && !r.indeterminate
-            })
-            .ok_or(ProbeError::Failed)?
-            .clone();
-        let id = r.observed_id.clone().ok_or(ProbeError::Failed)?;
-        let bytes = self.query(&[
-            "container",
-            "inspect",
-            "--format",
-            r#"{"id":{{json .Id}},"ports":{{json .NetworkSettings.Ports}}}"#,
-            &id,
-        ])?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| ProbeError::Failed)?;
-        let port = match v["ports"][VIEWER_PORT].as_array().map(Vec::as_slice) {
-            Some([binding]) if binding["HostIp"] == "127.0.0.1" => binding["HostPort"]
-                .as_str()
-                .and_then(|p| p.parse::<u16>().ok())
-                .filter(|p| *p > 0),
-            _ => None,
-        };
-        match (v["id"] == id.as_str(), port) {
-            (true, Some(port)) => Ok(format!("http://127.0.0.1:{port}/")),
-            _ => Err(ProbeError::Failed),
-        }
-    }
-
     /// Strict sidecar shape. Returns the exit code once exited, and the
     /// health status while running.
     pub(super) fn inspect_browser(
@@ -399,7 +370,10 @@ impl ManagedDocker {
         budget: &mut CleanupBudget,
     ) -> Result<(Option<i64>, Option<String>), ProbeError> {
         let ProbeKind::Browser {
-            network, viewer, ..
+            network,
+            viewer,
+            holder,
+            ..
         } = &r.spec.operation
         else {
             return Err(ProbeError::Indeterminate);
@@ -409,7 +383,7 @@ impl ManagedDocker {
         let v: Value = serde_json::from_slice(&bytes).map_err(|_| ProbeError::Indeterminate)?;
         let (c, h, s) = (&v["config"], &v["host"], &v["state"]);
         let ports = if *viewer {
-            json!({VIEWER_PORT: [{"HostIp": "127.0.0.1", "HostPort": ""}]})
+            json!({LEGACY_VIEWER_PORT: [{"HostIp": "127.0.0.1", "HostPort": ""}]})
         } else {
             json!({})
         };
@@ -425,7 +399,7 @@ impl ManagedDocker {
             || c["OpenStdin"] != false
             || !labels_match(&r.labels, &c["Labels"])
             || !null_or_empty_object(&c["Volumes"])
-            || h["NetworkMode"] != network.as_str()
+            || h["NetworkMode"] != network_mode(network, holder.as_deref())
             || h["ReadonlyRootfs"] != true
             || h["Privileged"] != false
             || h["AutoRemove"] != false

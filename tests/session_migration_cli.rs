@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "fixtures/fake_guard.rs"]
+mod fake_guard;
 #[path = "fixtures/canonical_temp.rs"]
 mod tempfile;
 use std::{fs, os::unix::fs::PermissionsExt};
@@ -13,7 +15,8 @@ impl Fixture {
         fs::create_dir(temp.path().join("bin")).unwrap();
         fs::write(temp.path().join("project/.pithos"), "toolchains: {}\n").unwrap();
         let docker = temp.path().join("bin/docker");
-        fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nvolume) [ \"$FAIL\" != volume ];;\nimage) [ \"$FAIL\" != image ];;\nps) printf '%s' \"$ACTIVE\";;\nesac\n").unwrap();
+        fake_guard::install(&temp.path().join("bin"));
+        fs::write(&docker, "#!/bin/sh\n\"${0%/*}/fake-guard\" \"$@\"; status=$?; [ \"$status\" = 100 ] || exit \"$status\"\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nvolume) [ \"$FAIL\" != volume ];;\nimage) [ \"$FAIL\" != image ];;\nps) printf '%s' \"$ACTIVE\";;\nesac\n").unwrap();
         fs::set_permissions(docker, fs::Permissions::from_mode(0o755)).unwrap();
         Self { temp }
     }
@@ -43,7 +46,7 @@ fn launch_modes_and_info_use_policy_without_rewriting_pi_options() {
             format!("toolchains: {{}}\nsessions:\n  storage: {storage}\n"),
         )
         .unwrap();
-        fs::write(fixture.temp.path().join("bin/docker"), "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nesac\n").unwrap();
+        fs::write(fixture.temp.path().join("bin/docker"), "#!/bin/sh\n\"${0%/*}/fake-guard\" \"$@\"; status=$?; [ \"$status\" = 100 ] || exit \"$status\"\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nesac\n").unwrap();
         let mut cmd = assert_cmd::Command::cargo_bin("pithos").unwrap();
         cmd.current_dir(&project)
             .env("HOME", fixture.temp.path())
@@ -100,7 +103,7 @@ fn migration_mounts_are_safe_and_no_build_or_deletion_occurs() {
 #[test]
 fn home_initialization_failure_prevents_interactive_launch() {
     let fixture = Fixture::new();
-    fs::write(fixture.temp.path().join("bin/docker"), "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nrun) echo 'initialization denied' >&2; exit 17;;\nesac\n").unwrap();
+    fs::write(fixture.temp.path().join("bin/docker"), "#!/bin/sh\n\"${0%/*}/fake-guard\" \"$@\"; status=$?; [ \"$status\" = 100 ] || exit \"$status\"\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nrun) echo 'initialization denied' >&2; exit 17;;\nesac\n").unwrap();
     let output = assert_cmd::Command::cargo_bin("pithos")
         .unwrap()
         .current_dir(fixture.temp.path().join("project"))

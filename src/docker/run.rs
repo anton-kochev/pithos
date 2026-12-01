@@ -15,10 +15,20 @@ pub enum RunError {
     WebConfig(#[from] crate::web_search::WebConfigError),
     #[error("cannot initialize home volume {volume}: {detail}")]
     InitializeHome { volume: String, detail: String },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error(transparent)]
+    Guard(#[from] super::host_guard::GuardError),
 }
+
+/// Pi's container shares a holder's network namespace, where the host guard
+/// keeps it off the host's own services. Other platforms run unguarded.
+const GUARDED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RunEnvironment<'a> {
+    /// Host TCP ports Pi may reach past the host guard: Pithos's own host
+    /// services known to the caller and the project's `host_access` ports.
+    pub host_ports: &'a [u16],
     pub clipboard_url: Option<&'a str>,
     pub clipboard_shim: Option<&'a Path>,
     pub browser: Option<&'a crate::browser::BrowserRun>,
@@ -192,6 +202,7 @@ fn run_inner(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = pi_args;
+    let holder = GUARDED.then(|| holder_name(request.project, std::process::id()));
     let mut args = render_run_args(
         request.image_tag,
         request.project,
@@ -200,6 +211,7 @@ fn run_inner(
         &render_mounts(&mounts)?,
         request.environment,
         request.command,
+        holder.as_deref(),
     );
     if let Some(root) = request.session_root {
         if !root.starts_with(&workspace) {
@@ -243,6 +255,26 @@ fn run_inner(
     } else {
         Vec::new()
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let guard = {
+        let mut ports: std::collections::BTreeSet<u16> =
+            request.environment.host_ports.iter().copied().collect();
+        if let Some(session) = &web_session {
+            ports.extend(session.host_port());
+        }
+        let network_options = holder_network_options(request.project, request.environment);
+        let spec = match request.environment.browser {
+            Some(browser) => browser.dev_guard(request.image_tag, network_options, ports),
+            None => super::host_guard::GuardSpec {
+                name: holder.clone().expect("guarded platform"),
+                image: request.image_tag.to_owned(),
+                network_options,
+                labels: vec![(GUARD_LABEL.into(), request.project.into())],
+                allowed_ports: ports,
+            },
+        };
+        super::host_guard::HostGuard::start(&spec)?
+    };
     // Stdio::inherit is the default; be explicit so a future refactor
     // pulling in stream_lines for "consistency with build" doesn't
     // accidentally swallow the user's TTY.
@@ -261,6 +293,8 @@ fn run_inner(
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 drop(web_session);
                 finish_home_use(home_use, status, &args, completion, false);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                drop(guard);
                 return Ok(status);
             }
             if std::time::Instant::now() >= next_check {
@@ -287,6 +321,10 @@ fn run_inner(
     finish_home_use(home_use, status, &args, completion, wait_for_pi);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     drop(web_session);
+    // Pi's container is gone (or detached and waited for above); its holder
+    // goes last.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    drop(guard);
     Ok(status)
 }
 
@@ -768,6 +806,9 @@ fn assemble_run_args(
         &render_mounts(&mounts).unwrap(),
         environment,
         cmd,
+        GUARDED
+            .then(|| holder_name(project, std::process::id()))
+            .as_deref(),
     )
 }
 
@@ -838,6 +879,7 @@ fn render_mounts(mounts: &[Bind]) -> std::io::Result<Vec<OsString>> {
 }
 
 /// Render a deterministic Docker argv from already-discovered host state.
+#[allow(clippy::too_many_arguments)]
 fn render_run_args(
     image_tag: &str,
     project: &str,
@@ -846,9 +888,9 @@ fn render_run_args(
     optional_mounts: &[OsString],
     environment: RunEnvironment<'_>,
     cmd: &[String],
+    holder: Option<&str>,
 ) -> Vec<OsString> {
     let container_name = format!("pithos-{project}-{pid}");
-    let hostname = format!("pithos-{project}");
     let volume = format!("pithos-home-{project}");
     // `run_request` admits only `workspace::target`-checked paths.
     let workdir = workspace.to_string_lossy();
@@ -860,24 +902,25 @@ fn render_run_args(
         "-it".into(),
         "--name".into(),
         container_name.into(),
-        "--hostname".into(),
-        hostname.into(),
+    ];
+    match holder {
+        // Network-scoped options live on the holder; see `holder_network_options`.
+        Some(holder) => args.extend(["--network".into(), format!("container:{holder}").into()]),
+        None => args.extend(holder_network_options(project, environment)),
+    }
+    args.extend([
         "--user".into(),
         "501:20".into(),
         "--mount".into(),
         super::workspace::mount(&workdir),
         "-v".into(),
         home_bind.into(),
-    ];
+    ]);
 
     args.extend_from_slice(optional_mounts);
     args.push("-e".into());
     args.push("COLORTERM=truecolor".into());
     if environment.clipboard_url.is_some() {
-        if cfg!(target_os = "linux") {
-            args.push("--add-host".into());
-            args.push("host.docker.internal:host-gateway".into());
-        }
         args.push("-e".into());
         args.push("PITHOS_CLIPBOARD_URL".into());
     }
@@ -892,6 +935,28 @@ fn render_run_args(
         args.push(arg.into());
     }
     args
+}
+
+/// Labels a plain run's holder with its project.
+const GUARD_LABEL: &str = "dev.pithos.host-guard";
+
+/// The holder that owns a plain run's network namespace.
+fn holder_name(project: &str, pid: u32) -> String {
+    format!("pithos-{project}-{pid}-net")
+}
+
+/// Options Docker accepts only on the container that owns the network
+/// namespace: the holder when guarded, Pi's container otherwise. A browser
+/// run adds its network and alias.
+fn holder_network_options(project: &str, environment: RunEnvironment<'_>) -> Vec<OsString> {
+    let mut options: Vec<OsString> = vec!["--hostname".into(), format!("pithos-{project}").into()];
+    if environment.clipboard_url.is_some() && cfg!(target_os = "linux") {
+        options.extend([
+            "--add-host".into(),
+            "host.docker.internal:host-gateway".into(),
+        ]);
+    }
+    options
 }
 
 /// Pi opens its session directory through the existing workspace mount. Match

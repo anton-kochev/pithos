@@ -335,7 +335,7 @@ fn explicit_browser_layer_resolves_its_own_key_for_identical_raw_yaml() {
     )
     .unwrap();
     assert_ne!(enabled, plain);
-    for mode in [BrowserMode::Interactive, BrowserMode::Headless] {
+    for mode in [BrowserMode::Headless, BrowserMode::Host] {
         let client = BrowserSelection::Enabled(mode).client_layer();
         assert_eq!(
             enabled,

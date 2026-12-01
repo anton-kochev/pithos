@@ -235,6 +235,11 @@ pub struct ManagedDocker {
     active_pi: Option<String>,
     changed: bool,
     daemon_id: Option<String>,
+    /// The host guard's holder image and the project's allowed host ports.
+    guard: Option<probes::GuardConfig>,
+    /// Holders of guarded containers, by resource name. Each is dropped
+    /// once its container is removed, and all before the run network.
+    guards: Vec<(String, crate::docker::host_guard::HostGuard)>,
 }
 
 #[derive(Deserialize)]
@@ -844,6 +849,8 @@ impl ManagedDocker {
             work_shutdown: shutdown,
             active_probe: None,
             active_pi: None,
+            guard: None,
+            guards: Vec::new(),
         })
     }
 

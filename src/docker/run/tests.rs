@@ -190,11 +190,24 @@ fn assemble_run_args_names_container_and_hostname_from_project_and_pid() {
             .any(|w| w[0] == "--name" && w[1] == *expected_name.as_str()),
         "missing --name pithos-demo-<pid> pair in {args:?}"
     );
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "--hostname" && w[1] == "pithos-demo"),
-        "missing --hostname pithos-demo pair in {args:?}"
-    );
+    let holder = holder_network_options("demo", RunEnvironment::default());
+    assert_eq!(holder, ["--hostname", "pithos-demo"]);
+    if GUARDED {
+        // Pi's container joins its holder, which carries the hostname.
+        let network = format!("container:pithos-demo-{pid}-net");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--network" && w[1] == *network.as_str()),
+            "missing --network {network} in {args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "--hostname"));
+    } else {
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--hostname" && w[1] == "pithos-demo"),
+            "missing --hostname pithos-demo pair in {args:?}"
+        );
+    }
 }
 
 #[test]
@@ -477,6 +490,7 @@ fn assemble_run_args_inherits_clipboard_bridge_url_without_exposing_value() {
         None,
         None,
         RunEnvironment {
+            host_ports: &[49152],
             clipboard_url: Some("http://host.docker.internal:49152/token"),
             clipboard_shim: Some(Path::new("/tmp/pithos-xclip")),
             browser: None,
@@ -502,11 +516,21 @@ fn assemble_run_args_inherits_clipboard_bridge_url_without_exposing_value() {
         "missing clipboard shim bind in {args:?}"
     );
     if cfg!(target_os = "linux") {
-        assert!(
-            args.windows(2)
-                .any(|w| { w[0] == "--add-host" && w[1] == "host.docker.internal:host-gateway" }),
-            "missing host-gateway mapping in {args:?}"
+        // The holder owns the namespace, so the mapping lives on it.
+        let holder = holder_network_options(
+            "proj",
+            RunEnvironment {
+                clipboard_url: Some("http://host.docker.internal:49152/token"),
+                ..RunEnvironment::default()
+            },
         );
+        assert!(
+            holder
+                .windows(2)
+                .any(|w| { w[0] == "--add-host" && w[1] == "host.docker.internal:host-gateway" }),
+            "missing host-gateway mapping in {holder:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "--add-host"));
     }
 }
 

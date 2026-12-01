@@ -54,7 +54,7 @@ fn explicit_client_layer_changes_emission_and_legacy_key_without_mode_splitting(
         )
     };
     assert_ne!(hash(&absent), hash(&included));
-    for mode in [BrowserMode::Interactive, BrowserMode::Headless] {
+    for mode in [BrowserMode::Headless, BrowserMode::Host] {
         let selected = pithos::dockerfile::emit_with_browser(
             &yaml,
             BrowserSelection::Enabled(mode).client_layer(),
