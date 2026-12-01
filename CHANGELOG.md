@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.34.0] - 2026-12-01
+
+### Added
+
+- `--browser=host`: Pi drives a dedicated Chrome window on your Mac that you
+  can watch and use. It works in legacy and `--broker` runs. Pi sees only the
+  tabs it opened. The profile lives in `~/.config/pithos/browser/profile`, so
+  sign-ins persist across runs.
+- `host_access.ports` in `.pithos`: the host ports that Pi, its headless browser
+  and broker apps may reach. Pithos prints them at launch.
+
+### Changed
+
+- **BREAKING:** containers can no longer reach services on the host. Before,
+  any container reached every service on the Mac through
+  `host.docker.internal`, including ones bound only to `127.0.0.1`. Add the
+  ports you need (for example a Postgres on the Mac) to `host_access.ports`.
+- **BREAKING:** runs need a base image with `iptables`. An older base is
+  refused with a message. Run `pithos` without `--no-build` to refresh the base
+  and rebuild, or `pithos rebuild-base` for a local base.
+- **BREAKING:** bare `--browser` now selects headless.
+- **BREAKING:** `/browser` metadata is now version 2 (`browser.json`,
+  `browser-command.mjs`).
+
+### Removed
+
+- **BREAKING:** interactive browser mode and its viewer (Xvfb, VNC).
+  `--browser=interactive` is rejected with a pointer to `--browser=host`.
+
+### Security
+
+- Host guard: every container that runs Pi's code, or that Pi drives, gets
+  firewall rules that block the host except allowed ports. Pi can't remove
+  them. Each start checks that the host is unreachable and refuses to run if
+  it isn't.
+- The host-mode Chrome sends all traffic through a filter that refuses the
+  Mac's own addresses, including names that resolve to them (`localtest.me`)
+  and its LAN IP.
+- Native Linux is not verified yet for the host guard; `--browser=host` is
+  macOS only.
+
+[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/anton-kochev/pithos/compare/v0.33.0...v0.34.0
