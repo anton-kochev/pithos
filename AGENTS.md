@@ -23,7 +23,7 @@
    the bottom.
 4. Bump `version` in `Cargo.toml` and the `pithos` entry in `Cargo.lock`.
 5. Commit `chore: release vX.Y.Z` on `main`, tag `vX.Y.Z`, and push both.
-6. After `release.yml` creates the GitHub release, set its notes to that
-   version's changelog section:
-   `gh release edit vX.Y.Z --notes-file <section>`.
-7. Check that the Homebrew formula workflow passed.
+6. `release.yml` builds the binary and creates the GitHub release with that
+   version's changelog section as its notes. It fails if the section is
+   missing or empty, so step 3 can't be skipped.
+7. Check that the release workflow and the Homebrew formula workflow passed.
