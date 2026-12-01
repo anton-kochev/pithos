@@ -44,10 +44,15 @@ pub fn chrome_args(profile: &Path, proxy_port: u16) -> Vec<OsString> {
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         // Hosts without a dot (localhost, pithos-app, pithos-app-<hash>) go
-        // to the run's gateway, which reaches Pi's network. Every dotted host,
-        // which is every public site and IP literal, goes direct from the Mac.
+        // to the run's gateway, which reaches Pi's network. Other dotted
+        // hosts go direct from the Mac, but loopback ones (127.0.0.0/8,
+        // localhost., *.localhost) go to the gateway too, which refuses
+        // them: they would reach the Mac's own services. Chrome applies the
+        // last matching rule, so `<-loopback>` must come after `*.*`.
         format!("--proxy-server=http://127.0.0.1:{proxy_port}").into(),
-        "--proxy-bypass-list=<-loopback>;*.*".into(),
+        "--proxy-bypass-list=*.*;<-loopback>".into(),
+        // Not loopback to Chrome, yet macOS connects it to the Mac's loopback.
+        "--host-resolver-rules=MAP 0.0.0.0 ~NOTFOUND".into(),
     ]
 }
 
@@ -209,7 +214,8 @@ mod tests {
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--proxy-server=http://127.0.0.1:49152",
-                "--proxy-bypass-list=<-loopback>;*.*",
+                "--proxy-bypass-list=*.*;<-loopback>",
+                "--host-resolver-rules=MAP 0.0.0.0 ~NOTFOUND",
             ]
         );
         assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));

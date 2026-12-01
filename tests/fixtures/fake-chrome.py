@@ -37,12 +37,12 @@ def handle(request):
     global auto_attach
     method = request.get('method')
     params = request.get('params', {})
+    if method == 'Browser.getVersion' and params.get('fake') == 'quit':
+        sys.exit(0)
     if method == 'Browser.getVersion':
         return reply(request, {'product': 'FakeChrome/1'})
     if method == 'Browser.close':
         reply(request, {})
-        sys.exit(0)
-    if method == 'Runtime.evaluate' and params.get('expression') == 'fake:quit':
         sys.exit(0)
     if method == 'Target.setAutoAttach' and 'sessionId' not in request:
         auto_attach = bool(params.get('autoAttach'))

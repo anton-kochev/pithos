@@ -249,8 +249,11 @@ that:
   permission grants, extensions and browser-wide sessions;
 - routes `localhost`, `pithos-app` and `pithos-app-<hash>` into the run through
   a small locked-down gateway container, so `http://localhost:<port>` reaches an
-  app Pi serves on `0.0.0.0` (as in headless mode). Every dotted host goes
-  direct from your Mac; `127.0.0.1` is your Mac.
+  app Pi serves on `0.0.0.0` (as in headless mode). Every other dotted host
+  goes direct from your Mac; `127.0.0.1` and other loopback hosts are refused.
+  A public name that resolves to `127.0.0.1` (such as `localtest.me`) still
+  goes direct and reaches your Mac's local services; Chrome's settings can't
+  block that.
 
 Pi can still act as you on any site signed in to that profile and change its
 site data; treat those sign-ins accordingly. One run at a time may use the host
@@ -557,3 +560,10 @@ pithos run -- env GIT_USER_NAME="Your Name" GIT_USER_EMAIL="you@example.com" boo
 It sets your git identity and walks through the `gh auth login` device flow. The
 token persists in the project's named volume and is accessible inside Pi's
 container, so this is a one-time step per project.
+
+**Network reach.** Pi's container reaches the internet and other machines on
+your network. The [host guard](#host-guard) blocks services on your own
+machine, except Pithos's per-run services (each behind a per-run token) and
+ports you list in `host_access`. With `--browser=host`, Chrome itself runs on
+your Mac and is not behind the guard (see
+[Browser access](#browser-access-experimental)).

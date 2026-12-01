@@ -243,6 +243,11 @@ impl Relay {
                 return vec![Out::Client(reply.to_string()), Out::CloseClient];
             }
         };
+        // Without a session the command runs on the browser target, where
+        // page domains (Fetch, Security, Tracing...) reach the human's tabs.
+        if session.is_none() && !policy::sessionless(method) {
+            return vec![Self::error(&id, None, (-32000, policy::SESSION_REQUIRED))];
+        }
         // Browser-wide commands may only name Pi's own targets and sessions.
         let owned = match method.as_str() {
             "Target.attachToTarget" | "Target.activateTarget" | "Target.closeTarget" => {
@@ -397,7 +402,12 @@ impl Relay {
             }
             // Only flattened sessions are allowed; nothing tunnels.
             "Target.receivedMessageFromTarget" => {}
-            _ if connected => out.push(Out::Client(text.to_owned())),
+            // A session-less event comes from the browser target and may
+            // describe any tab, e.g. Fetch.requestPaused from browser-wide
+            // interception. Of those, only Browser's own (downloads) pass.
+            _ if connected && (session.is_some() || method.starts_with("Browser.")) => {
+                out.push(Out::Client(text.to_owned()))
+            }
             _ => {}
         }
     }
@@ -592,7 +602,7 @@ mod tests {
     fn replies_for_a_previous_client_never_reach_the_next() {
         let mut relay = Relay::new();
         let first = relay.connect();
-        let id = forward(&mut relay, json!({"id": 1, "method": "Runtime.evaluate"}));
+        let id = forward(&mut relay, json!({"id": 1, "method": "Browser.getVersion"}));
         relay.disconnect(first);
         relay.connect();
         assert!(respond(&mut relay, id, json!({"result": {}})).is_empty());
@@ -765,6 +775,63 @@ mod tests {
         assert_eq!(outs.last(), Some(&Out::CloseClient));
         let outs = relay.on_client(&json!({"id": 5, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allow", "downloadPath": "/Users/x"}}).to_string());
         assert_eq!(chrome(&outs)[0]["params"], json!({"behavior": "deny"}));
+    }
+
+    #[test]
+    fn page_domains_never_reach_the_browser_target() {
+        let mut relay = with_tab();
+        // Browser-wide interception, TLS bypass or tracing would reach the
+        // human's tabs: refused without reaching Chrome.
+        for method in [
+            "Fetch.enable",
+            "Security.setIgnoreCertificateErrors",
+            "Tracing.start",
+            "Storage.clearDataForOrigin",
+            "Runtime.evaluate",
+        ] {
+            let outs =
+                relay.on_client(&json!({"id": 1, "method": method, "params": {}}).to_string());
+            assert!(chrome(&outs).is_empty(), "{method}");
+            let reply = &client(&outs)[0];
+            assert_eq!(
+                reply["error"]["message"],
+                policy::SESSION_REQUIRED,
+                "{method}"
+            );
+            assert!(reply.get("sessionId").is_none(), "{method}");
+        }
+        // The same domains still work in Pi's own tab, and cookie calls (as
+        // Playwright sends them) on the browser target.
+        forward(
+            &mut relay,
+            json!({"id": 2, "sessionId": "S", "method": "Fetch.enable", "params": {}}),
+        );
+        forward(
+            &mut relay,
+            json!({"id": 3, "method": "Storage.getCookies", "params": {}}),
+        );
+        // Events from the browser target are dropped, except Browser's own.
+        for (event, shown) in [
+            (
+                json!({"method": "Fetch.requestPaused", "params": {"requestId": "1"}}),
+                false,
+            ),
+            (
+                json!({"method": "Tracing.dataCollected", "params": {"value": []}}),
+                false,
+            ),
+            (
+                json!({"method": "Browser.downloadWillBegin", "params": {}}),
+                true,
+            ),
+            (
+                json!({"sessionId": "S", "method": "Fetch.requestPaused", "params": {"requestId": "2"}}),
+                true,
+            ),
+        ] {
+            let outs = relay.on_chrome(&event.to_string());
+            assert_eq!(client(&outs).len(), usize::from(shown), "{event}");
+        }
     }
 
     #[test]

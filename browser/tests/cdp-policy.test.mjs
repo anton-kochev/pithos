@@ -42,9 +42,11 @@ test('every CDP method the pinned Playwright sends is allowed or refused on purp
 });
 
 test('the policy file is sorted, unique and limited to real domains', () => {
-  for (const list of [policy.domains, policy.methods, policy.deny]) {
+  for (const list of [policy.domains, policy.methods, policy.sessionless, policy.deny]) {
     assert.deepEqual(list, [...new Set(list)].sort());
   }
-  for (const method of [...policy.methods, ...policy.deny]) assert.match(method, /^[A-Z][A-Za-z]+\.[a-z][A-Za-z]+$/);
+  for (const method of [...policy.methods, ...policy.sessionless, ...policy.deny]) assert.match(method, /^[A-Z][A-Za-z]+\.[a-z][A-Za-z]+$/);
+  // Session-less page-domain methods must be allowed at all, and few.
+  for (const method of policy.sessionless) assert.ok(allowed(method) && !['Browser', 'Target'].includes(method.split('.')[0]), method);
   assert.ok(!policy.domains.includes('Browser') && !policy.domains.includes('Target'));
 });

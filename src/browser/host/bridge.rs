@@ -812,7 +812,7 @@ mod tests {
         // The human quits Chrome (the fake exits on this test-only method).
         send(
             &mut socket,
-            json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "fake:quit"}}),
+            json!({"id": 1, "method": "Browser.getVersion", "params": {"fake": "quit"}}),
         );
         assert!(
             matches!(socket.read(), Ok(Message::Close(_)) | Err(_)),

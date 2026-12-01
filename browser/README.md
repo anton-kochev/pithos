@@ -103,10 +103,11 @@ What runs:
   this bridge, not to Chrome or any website.
 - **The gateway**, a locked-down container from the dev image (`--read-only`,
   no capabilities, 128 MiB) on the run network, published only on
-  `127.0.0.1`. Chrome's proxy settings send dotless hosts there and every dotted
-  host direct from the Mac. The gateway maps `localhost` and `[::1]` to the dev
+  `127.0.0.1`. Chrome's proxy settings send dotless and loopback hosts there
+  and every other dotted host direct from the Mac. The gateway maps `localhost` and `[::1]` to the dev
   container and passes `pithos-app` and `pithos-app-<hash>`; it refuses
-  everything else.
+  everything else, including `127.0.0.1` and `*.localhost`. `0.0.0.0` does not
+  resolve.
 
 What the bridge enforces (`browser/host/cdp-policy.json`, `src/browser/host/`):
 
@@ -117,8 +118,11 @@ What the bridge enforces (`browser/host/cdp-policy.json`, `src/browser/host/`):
 - Page-scoped CDP domains pass; `Browser` and `Target` pass only listed methods.
   Refused: non-web URLs (`file:`, `chrome:`, `view-source:`, `javascript:`),
   file inputs and dropped files, permission grants, extensions, installed apps,
-  browser contexts, browser-wide and non-flattened sessions. Downloads are set to
-  `deny` at start and every later setting is rewritten to `deny`.
+  browser contexts, browser-wide and non-flattened sessions. Without a
+  `sessionId` a command reaches the whole browser, so there only the listed
+  `Browser` and `Target` methods and Playwright's cookie calls pass, and only
+  `Browser` events come back. Downloads are set to `deny` at start and every
+  later setting is rewritten to `deny`.
 - `Browser.close` ends the client, not Chrome. On disconnect the bridge stops
   auto-attach and detaches every session, so no tab waits for a debugger.
 

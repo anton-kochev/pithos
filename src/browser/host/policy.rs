@@ -19,12 +19,14 @@ struct PolicyFile {
     about: String,
     domains: Vec<String>,
     methods: Vec<String>,
+    sessionless: Vec<String>,
     deny: Vec<String>,
 }
 
 struct Policy {
     domains: HashSet<String>,
     methods: HashSet<String>,
+    sessionless: HashSet<String>,
     deny: HashSet<String>,
 }
 
@@ -36,6 +38,7 @@ fn policy() -> &'static Policy {
         Policy {
             domains: file.domains.into_iter().collect(),
             methods: file.methods.into_iter().collect(),
+            sessionless: file.sessionless.into_iter().collect(),
             deny: file.deny.into_iter().collect(),
         }
     })
@@ -59,6 +62,18 @@ pub const URL_NOT_ALLOWED: &str =
     "only http, https, about:blank and data: URLs may be opened in the host browser";
 pub const FLATTEN_ONLY: &str = "only flattened CDP sessions are supported";
 pub const FILES_NOT_ALLOWED: &str = "host files cannot be given to pages in the host browser";
+pub const SESSION_REQUIRED: &str =
+    "send this to one of your tabs' sessions; without a sessionId it reaches every tab";
+
+/// May `method` run without a sessionId? There it runs on the browser
+/// target, and page domains such as Fetch, Security, Tracing and Storage then
+/// reach every tab, the human's included. Browser and Target methods pass
+/// (`decide` admits only the listed ones), and so do the few page-domain
+/// methods Playwright sends there: its context cookie calls.
+pub fn sessionless(method: &str) -> bool {
+    let domain = method.split_once('.').map_or(method, |(domain, _)| domain);
+    BROWSER_WIDE.contains(&domain) || policy().sessionless.contains(method)
+}
 
 pub fn decide(method: &str, params: &Map<String, Value>) -> Decision {
     let Some((domain, name)) = method.split_once('.') else {
@@ -200,6 +215,41 @@ mod tests {
                 Decision::Reject(NOT_ALLOWED),
                 "{method}"
             );
+        }
+    }
+
+    #[test]
+    fn without_a_session_only_browser_target_and_cookie_methods_pass() {
+        for method in [
+            "Browser.getVersion",
+            "Browser.setDownloadBehavior",
+            "Target.createTarget",
+            "Target.setAutoAttach",
+            "Storage.getCookies",
+            "Storage.setCookies",
+            "Storage.clearCookies",
+        ] {
+            assert!(sessionless(method), "{method}");
+        }
+        for method in [
+            "Fetch.enable",
+            "Fetch.fulfillRequest",
+            "Security.setIgnoreCertificateErrors",
+            "Tracing.start",
+            "IO.read",
+            "Storage.clearDataForOrigin",
+            "Storage.trackIndexedDBForOrigin",
+            "Network.enable",
+            "Runtime.evaluate",
+            "Page.navigate",
+            "",
+            "Fetch",
+        ] {
+            assert!(!sessionless(method), "{method:?}");
+        }
+        // Every sessionless method is one the policy admits at all.
+        for method in &policy().sessionless {
+            assert_eq!(decide(method, &none()), Decision::Allow, "{method}");
         }
     }
 

@@ -487,7 +487,7 @@ impl BrowserRun {
         ))
     }
     /// The run gateway on the run network, then Chrome on the Mac, proxied
-    /// through the gateway for dotless hosts only.
+    /// through the gateway for dotless and loopback hosts only.
     #[cfg(target_os = "macos")]
     fn start_host(&mut self, home: &Path, dev_image: &str) -> Result<()> {
         assets::extract_to(&self.owned.root)?;
