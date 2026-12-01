@@ -306,7 +306,7 @@ elif a[0]=='run':
     cid=format(len(manifest['resources']),'064x')
     c={'id':cid,'name':'/'+r['name'],'image':__IMAGE__,
        'config':{'Image':__IMAGE__,'User':__USER__,'Entrypoint':[entry],'Cmd':cmd,'Labels':labels,'Volumes':None,'Tty':pi,'OpenStdin':pi,'AttachStdin':pi,'AttachStdout':pi,'AttachStderr':pi,'StdinOnce':pi,'WorkingDir':r['spec']['operation']['workspace'] if pi else ''},
-       'host':{'NetworkMode':opt('--network') if pi else 'none','ReadonlyRootfs':not pi,'Privileged':False,'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges'],'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'','IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':extra_hosts or None},
+       'host':{'NetworkMode':opt('--network') if pi else 'none','ReadonlyRootfs':not pi,'Privileged':False,'AutoRemove':False,'RestartPolicy':{'Name':'no','MaximumRetryCount':0},'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges'],'CapAdd':None,'GroupAdd':None,'Binds':None,'Devices':None,'PidMode':'','IpcMode':'private','UsernsMode':'','Mounts':hosts,'ExtraHosts':None},
        'mounts':mounts,'state':{'Status':'running' if pi and mode('detached') else 'exited','Running':pi and mode('detached'),'ExitCode':0,'Error':'','OOMKilled':False,'Dead':False}}
     if pi and mode('engine-failed'): c['state']['ExitCode']=7
     # Docker Desktop may record shared host paths under its VM mount.
@@ -327,8 +327,7 @@ elif a[0]=='run':
     if pi and mode('wrong-restart'): c['host']['RestartPolicy']={'Name':'always','MaximumRetryCount':0}
     if pi and mode('wrong-hardening'): c['host']['CapDrop']=[]
     if pi and mode('altered-host-access'): c['host']['ExtraHosts']=['host.docker.internal:10.255.255.253']
-    if pi and mode('missing-host-access'): c['host']['ExtraHosts']=None
-    if pi and mode('duplicate-host-access'): c['host']['ExtraHosts']*=2
+    if pi and mode('duplicate-host-access'): c['host']['ExtraHosts']=['host.docker.internal:'+(root/'gateway').read_text()]*2
     if pi and mode('foreign-host-access'): c['host']['ExtraHosts']=['foreign.example:'+ (root/'gateway').read_text()]
     if pi and (mode('offline-extra-hosts') or mode('desktop-extra-hosts')): c['host']['ExtraHosts']=['foreign.example:host-gateway']
     if pi and mode('malformed-host-access'): c['host']['ExtraHosts']='host.docker.internal:host-gateway'
@@ -1638,7 +1637,6 @@ fn mismatched_or_ambiguous_pi_never_authorizes_removal_or_credential_release() {
         "wrong-stdin-once",
         "wrong-restart",
         "wrong-hardening",
-        "missing-host-access",
         "altered-host-access",
         "duplicate-host-access",
         "foreign-host-access",

@@ -20,7 +20,7 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     process::{Child, ChildStdin, Command, Stdio},
     sync::Arc,
@@ -547,10 +547,10 @@ impl Canary {
     fn was_reached(&self) -> io::Result<bool> {
         for listener in &self.listeners {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.read(&mut [0; 1]);
-                    return Ok(true);
-                }
+                // An accepted connection is the evidence; never read from it.
+                // Linux doesn't pass non-blocking mode to accepted sockets,
+                // so a read would wait on a client that sends nothing.
+                Ok(_) => return Ok(true),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }
