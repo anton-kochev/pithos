@@ -270,8 +270,11 @@ gateway's routing.
 
 Host mode was exercised end to end on Apple Silicon with Docker Desktop and
 Chrome 158: Pi's `pithos-browser` opened its own tab, loaded a public site
-direct from the Mac and a container app at `http://localhost:5000`, was refused
-`file:`, took a screenshot, and Chrome closed with the run.
+and a container app at `http://localhost:5000`, was refused
+`file:`, took a screenshot, and Chrome closed with the run. After the egress
+filter was added (2026-12-01), a public site and the dev app still loaded, and
+`localtest.me`, `127.0.0.1`, `[::1]`, `0.0.0.0`, `*.localhost` and the Mac's
+LAN address were refused (see [`VERIFICATION.md`](VERIFICATION.md)).
 
 See [`VERIFICATION.md`](VERIFICATION.md) for exact results and the observed
 parallel-test `ETXTBSY` failure (the affected test passes individually/serially).

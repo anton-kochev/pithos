@@ -488,3 +488,48 @@ outstanding: the additional cases in `SMOKE.md` (customization collisions,
 symlink refusal, further cache and resource-control scenarios), independent
 review of the implementation, and any release action -- no version bump, commit,
 tag or publication has been performed.
+
+## Host guard and host-mode egress filter (observed, 2026-12-01)
+
+Apple Silicon, Docker Desktop for macOS, Chrome 158. The published base had no
+`iptables` yet, so a stand-in base (the published base plus `iptables`, marked
+local) was used and the published base was restored afterwards. Test listeners
+on the Mac: `127.0.0.1:47811`, `0.0.0.0:47812` and `127.0.0.1:47813`, with
+47813 in `host_access.ports`.
+
+### Results
+
+- Baseline, unguarded container: reached 47811 through `host.docker.internal`
+  and `192.168.65.254`, and 47812 through the Mac's LAN address.
+- `pithos run`: 47811 and 47812 refused by name, Docker Desktop host IP, LAN
+  address and IPv6, failing at once (TCP reset); 47813, the internet and the
+  clipboard bridge reachable. `iptables -F` fails as `pi`; `sudo` needs a
+  password.
+- `--browser=headless`: the dev container as above; Chromium reached the dev
+  app (`pithos-app`, `localhost`), the internet and 47813, and was refused
+  every other host address.
+- `--browser=host`: the dev container as above; the bridge worked through the
+  guard. Through the egress filter Chrome loaded the dev app and a public site
+  and was refused `localtest.me`, `127.0.0.1`, `[::1]`, `0.0.0.0`,
+  `foo.localhost` and the LAN address (`ERR_SOCKS_CONNECTION_FAILED`).
+- `--broker=workspace --browser=headless`: Pi, Postgres, the browser and a
+  broker-built app each joined their own holder. Host addresses were refused
+  from all four; Pi reached Postgres and the app; the app and the browser
+  reached 47813; stopping the app removed its holder.
+- No listener logged a hit on a blocked port from any guarded container.
+- Cleanup: no holders, containers or networks left after a normal exit,
+  quitting Pi in a broker run, or `kill -9` of Pithos during a legacy run.
+- A base without `iptables` is refused before anything starts, with no holder
+  left.
+- Spike: with a PAC file Chrome sends `127.0.0.1` and `localhost` direct and
+  ignores `<-loopback>`, so the egress filter uses a single SOCKS5 proxy;
+  Chrome passes every host to it as a name, loopback included.
+- Rust: 59 test binaries, 1,113 tests, 0 failures; clippy and fmt clean.
+  `browser/`: 38 of 39 Node tests; `browser-command` test 12 already failed
+  before this work.
+
+### Still outstanding
+
+- Native Linux.
+- `--broker` with `--browser=host`.
+- Broker journal and `pithos clean` removing holders after a killed broker run.

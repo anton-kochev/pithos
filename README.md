@@ -396,7 +396,8 @@ host_access:
 Pithos prints the allowed ports at launch. The internet and other machines on
 your network stay reachable. The guard needs `iptables` in the base image; a
 normal launch refreshes the base and rebuilds the project image. Runs on other
-platforms are not guarded.
+platforms are not guarded. Verified on Docker Desktop for macOS; native Linux
+is not verified yet.
 
 ### Observing the agent (`--tmux`)
 
@@ -522,6 +523,13 @@ UI. To use it, declare Atlas as shown above, restart Pithos, and run
 
 For Pi stalls, silent print-mode runs, session recovery, and Pithos Kit
 extension diagnostics, see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
+
+- **"host guard: … base image predates the Pithos host guard"**: the base image
+  has no `iptables`. Launch without `--no-build` to refresh the published base,
+  or run `pithos rebuild-base` from the Pithos source tree.
+- **Pi can't reach a service on your machine** (a database or API on
+  `host.docker.internal`): the [host guard](#host-guard) blocks it. List its
+  port under `host_access.ports` in `.pithos`.
 
 ## What's in the container
 
