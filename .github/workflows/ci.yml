@@ -47,6 +47,20 @@ jobs:
         with:
           node-version: 24.20.0
 
+      - name: Guild runtime on pinned Pi packages
+        run: |
+          node --test scripts/pi-guild-runtime/apply.test.mjs
+          cp -R scripts/pi-guild-runtime "$RUNNER_TEMP/"
+          for version in 1.6.0 1.7.0; do
+            prefix="$RUNNER_TEMP/pi-npm-$version"
+            npm install -g --prefix="$prefix" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$version"
+            export PI_CODING_AGENT_DIR="$prefix/lib/node_modules/@earendil-works/pi-coding-agent"
+            for patch in scripts/pi-patches/*.mjs; do node "$patch"; done
+            node "$RUNNER_TEMP/pi-guild-runtime/apply.mjs"
+            grep -Fx "$version" "$RUNNER_TEMP/pi-guild-runtime/active"
+            PITHOS_TEST_PI_PACKAGE="$PI_CODING_AGENT_DIR" node --test "scripts/pi-guild-runtime/sdk-regressions-$version.mjs"
+          done
+
       - name: Browser asset tests
         working-directory: browser
         run: |

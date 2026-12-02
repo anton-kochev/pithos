@@ -12,18 +12,19 @@ const runtimeDir = dirname(fileURLToPath(import.meta.url));
 const applyScript = join(runtimeDir, "apply.mjs");
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
-test("ships a complete, hash-pinned Guild overlay for Pi 1.6.0", () => {
-	const versionDir = join(runtimeDir, "versions", "1.6.0");
-	const manifest = JSON.parse(readFileSync(join(versionDir, "manifest.json"), "utf8"));
-	const sourcePatch = readFileSync(join(versionDir, "source.patch"));
-	assert.equal(manifest.piVersion, "1.6.0");
-	assert.equal(manifest.sourcePatchSha256, sha(sourcePatch));
-	assert.ok(Object.keys(manifest.overlay).length >= 16);
-	for (const [relative, digest] of Object.entries(manifest.overlay)) {
-		assert.equal(sha(readFileSync(join(versionDir, "overlay", relative))), digest, `${relative} overlay digest`);
-	}
-	assert.ok(manifest.expected["package.json"]);
-});
+for (const version of ["1.5.0", "1.5.2", "1.6.0", "1.7.0"]) {
+	test(`ships a complete, hash-pinned Guild overlay for Pi ${version}`, () => {
+		const versionDir = join(runtimeDir, "versions", version);
+		const manifest = JSON.parse(readFileSync(join(versionDir, "manifest.json"), "utf8"));
+		assert.equal(manifest.piVersion, version);
+		assert.equal(manifest.sourcePatchSha256, sha(readFileSync(join(versionDir, "source.patch"))));
+		assert.equal(Object.keys(manifest.overlay).length, 16);
+		for (const [relative, digest] of Object.entries(manifest.overlay)) {
+			assert.equal(sha(readFileSync(join(versionDir, "overlay", relative))), digest, `${relative} overlay digest`);
+		}
+		assert.match(manifest.expected["package.json"], /^[a-f0-9]{64}$/);
+	});
+}
 
 function write(path, content) {
 	mkdirSync(dirname(path), { recursive: true });

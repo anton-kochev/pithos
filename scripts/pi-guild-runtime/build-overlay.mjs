@@ -126,7 +126,8 @@ for (const file of [...tracked, ...added]) {
 	writeFileSync(join(out, "overlay", relative), output);
 }
 
-const patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tag, "HEAD", "--", spec);
+// Keep the nine-digit blob IDs of the shipped patches; Git's default depends on clone size.
+const patch = git("diff", "--abbrev=9", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tag, "HEAD", "--", spec);
 writeFileSync(join(out, "source.patch"), patch);
 writeFileSync(
 	join(out, "manifest.json"),
