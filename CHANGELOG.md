@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Pithos sets UI defaults only when it creates a project’s Pi settings file.
+  Changes you make in `/settings`, such as switching to fullscreen or clearing
+  a thinking override, now stick across runs. If an earlier run already reset
+  a preference, select it once more after updating.
+
 ## [0.35.0] - 2026-12-02
 
 ### Added

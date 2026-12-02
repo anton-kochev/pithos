@@ -1,4 +1,5 @@
 """Run the real startup script with container paths redirected to isolated fixtures."""
+import json
 import os
 import pathlib
 import subprocess
@@ -19,7 +20,7 @@ def gnu_mv():
 
 
 @unittest.skipUnless(gnu_mv(), "entrypoint.sh needs GNU mv -T (Linux image); host mv is BSD")
-class InstructionsStartupTests(unittest.TestCase):
+class EntrypointStartupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -47,6 +48,71 @@ class InstructionsStartupTests(unittest.TestCase):
     def assert_started(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "startup-complete")
+
+    def test_saved_pi_preferences_survive_the_next_start(self):
+        self.assert_started(self.start())
+        path = self.agent / "settings.json"
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["tuiMode"], "regular")
+        saved.update(tuiMode="fullscreen", theme="dark", defaultProvider="anthropic",
+                     enabledModels=["anthropic/*"])
+        saved["terminal"]["showTerminalProgress"] = False
+        saved["retry"]["maxRetries"] = 0
+        path.write_text(json.dumps(saved))
+
+        self.assert_started(self.start())
+        self.assertEqual(json.loads(path.read_text()), saved)
+
+    def test_existing_file_only_gets_the_stalled_request_migration(self):
+        self.agent.mkdir()
+        path = self.agent / "settings.json"
+        path.write_text("{}")
+
+        self.assert_started(self.start())
+        self.assertEqual(json.loads(path.read_text()), {
+            "retry": {"provider": {"timeoutMs": 120000, "maxRetries": 0}},
+        })
+
+    def test_existing_migration_preserves_custom_retry_settings(self):
+        self.agent.mkdir()
+        path = self.agent / "settings.json"
+        for override in [{"timeoutMs": 600000}, {"maxRetries": 2}]:
+            with self.subTest(override=override):
+                saved = {"theme": "dark", "retry": {"maxRetries": 0, "provider": override}}
+                path.write_text(json.dumps(saved))
+
+                self.assert_started(self.start())
+                saved["retry"]["provider"] = {"timeoutMs": 120000, "maxRetries": 0, **override}
+                self.assertEqual(json.loads(path.read_text()), saved)
+
+    def test_invalid_settings_warn_without_replacing_the_file(self):
+        self.agent.mkdir()
+        path = self.agent / "settings.json"
+        for content in ["", "{broken", "[]", "{} {}"]:
+            with self.subTest(content=content):
+                path.write_text(content)
+                result = self.start()
+                self.assert_started(result)
+                self.assertIn("warning", result.stderr)
+                self.assertEqual(path.read_text(), content)
+
+    def test_clearing_preferences_does_not_trigger_a_settings_rewrite(self):
+        self.assert_started(self.start())
+        path = self.agent / "settings.json"
+        saved = json.loads(path.read_text())
+        del saved["tuiMode"], saved["terminal"]["clearOnShrink"]
+        saved["modelThinkingLevels"].popitem()
+        after_clear = json.dumps(saved)
+        path.write_text(after_clear)
+
+        self.assert_started(self.start())
+        self.assertEqual(path.read_text(), after_clear)
+
+        # Pi removes the whole key when the user clears the last override.
+        del saved["modelThinkingLevels"]
+        path.write_text(json.dumps(saved))
+        self.assert_started(self.start())
+        self.assertNotIn("modelThinkingLevels", json.loads(path.read_text()))
 
     def test_stale_instructions_refresh_without_clobbering_user_files(self):
         self.target.parent.mkdir(parents=True)

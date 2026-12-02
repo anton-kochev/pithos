@@ -438,6 +438,15 @@ every remaining argument is passed through unchanged. This allows options to be
 combined with prompts, for example `pithos --continue "Pick up the refactor"`.
 Place `--rebuild`, `--no-build`, and `--tmux` before the first Pi option.
 
+### Pi preferences
+
+Pithos sets UI defaults only when it creates the Pi settings file in the
+project’s home volume. After that, Pi manages them: `/settings` choices survive
+restarts and image rebuilds, and Pithos won’t restore a UI preference you clear.
+
+You don’t need a `.pi/settings.json` in your repo to save these choices. If your
+trusted project already sets a preference there, it takes precedence.
+
 ### Session storage and migration
 
 Only the default session root is host-backed. Credentials, settings, installed

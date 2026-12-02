@@ -65,43 +65,19 @@ if ! refresh_instructions; then
   exit 1
 fi
 
-# ─── Job 1a: apply baked pi settings ─────────────────────────────────
-# Job 1's no-clobber copy only reaches a volume with no settings.json yet,
-# so it cannot reach a project created before a key existed. This pass runs
-# on every start, is idempotent, and is a no-op once the file already agrees.
-#
-# Why these keys matter: `httpIdleTimeoutMs` is an idle timeout and resets on
-# every byte, so it cannot bound a provider stream that opens and then goes
-# silent. With no absolute per-attempt deadline pi waits indefinitely and the
-# turn ends only when the user presses Escape — surfacing as
-# `stopReason: "aborted"` with zero tokens and no error message, which reads
-# as a Pi hang rather than the provider stall it is.
-#
-# `retry.provider.maxRetries` stays 0 deliberately: provider-internal retries
-# hide the wait from pi and reintroduce the same invisible stall.
-# The two blobs differ by merge direction, not by topic:
-#
-#   PI_SETTINGS_FILL   the project's own value wins; these only fill a gap.
-#                      Reliability bounds live here so a project that needs a
-#                      longer deadline (slow model, heavy reasoning) can raise
-#                      it once and keep it.
-#
-#   PI_SETTINGS_FORCE  the image owns the key and reapplies it on every start.
-#                      A hand edit to one of these reverts on the next launch —
-#                      that is the point, it is what keeps projects identical.
-#
-# `defaultModel` is deliberately absent from both: it is the one setting that
-# is legitimately per-project, and forcing it would revert a deliberate choice
-# on every start.
-PI_SETTINGS_FILL='{
+# ─── Job 1a: seed Pi preferences on file creation ────────────────────
+# Pi owns the preferences after creation. An absent key can be a user choice.
+settings="$PI_AGENT_DIR/settings.json"
+if [[ ! -e "$settings" && ! -L "$settings" ]]; then
+  cat > "$settings" <<'JSON'
+{
   "httpIdleTimeoutMs": 300000,
   "retry": {
     "enabled": true,
+    "maxRetries": 1,
     "baseDelayMs": 2000,
     "provider": { "timeoutMs": 120000, "maxRetries": 0, "maxRetryDelayMs": 60000 }
-  }
-}'
-PI_SETTINGS_FORCE='{
+  },
   "defaultProvider": "openai-codex",
   "defaultThinkingLevel": "high",
   "theme": "auric-light/auric-dark",
@@ -117,7 +93,6 @@ PI_SETTINGS_FORCE='{
   "markdown": { "mermaid": "streaming" },
   "images": { "autoResize": true, "blockImages": false },
   "terminal": { "showTerminalProgress": true, "clearOnShrink": false },
-  "retry": { "maxRetries": 1 },
   "modelThinkingLevels": {
     "openai-codex/gpt-5.6-sol": "high",
     "openai-codex/gpt-5.6-terra": "high",
@@ -125,22 +100,20 @@ PI_SETTINGS_FORCE='{
     "openai-codex/gpt-6-astra": "medium",
     "openai-codex/gpt-5.4-mini": "medium"
   }
-}'
-# `*` deep-merges objects with the right side winning at every leaf, so
-# `($fill * $cur) * $force` reads as: defaults, then the project, then the
-# keys the image owns. An unreadable or non-object settings.json leaves jq
-# with nothing to merge; warn and leave the file untouched rather than
-# replacing state the user may still want to recover.
-settings="$PI_AGENT_DIR/settings.json"
-current='{}'
-[[ -s "$settings" ]] && current=$(cat "$settings")
-if merged=$(jq -n --argjson cur "$current" \
-                  --argjson fill "$PI_SETTINGS_FILL" \
-                  --argjson force "$PI_SETTINGS_FORCE" \
-                  '($fill * $cur) * $force' 2>/dev/null); then
-  printf '%s\n' "$merged" > "$settings"
+}
+JSON
+elif merged=$(jq -Rs '
+    # Older homes need a per-attempt deadline even if heartbeats reset the idle
+    # timer. Provider-internal retries would hide the stall from Pi.
+    fromjson as $saved
+    | {retry: {provider: {timeoutMs: 120000, maxRetries: 0}}} * $saved
+    | select(. != $saved)
+  ' "$settings" 2>/dev/null); then
+  if [[ -n "$merged" ]]; then
+    printf '%s\n' "$merged" > "$settings"
+  fi
 else
-  echo "pithos: warning: ${settings} is not valid JSON; pi settings not applied" >&2
+  echo "pithos: warning: cannot read ${settings} as a JSON object; leaving Pi settings unchanged" >&2
 fi
 
 # ─── Job 1b: reconcile pi.extensions from /etc/pithos/extensions.list ─

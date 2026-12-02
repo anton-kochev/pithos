@@ -260,11 +260,9 @@ Passing all three tests rules out deterministic session corruption and basic ext
 
 `httpIdleTimeoutMs` is not an absolute request deadline. Stream traffic or heartbeats may keep resetting an idle timeout even when useful progress has stopped.
 
-The entrypoint applies these on every container start, so a project created before they existed picks them up on its next start. No manual step is needed; read this section to understand or override the values, not to install them.
+For an existing `~/.pi/agent/settings.json` inside the container, Pithos backfills only `retry.provider.timeoutMs` and `retry.provider.maxRetries` when missing. These bound a stalled attempt and prevent a hidden provider retry. Pithos keeps explicit values for either setting.
 
-`httpIdleTimeoutMs` and the `retry.provider.*` bounds merge *underneath* `~/.pi/agent/settings.json`, so a value raised by hand for a slow model survives. `retry.maxRetries` is the exception: the image owns it and reapplies it on every start, so edit it in `entrypoint.sh` rather than per project.
-
-The resulting settings:
+When Pithos creates the file, the full timeout and retry defaults are:
 
 ```json
 {
@@ -299,8 +297,6 @@ t="$(mktemp)"
 jq ".retry.provider.timeoutMs = 300000" "$f" > "$t" && mv "$t" "$f"
 '
 ```
-
-This works for `httpIdleTimeoutMs` and any `retry.provider.*` key. It does **not** work for `retry.maxRetries`: the image owns that one and reapplies it on every start, so change it in `entrypoint.sh` instead.
 
 Restart Pi after changing settings.
 
