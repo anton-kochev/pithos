@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- New projects use Pi's normal request timeout instead of Pithos's two-minute
+  limit. Existing timeout settings remain unchanged. To return to Pi's default,
+  remove `retry.provider.timeoutMs` from `~/.pi/agent/settings.json` inside the
+  container once.
+
 ## [0.35.1] - 2026-12-02
 
 ### Fixed

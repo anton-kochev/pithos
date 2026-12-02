@@ -63,26 +63,35 @@ class EntrypointStartupTests(unittest.TestCase):
         self.assert_started(self.start())
         self.assertEqual(json.loads(path.read_text()), saved)
 
-    def test_existing_file_only_gets_the_stalled_request_migration(self):
+    def test_new_settings_leave_timeouts_to_pi(self):
+        self.assert_started(self.start())
+        settings = json.loads((self.agent / "settings.json").read_text())
+        self.assertNotIn("httpIdleTimeoutMs", settings)
+        self.assertNotIn("timeoutMs", settings["retry"]["provider"])
+
+    def test_existing_file_only_gets_the_provider_retry_limit(self):
         self.agent.mkdir()
         path = self.agent / "settings.json"
         path.write_text("{}")
 
         self.assert_started(self.start())
         self.assertEqual(json.loads(path.read_text()), {
-            "retry": {"provider": {"timeoutMs": 120000, "maxRetries": 0}},
+            "retry": {"provider": {"maxRetries": 0}},
         })
 
     def test_existing_migration_preserves_custom_retry_settings(self):
         self.agent.mkdir()
         path = self.agent / "settings.json"
-        for override in [{"timeoutMs": 600000}, {"maxRetries": 2}]:
+        for override in [{"timeoutMs": 120000}, {"timeoutMs": 600000}, {"maxRetries": 2}]:
             with self.subTest(override=override):
-                saved = {"theme": "dark", "retry": {"maxRetries": 0, "provider": override}}
+                saved = {
+                    "theme": "dark", "httpIdleTimeoutMs": 450000,
+                    "retry": {"maxRetries": 0, "provider": override},
+                }
                 path.write_text(json.dumps(saved))
 
                 self.assert_started(self.start())
-                saved["retry"]["provider"] = {"timeoutMs": 120000, "maxRetries": 0, **override}
+                saved["retry"]["provider"] = {"maxRetries": 0, **override}
                 self.assertEqual(json.loads(path.read_text()), saved)
 
     def test_invalid_settings_warn_without_replacing_the_file(self):

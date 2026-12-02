@@ -260,19 +260,19 @@ Passing all three tests rules out deterministic session corruption and basic ext
 
 `httpIdleTimeoutMs` is not an absolute request deadline. Stream traffic or heartbeats may keep resetting an idle timeout even when useful progress has stopped.
 
-For an existing `~/.pi/agent/settings.json` inside the container, Pithos backfills only `retry.provider.timeoutMs` and `retry.provider.maxRetries` when missing. These bound a stalled attempt and prevent a hidden provider retry. Pithos keeps explicit values for either setting.
+Pithos leaves request timeouts to Pi. When `retry.provider.timeoutMs` is absent, Pi uses `httpIdleTimeoutMs`, normally 300000 ms (five minutes). Pithos does not remove existing timeout overrides. It still fills in a missing `retry.provider.maxRetries` with `0` to avoid hidden provider retries.
 
-When Pithos creates the file, the full timeout and retry defaults are:
+To return an existing project to the standard timeout, edit `~/.pi/agent/settings.json` inside its container. Remove `timeoutMs` from `retry.provider` and, if you also want Pi's standard idle timeout, remove `httpIdleTimeoutMs`. Keep unrelated settings.
+
+When Pithos creates the file, its retry defaults are:
 
 ```json
 {
-  "httpIdleTimeoutMs": 300000,
   "retry": {
     "enabled": true,
     "maxRetries": 1,
     "baseDelayMs": 2000,
     "provider": {
-      "timeoutMs": 120000,
       "maxRetries": 0,
       "maxRetryDelayMs": 60000
     }
@@ -288,7 +288,7 @@ Notes:
 - More retries improve resilience but increase the maximum time before failure is reported.
 - Choose a timeout large enough for the selected model and reasoning level.
 
-To raise a bound for one project — a slow model or a heavy reasoning level — set it by hand. The entrypoint merge leaves an existing value alone, so it survives every later start:
+To set a different deadline for one project — a slow model or a heavy reasoning level — set it by hand. The value survives later starts:
 
 ```bash
 pithos run -- sh -lc '

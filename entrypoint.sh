@@ -71,12 +71,11 @@ settings="$PI_AGENT_DIR/settings.json"
 if [[ ! -e "$settings" && ! -L "$settings" ]]; then
   cat > "$settings" <<'JSON'
 {
-  "httpIdleTimeoutMs": 300000,
   "retry": {
     "enabled": true,
     "maxRetries": 1,
     "baseDelayMs": 2000,
-    "provider": { "timeoutMs": 120000, "maxRetries": 0, "maxRetryDelayMs": 60000 }
+    "provider": { "maxRetries": 0, "maxRetryDelayMs": 60000 }
   },
   "defaultProvider": "openai-codex",
   "defaultThinkingLevel": "high",
@@ -103,10 +102,10 @@ if [[ ! -e "$settings" && ! -L "$settings" ]]; then
 }
 JSON
 elif merged=$(jq -Rs '
-    # Older homes need a per-attempt deadline even if heartbeats reset the idle
-    # timer. Provider-internal retries would hide the stall from Pi.
+    # Leave timeouts to Pi. Provider-internal retries can hide a stall from Pi,
+    # so keep the explicit retry safeguard for existing homes.
     fromjson as $saved
-    | {retry: {provider: {timeoutMs: 120000, maxRetries: 0}}} * $saved
+    | {retry: {provider: {maxRetries: 0}}} * $saved
     | select(. != $saved)
   ' "$settings" 2>/dev/null); then
   if [[ -n "$merged" ]]; then
