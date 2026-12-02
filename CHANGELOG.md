@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remove `retry.provider.timeoutMs` from `~/.pi/agent/settings.json` inside the
   container once.
 
+### Removed
+
+- **BREAKING:** removed the Bun compatibility shim for stock Pi. The current
+  base image already has native support. If your older local base lacks that
+  support, refresh or rebuild it with Bun 1.4.2 or newer.
+
 ## [0.35.1] - 2026-12-02
 
 ### Fixed

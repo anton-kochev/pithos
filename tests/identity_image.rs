@@ -75,11 +75,7 @@ fn identity_context_adds_exact_helper_without_changing_legacy_bundle() {
         pithos::embed::IDENTITY_IMAGE_PY
     );
     assert!(!legacy.path().join("identity_image.py").exists());
-    for name in [
-        "entrypoint.sh",
-        "pi-bun-compat.mjs",
-        "toolchains/rust-install.sh",
-    ] {
+    for name in ["entrypoint.sh", "pi-launch", "toolchains/rust-install.sh"] {
         assert_eq!(
             std::fs::read(legacy.path().join(name)).unwrap(),
             std::fs::read(identity.path().join(name)).unwrap()

@@ -197,7 +197,7 @@ fn fingerprint_validated(
         frame(&mut hash, bytes);
     }
     for bytes in [
-        &embed::launch_assets(),
+        embed::PI_LAUNCH_SH,
         embed::ENTRYPOINT_SH,
         embed::IDENTITY_IMAGE_PY,
     ] {

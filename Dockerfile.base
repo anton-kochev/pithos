@@ -53,7 +53,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \
 # BUN_INSTALL. Node + npm above are kept on purpose: pi's extension installer
 # shells out to `npm root -g`, which Bun has no equivalent for, so the entrypoint
 # reconcile keeps running `pi` under Node while the launched session uses Bun.
-RUN curl -fsSL https://bun.com/install | BUN_INSTALL=/usr/local bash -s "bun-v${BUN_VERSION}"
+RUN curl -fsSL https://bun.com/install | BUN_INSTALL=/usr/local bash -s "bun-v${BUN_VERSION}" \
+  && bun -e 'import wt from "node:worker_threads"; if (typeof wt.markAsUncloneable !== "function") { console.error("Stock Pi requires Bun with native markAsUncloneable; use Bun 1.4.2 or newer"); process.exit(1); }'
 
 # --- uv (Python package manager) installed system-wide to /usr/local/bin ---
 # Using UV_INSTALL_DIR to keep it out of $HOME so it's shared across all users.
@@ -83,17 +84,6 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY scripts/bootstrap.sh /usr/local/bin/bootstrap.sh
 COPY scripts/pithos-xclip /usr/local/bin/xclip
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/bootstrap.sh /usr/local/bin/xclip
-
-# --- Bun compat preload for the Pi session ---
-# Pi's bundled CLI reaches `node:worker_threads.markAsUncloneable` through
-# undici's webidl helpers while loading extensions. Bun versions without that
-# function otherwise fail before the first extension factory runs. The shim
-# installs a no-op only when the runtime has no native implementation, so a Bun
-# that ships one keeps it. Pi is launched as
-# `bun --preload /opt/pi-bun-compat.mjs ...` (see the generated CMD in
-# src/dockerfile.rs); world-readable because the session runs as `pi`.
-COPY scripts/pi-bun-compat.mjs /opt/pi-bun-compat.mjs
-RUN chmod 0644 /opt/pi-bun-compat.mjs
 
 # --- Bake + apply Pi patches (idempotent local edits to pi's install tree) ---
 # Each /opt/pi-patches/*.mjs is an idempotent patcher for changes that should

@@ -106,7 +106,7 @@ pub enum PreflightError {
 /// step text and daemon output are never retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum BuildStep {
-    #[error("the base image step")]
+    #[error("the base image step (try refreshing or rebuilding the base image)")]
     BaseImage,
     #[error("a toolchain install step")]
     Toolchain,

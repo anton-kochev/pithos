@@ -11,12 +11,12 @@ const EXPECTED_DOCKERFILE: &str = "\
 FROM ghcr.io/anton-kochev/pithos:base AS base
 USER root
 
+# Stock Pi needs Bun's native worker-thread API; reject incompatible cached bases.
+RUN bun -e 'import wt from \"node:worker_threads\"; process.exit(typeof wt.markAsUncloneable === \"function\" ? 0 : 1)' || (echo \"Pithos needs Bun with native markAsUncloneable (use Bun 1.4.2 or newer); refresh or rebuild the base image\" >&2; exit 1)
+
 # Pi-config defaults baked into /opt/pi-defaults/; entrypoint seeds them into the user's volume on first run. Tini handles PID 1 signal forwarding.
 COPY pi-config/ /opt/pi-defaults/
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-
-# Bun compat preload: no-op `markAsUncloneable` for Bun runtimes without it, which Pi's bundled CLI needs before it can load any extension. Re-copied from the launcher so a pithos newer than the base image ships its own shim.
-COPY pi-bun-compat.mjs /opt/pi-bun-compat.mjs
 
 # Pi launcher: picks the Guild runtime or stock Pi before any Pi module loads.
 COPY pi-launch /usr/local/bin/pi-launch
@@ -410,6 +410,9 @@ fn cli_emits_toolchain_layers_in_alphabetical_order() {
 FROM ghcr.io/anton-kochev/pithos:base AS base
 USER root
 
+# Stock Pi needs Bun's native worker-thread API; reject incompatible cached bases.
+RUN bun -e 'import wt from \"node:worker_threads\"; process.exit(typeof wt.markAsUncloneable === \"function\" ? 0 : 1)' || (echo \"Pithos needs Bun with native markAsUncloneable (use Bun 1.4.2 or newer); refresh or rebuild the base image\" >&2; exit 1)
+
 # Toolchain: installed via repo-local script, version pinned from .pithos. Alphabetical order keeps layer cache stable across re-renders.
 COPY toolchains/dotnet-install.sh /usr/local/bin/dotnet-install.sh
 RUN /usr/local/bin/dotnet-install.sh 10.0.102
@@ -420,9 +423,6 @@ RUN /usr/local/bin/rust-install.sh 1.85.0
 # Pi-config defaults baked into /opt/pi-defaults/; entrypoint seeds them into the user's volume on first run. Tini handles PID 1 signal forwarding.
 COPY pi-config/ /opt/pi-defaults/
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-
-# Bun compat preload: no-op `markAsUncloneable` for Bun runtimes without it, which Pi's bundled CLI needs before it can load any extension. Re-copied from the launcher so a pithos newer than the base image ships its own shim.
-COPY pi-bun-compat.mjs /opt/pi-bun-compat.mjs
 
 # Pi launcher: picks the Guild runtime or stock Pi before any Pi module loads.
 COPY pi-launch /usr/local/bin/pi-launch
@@ -501,6 +501,9 @@ fn cli_emits_extras_layer_after_toolchains() {
 FROM ghcr.io/anton-kochev/pithos:base AS base
 USER root
 
+# Stock Pi needs Bun's native worker-thread API; reject incompatible cached bases.
+RUN bun -e 'import wt from \"node:worker_threads\"; process.exit(typeof wt.markAsUncloneable === \"function\" ? 0 : 1)' || (echo \"Pithos needs Bun with native markAsUncloneable (use Bun 1.4.2 or newer); refresh or rebuild the base image\" >&2; exit 1)
+
 # Toolchain: installed via repo-local script, version pinned from .pithos. Alphabetical order keeps layer cache stable across re-renders.
 COPY toolchains/dotnet-install.sh /usr/local/bin/dotnet-install.sh
 RUN /usr/local/bin/dotnet-install.sh 10.0.102
@@ -511,9 +514,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends git libssl3 && 
 # Pi-config defaults baked into /opt/pi-defaults/; entrypoint seeds them into the user's volume on first run. Tini handles PID 1 signal forwarding.
 COPY pi-config/ /opt/pi-defaults/
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-
-# Bun compat preload: no-op `markAsUncloneable` for Bun runtimes without it, which Pi's bundled CLI needs before it can load any extension. Re-copied from the launcher so a pithos newer than the base image ships its own shim.
-COPY pi-bun-compat.mjs /opt/pi-bun-compat.mjs
 
 # Pi launcher: picks the Guild runtime or stock Pi before any Pi module loads.
 COPY pi-launch /usr/local/bin/pi-launch

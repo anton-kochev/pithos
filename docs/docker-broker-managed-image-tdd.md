@@ -3,7 +3,7 @@
 ## Scope and test list (written before behavior)
 
 1. Resolve only a full immutable Pi image ID using the same frozen `&mut ManagedDocker` for base inspection, candidate listing and candidate inspection. Do not call legacy PATH Docker, pull, build, tag or run; zero candidates is the only `None`.
-2. Versioned, identity-specific fingerprint binds the validated `.pithos` bytes, `emit_with_identity`, all selected embedded installer bytes, Bun compat, entrypoint, identity helper and **full local base ID**. UID/GID, config, helper, Dockerfile, installer or base changes invalidate it. No browser-enabled config or legacy label.
+2. Versioned, identity-specific fingerprint binds the validated `.pithos` bytes, `emit_with_identity`, all selected embedded installer bytes, Pi launcher, entrypoint, identity helper and **full local base ID**. UID/GID, config, helper, Dockerfile, installer or base changes invalidate it. No browser-enabled config or legacy label.
 3. List `--no-trunc` under `io.pithos.broker.identity-fingerprint`; accept exactly one full ID or zero lines, reject duplicates, ambiguous, malformed or short IDs. Full-ID inspect must match ID, exact label, numeric user, Pi environment and no volumes. Fail closed on missing fields, foreign label, daemon replacement and failed queries.
 4. Keep the Docker owner with the caller on every failure, including pending child cleanup; errors are static, without raw daemon output or paths.
 5. No runtime/main handoff, home migration, build, CLI activation or real-Docker acceptance is authorized by this slice.

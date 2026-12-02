@@ -25,4 +25,4 @@ elif [ -f "$runtime/refused" ]; then
 elif [ -f "$runtime/status" ]; then
   echo "pithos: Guild background tools are off: $(cat "$runtime/status")" >&2
 fi
-exec bun --preload /opt/pi-bun-compat.mjs /opt/pi-npm/bin/pi "$@"
+exec bun /opt/pi-npm/bin/pi "$@"

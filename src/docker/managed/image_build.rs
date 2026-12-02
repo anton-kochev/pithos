@@ -599,7 +599,9 @@ fn failed_line(stderr: &[u8], file_name: &str) -> Option<usize> {
 /// Fixed label for one Dockerfile line; the first matching rule wins.
 fn classify(line: &str) -> BuildStep {
     let trimmed = line.trim();
-    if trimmed.starts_with("FROM ") {
+    if trimmed.starts_with("FROM ")
+        || (trimmed.starts_with("RUN bun -e ") && line.contains("markAsUncloneable"))
+    {
         BuildStep::BaseImage
     } else if line.contains("/opt/pi-patches") {
         BuildStep::PiPatches
@@ -628,6 +630,10 @@ mod tests {
         let cases = [
             (
                 "FROM ghcr.io/anton-kochev/pithos:base AS base",
+                BuildStep::BaseImage,
+            ),
+            (
+                "RUN bun -e 'import wt from \"node:worker_threads\"; process.exit(typeof wt.markAsUncloneable === \"function\" ? 0 : 1)' || (echo \"Pithos needs Bun with native markAsUncloneable\" >&2; exit 1)",
                 BuildStep::BaseImage,
             ),
             (

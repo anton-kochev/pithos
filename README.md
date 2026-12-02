@@ -555,6 +555,11 @@ docker inspect \
   ghcr.io/anton-kochev/pithos:base
 ```
 
+Stock Pi uses Bun's native worker-thread support, available in the bundled
+Bun 1.4.2. If an older base lacks that support, the project build stops with
+an error. Refresh the published base or run `pithos rebuild-base` for a local
+base.
+
 Guild background delegation needs a patched Pi. When `.pithos` pins Pi 1.5.0,
 1.5.2, 1.6.0, or 1.7.0, the image build applies the Guild runtime and Pi runs on the
 base image's Node instead of Bun. Any other version runs stock Pi, and each start
