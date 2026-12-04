@@ -10,6 +10,40 @@
 # Rollback to stock without a rebuild: touch ~/.pi/agent/pithos-stock-runtime
 # See scripts/pi-guild-runtime/README.md.
 
+# Expose the image-owned files through Pi's normal discovery, so native resource
+# filters and reload work without injecting CLI flags or editing settings.
+# Use .agents/skills because PITHOS_REPO may bind the Pi agent's skills directory.
+prepare_commit_resources() (
+  bundle=/opt/pithos-commit
+  # The bare base image has no bundle; every generated project image has it.
+  if [ ! -e "$bundle" ] && [ ! -L "$bundle" ]; then return 0; fi
+  if [ ! -f "$bundle/index.ts" ] || [ ! -f "$bundle/src/commit.ts" ] ||
+     [ ! -f "$bundle/src/plan-state.ts" ] || [ ! -f "$bundle/skills/conventional-commit/SKILL.md" ]; then
+    echo "pithos: incomplete bundled commit workflow" >&2
+    return 1
+  fi
+  case ${HOME:-} in /*) ;; *) echo "pithos: commit resources require an absolute HOME" >&2; return 1;; esac
+  for dir in "$HOME" "$HOME/.pi" "$HOME/.pi/agent" "$HOME/.pi/agent/extensions" "$HOME/.agents" "$HOME/.agents/skills"; do
+    if [ -L "$dir" ]; then
+      echo "pithos: cannot expose commit resources through symlinked directory $dir" >&2
+      return 1
+    fi
+  done
+  mkdir -p "$HOME/.pi/agent/extensions" "$HOME/.agents/skills" || return 1
+
+  link_resource() {
+    # No replace: another plain launch may have created this same link, or
+    # the user may own the destination. Never follow or overwrite it.
+    if ln -sT -- "$1" "$2" 2>/dev/null; then return 0; fi
+    if [ -L "$2" ] && [ "$(readlink -- "$2")" = "$1" ]; then return 0; fi
+    echo "pithos: cannot expose bundled commit resource at $2; move the conflicting entry first" >&2
+    return 1
+  }
+  link_resource "$bundle" "$HOME/.pi/agent/extensions/pithos-commit" &&
+    link_resource "$bundle/skills/conventional-commit" "$HOME/.agents/skills/conventional-commit"
+)
+prepare_commit_resources || exit 1
+
 runtime=/opt/pi-guild-runtime
 stock_marker="$HOME/.pi/agent/pithos-stock-runtime"
 if [ -f "$runtime/active" ] && [ ! -e "$stock_marker" ]; then

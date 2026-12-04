@@ -26,6 +26,32 @@ pub const PI_PATCHES: &[(&str, &[u8])] = &[(
     include_bytes!("../scripts/pi-patches/suppress-prompt-template-display.mjs"),
 )];
 
+/// Fixed, image-owned commit workflow. Development tests and the companion
+/// migration patch are deliberately not part of the runtime bundle.
+pub const PITHOS_COMMIT_FILES: &[(&str, &[u8])] = &[
+    ("LICENSE", include_bytes!("../commit/extension/LICENSE")),
+    ("NOTICE.md", include_bytes!("../commit/extension/NOTICE.md")),
+    ("index.ts", include_bytes!("../commit/extension/index.ts")),
+    (
+        "skills/conventional-commit/SKILL.md",
+        include_bytes!("../commit/extension/skills/conventional-commit/SKILL.md"),
+    ),
+    (
+        "src/commit.ts",
+        include_bytes!("../commit/extension/src/commit.ts"),
+    ),
+    (
+        "src/plan-state.ts",
+        include_bytes!("../commit/extension/src/plan-state.ts"),
+    ),
+];
+
+/// SHA-256 over the commit assets, included in both project image cache keys
+/// through the emitted Dockerfile.
+pub fn pithos_commit_fingerprint() -> String {
+    files_fingerprint(PITHOS_COMMIT_FILES)
+}
+
 /// SHA-256 over [`PI_PATCHES`], names and contents length-framed.
 pub fn pi_patches_fingerprint() -> String {
     files_fingerprint(PI_PATCHES)
@@ -64,6 +90,7 @@ pub const IDENTITY_IMAGE_PY: &[u8] = include_bytes!("docker/identity_image.py");
 /// <dest>/pi-launch                                (mode 0o755 on unix)
 /// <dest>/pi-patches/<name>.mjs                    (mode 0o755 on unix, one per PI_PATCHES entry)
 /// <dest>/pi-guild-runtime/<path>                  (mode 0o755 on unix, one per PI_GUILD_RUNTIME entry)
+/// <dest>/pithos-commit/<path>                     (fixed runtime files and notices)
 /// <dest>/pi-config/{prompts,skills,themes}/       (empty dirs)
 /// ```
 ///
@@ -92,6 +119,11 @@ pub fn extract_to(dest: &Path) -> io::Result<()> {
         let path = guild_runtime.join(relative);
         fs::create_dir_all(path.parent().expect("runtime file has a parent"))?;
         write_executable(&path, bytes)?;
+    }
+    for (relative, bytes) in PITHOS_COMMIT_FILES {
+        let path = dest.join("pithos-commit").join(relative);
+        fs::create_dir_all(path.parent().expect("commit asset has a parent"))?;
+        fs::write(path, bytes)?;
     }
     for sub in ["prompts", "skills", "themes"] {
         fs::create_dir_all(dest.join("pi-config").join(sub))?;
@@ -221,6 +253,62 @@ mod tests {
                 p.display()
             );
         }
+    }
+
+    #[test]
+    fn commit_bundle_contains_only_current_runtime_files() {
+        let expected = [
+            "LICENSE",
+            "NOTICE.md",
+            "index.ts",
+            "skills/conventional-commit/SKILL.md",
+            "src/commit.ts",
+            "src/plan-state.ts",
+        ];
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("commit/extension");
+        for extract in [extract_to, extract_with_identity_to] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            extract(dir.path()).expect("extract build context");
+            let bundle = dir.path().join("pithos-commit");
+            for relative in expected {
+                assert_eq!(
+                    fs::read(bundle.join(relative))
+                        .unwrap_or_else(|e| panic!("missing {relative}: {e}")),
+                    fs::read(source.join(relative)).expect("source asset"),
+                    "{relative}"
+                );
+            }
+            fn relative_files(root: &Path, dir: &Path, files: &mut Vec<String>) {
+                for entry in fs::read_dir(dir).expect("asset directory") {
+                    let path = entry.expect("asset entry").path();
+                    if path.is_dir() {
+                        relative_files(root, &path, files);
+                    } else {
+                        files.push(
+                            path.strip_prefix(root)
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .replace('\\', "/"),
+                        );
+                    }
+                }
+            }
+            let mut files = Vec::new();
+            relative_files(&bundle, &bundle, &mut files);
+            files.sort();
+            assert_eq!(files, expected);
+        }
+    }
+
+    #[test]
+    fn commit_bundle_fingerprint_covers_paths_and_contents() {
+        let baseline = pithos_commit_fingerprint();
+        let mut files = PITHOS_COMMIT_FILES.to_vec();
+        files[0].0 = "different-name";
+        assert_ne!(files_fingerprint(&files), baseline);
+        files[0] = (PITHOS_COMMIT_FILES[0].0, b"different content");
+        assert_ne!(files_fingerprint(&files), baseline);
     }
 
     #[test]

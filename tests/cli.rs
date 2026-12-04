@@ -3,6 +3,17 @@ use std::fs;
 use assert_cmd::Command;
 use tempfile::tempdir;
 
+fn expected_with_commit_bundle(expected: &str) -> String {
+    expected.replacen(
+        "# Pi-config defaults",
+        &format!(
+            "# Pithos commit workflow: {}\nRUN rm -rf /opt/pithos-commit\nCOPY pithos-commit/ /opt/pithos-commit/\nRUN chmod -R a+rX,go-w /opt/pithos-commit\n\n# Pi-config defaults",
+            pithos::embed::pithos_commit_fingerprint()
+        ),
+        1,
+    )
+}
+
 const MALFORMED: &str = "toolchains:\n  dotnet: \"10.0\"\nextras: [unclosed\n";
 const VALID: &str = "toolchains: {}\n";
 const EXPECTED_DOCKERFILE: &str = "\
@@ -284,7 +295,7 @@ fn cli_writes_dockerfile_to_pithos_d() {
         dockerfile.display()
     );
     let content = fs::read_to_string(&dockerfile).unwrap();
-    assert_eq!(content, EXPECTED_DOCKERFILE);
+    assert_eq!(content, expected_with_commit_bundle(EXPECTED_DOCKERFILE));
 }
 
 #[test]
@@ -312,7 +323,7 @@ fn cli_overwrites_existing_dockerfile() {
 
     // Assert
     let content = fs::read_to_string(&dockerfile).unwrap();
-    assert_eq!(content, EXPECTED_DOCKERFILE);
+    assert_eq!(content, expected_with_commit_bundle(EXPECTED_DOCKERFILE));
 }
 
 #[test]
@@ -430,7 +441,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-    assert_eq!(content, expected);
+    assert_eq!(content, expected_with_commit_bundle(expected));
 }
 
 #[test]
@@ -521,7 +532,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-    assert_eq!(content, expected);
+    assert_eq!(content, expected_with_commit_bundle(expected));
 }
 
 #[test]

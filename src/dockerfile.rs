@@ -142,6 +142,15 @@ pub fn emit_with_browser(yaml: &YamlOwned, client: BrowserClientLayer) -> String
         .unwrap();
         writeln!(out, "ENV PATH=\"/opt/node/bin:${{PATH}}\"").unwrap();
     }
+    writeln!(
+        out,
+        "\n# Pithos commit workflow: {}",
+        crate::embed::pithos_commit_fingerprint()
+    )
+    .unwrap();
+    writeln!(out, "RUN rm -rf /opt/pithos-commit").unwrap();
+    writeln!(out, "COPY pithos-commit/ /opt/pithos-commit/").unwrap();
+    writeln!(out, "RUN chmod -R a+rX,go-w /opt/pithos-commit").unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
@@ -305,6 +314,17 @@ fn pi_version(yaml: &YamlOwned) -> Option<&str> {
 mod tests {
     use super::{PI_LAUNCH_ARGV, PI_LAUNCH_PATH, emit};
     use crate::config;
+
+    fn expected_with_commit_bundle(expected: &str) -> String {
+        expected.replacen(
+            "# Pi-config defaults",
+            &format!(
+                "# Pithos commit workflow: {}\nRUN rm -rf /opt/pithos-commit\nCOPY pithos-commit/ /opt/pithos-commit/\nRUN chmod -R a+rX,go-w /opt/pithos-commit\n\n# Pi-config defaults",
+                crate::embed::pithos_commit_fingerprint()
+            ),
+            1,
+        )
+    }
 
     #[test]
     fn entrypoint_sh_exists_at_repo_root() {
@@ -577,6 +597,48 @@ mod tests {
     }
 
     #[test]
+    fn commit_bundle_is_fingerprinted_in_all_project_images() {
+        let identity = crate::docker::HostIdentity::new(1001, 1002).unwrap();
+        for raw in [
+            "toolchains: {}\n",
+            "toolchains: {}\npi:\n  version: '1.6.0'\n",
+        ] {
+            let yaml = config::load(raw.as_bytes()).unwrap();
+            for output in [
+                emit(&yaml),
+                super::emit_with_browser(&yaml, crate::browser::BrowserClientLayer::Included),
+                super::emit_with_identity(&yaml, identity),
+                super::emit_with_identity_and_browser(
+                    &yaml,
+                    identity,
+                    crate::browser::BrowserClientLayer::Included,
+                ),
+            ] {
+                let digest = format!(
+                    "# Pithos commit workflow: {}",
+                    crate::embed::pithos_commit_fingerprint()
+                );
+                assert_eq!(
+                    output.matches(&digest).count(),
+                    1,
+                    "missing or repeated bundle digest"
+                );
+                let clear = output
+                    .find("RUN rm -rf /opt/pithos-commit\n")
+                    .expect("remove stale image assets");
+                let copy = output
+                    .find("COPY pithos-commit/ /opt/pithos-commit/\n")
+                    .expect("copy commit bundle");
+                let permissions = output
+                    .find("RUN chmod -R a+rX,go-w /opt/pithos-commit\n")
+                    .expect("make bundle readable");
+                let user = output.find("\nUSER pi\n").expect("drop root");
+                assert!(clear < copy && copy < permissions && permissions < user);
+            }
+        }
+    }
+
+    #[test]
     fn pi_guild_runtime_applies_after_the_patches_only_for_a_pinned_pi() {
         // Arrange
         let pinned =
@@ -653,7 +715,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -689,7 +751,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -725,7 +787,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -764,7 +826,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -818,7 +880,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -871,7 +933,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -903,7 +965,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -935,7 +997,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -970,7 +1032,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -1014,7 +1076,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -1049,7 +1111,7 @@ USER pi
 ENTRYPOINT [\"/usr/bin/tini\", \"--\", \"/usr/local/bin/entrypoint.sh\"]
 CMD [\"/usr/local/bin/pi-launch\"]
 ";
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(expected));
     }
 
     #[test]
@@ -1096,7 +1158,7 @@ CMD [\"/usr/local/bin/pi-launch\"]
             fp = crate::embed::pi_patches_fingerprint(),
             guild = crate::embed::pi_guild_runtime_fingerprint()
         );
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(&expected));
     }
 
     #[test]
@@ -1157,7 +1219,7 @@ CMD [\"/usr/local/bin/pi-launch\"]
             fp = crate::embed::pi_patches_fingerprint(),
             guild = crate::embed::pi_guild_runtime_fingerprint()
         );
-        assert_eq!(output, expected);
+        assert_eq!(output, expected_with_commit_bundle(&expected));
     }
 
     #[test]

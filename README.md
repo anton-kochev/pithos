@@ -438,6 +438,32 @@ every remaining argument is passed through unchanged. This allows options to be
 combined with prompts, for example `pithos --continue "Pick up the refactor"`.
 Place `--rebuild`, `--no-build`, and `--tmux` before the first Pi option.
 
+### Confirmed Git commits
+
+Pithos includes `/commit` and the `create_commit` tool for interactive Pi
+sessions, with or without Guild or the broker. Use `/commit [instructions]`
+to prepare a Conventional Commit from the intended changes. Pi shows the
+complete message and staged file list for one approval before committing.
+Declining leaves the staged changes intact. The ordinary Git workflow keeps
+partial staging, unrelated edits and normal hooks.
+
+This currently supports ordinary local repositories only. Linked worktrees
+with external Git metadata are not supported for commits yet. Pithos does
+not add host Git permission to the broker grant.
+
+The workflow uses Pi's normal extension, skill and tool selection. To read
+its usage without starting a commit, run `/commit --help` or
+`/skill:conventional-commit --help`.
+
+**Upgrading from Guild or Atlas's commit workflow:** Guild 0.16.0 still
+provides the old workflow. Upgrade to a Guild release without commit
+resources, or remove Guild. Upgrade, remove or disable any older Atlas
+version that still provides them. Update
+`.pithos` pins and any separately selected legacy resources before restarting
+with the new Pithos build. Old and new workflow owners are not supported
+together. The new workflow is bundled in the project image; allow Pithos to
+rebuild it rather than using `--no-build` on an older image.
+
 ### Pi preferences
 
 Pithos sets UI defaults only when it creates the Pi settings file in the
@@ -512,11 +538,11 @@ packages you want under `pi.extensions` in `.pithos`, using exact versions:
 toolchains:
   rust: "1.85.0"
 pi:
-  version: "0.84.1"
+  version: "1.6.0"
   extensions:
-    "@pithos-kit/atlas": "npm:0.2.0"
-    "@pithos-kit/squiggle": "npm:0.4.0"
-    "@pithos-kit/telos": "npm:0.2.0"
+    "@pithos-kit/atlas": "npm:0.11.1"
+    "@pithos-kit/squiggle": "npm:0.7.0"
+    "@pithos-kit/telos": "npm:0.7.0"
 ```
 
 Restart Pithos after editing `.pithos`; it reconciles the declared packages

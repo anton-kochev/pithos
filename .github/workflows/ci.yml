@@ -50,7 +50,18 @@ jobs:
         with:
           node-version: 24.20.0
 
-      - name: Guild runtime on pinned Pi packages
+      - name: Confirmed commit workflow tests
+        working-directory: commit/extension
+        run: npm test
+
+      - name: Commit workflow on the base image's Pi version
+        run: |
+          version=$(awk -F= '/^ARG PI_VERSION=/{print $2}' Dockerfile.base)
+          prefix="$RUNNER_TEMP/pi-npm-base"
+          npm install -g --prefix="$prefix" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$version"
+          PITHOS_TEST_PI_PACKAGE="$prefix/lib/node_modules/@earendil-works/pi-coding-agent" npm --prefix commit/extension run test:runtime
+
+      - name: Guild runtime and commit workflow on pinned Pi packages
         run: |
           node --test scripts/pi-guild-runtime/apply.test.mjs
           cp -R scripts/pi-guild-runtime "$RUNNER_TEMP/"
@@ -62,6 +73,7 @@ jobs:
             node "$RUNNER_TEMP/pi-guild-runtime/apply.mjs"
             grep -Fx "$version" "$RUNNER_TEMP/pi-guild-runtime/active"
             PITHOS_TEST_PI_PACKAGE="$PI_CODING_AGENT_DIR" node --test "scripts/pi-guild-runtime/sdk-regressions-$version.mjs"
+            PITHOS_TEST_PI_PACKAGE="$PI_CODING_AGENT_DIR" npm --prefix commit/extension run test:runtime
           done
 
       - name: Browser asset tests
