@@ -582,7 +582,7 @@ docker inspect \
 ```
 
 Stock Pi uses Bun's native worker-thread support, available in the bundled
-Bun 1.4.2. If an older base lacks that support, the project build stops with
+Bun 1.4.5. If an older base lacks that support, the project build stops with
 an error. Refresh the published base or run `pithos rebuild-base` for a local
 base.
 

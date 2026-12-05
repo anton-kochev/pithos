@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated the base image's Bun runtime to 1.4.5. Rebuild the base image to use it locally.
 - **BREAKING:** Pithos now includes `/commit`, `create_commit` and the
   Conventional Commit skill instead of Guild. Upgrade to a Guild release
   that has removed those resources, or remove Guild. Upgrade or disable
