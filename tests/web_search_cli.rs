@@ -44,8 +44,28 @@ run) case " $* " in *' -it '*)
                 [ -S "$source" ] || exit 1;;
         esac
     done
+    if [ -n "$DETACH_FATE" ]; then
+        while [ "$#" -gt 1 ] && [ "$1" != --name ]; do shift; done
+        [ "$1" = --name ] || exit 4
+        printf '%s %s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$2" > "$HOME/consumer"
+        printf '%s\n' "$2" > "$HOME/original-name"
+    fi
     ;; esac;;
-container) if [ -n "$DETACH_LOG" ]; then
+container) if [ -n "$DETACH_FATE" ]; then
+    read -r original < "$HOME/original-name" || exit 4
+    [ "$*" = "container ls --all --no-trunc --filter name=^/$original\$ --format {{.ID}}" ] || exit 4
+    if [ -f "$HOME/consumer" ] && read -r id current < "$HOME/consumer" && [ "$current" = "$original" ]; then
+        printf '%s\n' "$id"
+        printf 'present\n' >> "$HOME/observed-names"
+        case "$DETACH_FATE" in
+            renamed) printf '%s still-live\n' "$id" > "$HOME/consumer";;
+            removed) /bin/rm "$HOME/consumer";;
+            *) exit 4;;
+        esac
+    else
+        printf 'absent\n' >> "$HOME/observed-names"
+    fi
+    elif [ -n "$DETACH_LOG" ]; then
     if [ ! -e "$DETACH_LOG" ]; then
         printf '%064d\n' 1
         printf 'present\n' > "$DETACH_LOG"
@@ -89,6 +109,15 @@ esac
             .timeout(Duration::from_secs(10));
         command
     }
+}
+
+#[test]
+fn ordinary_launch_does_not_activate_unqualified_worktree_admission() {
+    let fixture = Fixture::new();
+    fixture.run().assert().success();
+    assert!(!fixture.home.join(".config/pithos/worktrees/uses").exists());
+    let args = fs::read_to_string(fixture.home.join("docker.log")).unwrap();
+    assert!(!args.lines().any(|arg| arg == "--cidfile"));
 }
 
 #[test]
@@ -195,6 +224,57 @@ fn ordinary_run_binds_no_workspace_children() {
 }
 
 #[test]
+fn registered_linked_checkout_alone_never_adds_a_git_mount() {
+    let mut fixture = Fixture::new();
+    let primary = fixture.workspace.clone();
+    let linked = primary.with_file_name("linked");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&primary)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--quiet", "--template=", "--initial-branch=main"]);
+    git(&["add", "--", ".pithos"]);
+    git(&["commit", "--quiet", "-m", "test: seed disposable checkout"]);
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "feature-a",
+        linked.to_str().unwrap(),
+    ]);
+    fixture.workspace = linked;
+    // Neither a valid .git pointer nor a command named pi is a host grant.
+    for tail in [&[][..], &["--", "pi"][..]] {
+        fixture.run().args(tail).assert().success();
+        let args = fs::read_to_string(fixture.home.join("docker.log")).unwrap();
+        let workspace = fixture.workspace.display();
+        assert!(args.contains(&format!(
+            "type=bind,\"source={workspace}\",\"target={workspace}\""
+        )));
+        assert!(!args.contains(primary.to_str().unwrap()), "{args}");
+    }
+}
+
+#[test]
 fn search_owner_waits_for_a_detached_pi_container() {
     let fixture = Fixture::new();
     fixture.configure("PITHOS_WEB_SEARCH_PROVIDER=keenable\nKEENABLE_API_KEY=fixture\n");
@@ -203,16 +283,39 @@ fn search_owner_waits_for_a_detached_pi_container() {
     assert_eq!(fs::read_to_string(log).unwrap(), "present\nabsent\n");
 }
 
+// Characterization of legacy home settlement, not an acceptable workspace release rule.
+#[test]
+fn plain_detach_name_observations_do_not_distinguish_rename_from_removal() {
+    for fate in ["renamed", "removed"] {
+        let fixture = Fixture::new();
+        fixture.configure("PITHOS_WEB_SEARCH_PROVIDER=keenable\nKEENABLE_API_KEY=fixture\n");
+        fixture.run().env("DETACH_FATE", fate).assert().success();
+        let log = fs::read_to_string(fixture.home.join("observed-names")).unwrap_or_default();
+        assert_eq!(log, "present\nabsent\n", "{fate}");
+        let inventory = fs::read_to_string(fixture.home.join("consumer"));
+        if fate == "renamed" {
+            assert_eq!(
+                inventory.unwrap(),
+                format!("{} still-live\n", "a".repeat(64))
+            );
+        } else {
+            assert_eq!(inventory.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}
+
 #[test]
 fn host_control_directories_are_not_mounted_even_without_search_configuration() {
-    let fixture = Fixture::new();
-    let host_state = fixture.home.join(".pithos-run-files").join("example");
-    fs::create_dir_all(&host_state).unwrap();
-    fs::write(host_state.join(".pithos"), "toolchains: {}\n").unwrap();
-    let output = fixture.run().current_dir(&host_state).output().unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("host control state"));
-    assert!(!fixture.home.join("docker.log").exists());
+    for path in [".pithos-run-files/example", ".config/pithos/worktrees"] {
+        let fixture = Fixture::new();
+        let host_state = fixture.home.join(path);
+        fs::create_dir_all(&host_state).unwrap();
+        fs::write(host_state.join(".pithos"), "toolchains: {}\n").unwrap();
+        let output = fixture.run().current_dir(&host_state).output().unwrap();
+        assert!(!output.status.success(), "{path}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("host control state"));
+        assert!(!fixture.home.join("docker.log").exists());
+    }
 }
 
 #[test]

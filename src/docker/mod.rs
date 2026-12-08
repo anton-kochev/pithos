@@ -1,7 +1,7 @@
 mod build;
 mod daemon;
 mod home_admission;
-mod home_lease;
+pub(crate) mod home_lease;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod host_guard;
 pub use home_lease::{HomeLease, LegacyHomeUse};
@@ -9,6 +9,9 @@ mod identity;
 mod image;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod managed;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+mod mount_plan;
 mod run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod selection;

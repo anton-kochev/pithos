@@ -6,6 +6,7 @@ mod host_access;
 pub use host_access::{HostAccess, host_access};
 mod pi;
 mod postgres;
+pub(crate) use postgres::valid_database;
 pub use postgres::{PostgresConfig, postgres_config};
 mod sessions;
 pub use sessions::{SessionStorage, session_storage};

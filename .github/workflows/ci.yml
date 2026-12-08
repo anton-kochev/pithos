@@ -45,6 +45,27 @@ jobs:
       - name: Skill mount tests
         run: python3 tests/browser_skill_mount_test.py
 
+      - name: Commit host qualification fixture tests
+        run: |
+          python3 commit/qualification/test_host_baseline.py
+          python3 commit/qualification/test_host_registration.py
+          python3 commit/qualification/test_repository_approval.py
+          python3 commit/qualification/test_mount_compatibility.py
+          python3 commit/qualification/test_view_reservation.py
+          python3 commit/qualification/test_container_lifetime.py
+          python3 commit/qualification/test_shared_git_fixture.py
+          python3 commit/qualification/test_shared_git_mac.py
+          python3 commit/qualification/test_nested_git_mac.py
+          python3 commit/qualification/test_private_staging.py
+          python3 commit/qualification/test_primary_view.py
+          python3 commit/qualification/test_primary_hook_review.py
+          python3 commit/qualification/test_post_commit_delivery.py
+          python3 commit/qualification/test_deferred_primary_hooks.py
+          python3 commit/qualification/test_private_docker.py
+          python3 commit/qualification/test_fskit_transport.py
+          python3 commit/qualification/test_capture_window.py
+          python3 commit/qualification/test_host_review.py
+
       - name: Install Node
         uses: actions/setup-node@v4
         with:

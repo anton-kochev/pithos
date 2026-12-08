@@ -343,6 +343,9 @@ elif a[:2]==['container','ls']:
     elif (root/'container.json').exists():
         c=json.loads((root/'container.json').read_text())
         if opt('--filter') in ['id='+c['id'],'name=^'+c['name']+'$']: emit(c['id'])
+    elif mode('pi-absence-daemon-change') and mode('removed-pi-id') and opt('--filter')=='id='+(root/'removed-pi-id').read_text():
+        # Return a successful empty ID listing; the following info sees a different daemon.
+        (root/'changed-daemon').touch()
 elif a[:2]==['container','inspect']:
     c=json.loads((root/'container.json').read_text()); assert a[-1]==c['id']; emit(c)
 elif a[:2]==['container','rm']:
@@ -352,6 +355,12 @@ elif a[:2]==['container','rm']:
     if mode('viewer-runtime') and c['config']['Tty']:
         assert (root/'credential/browser/skills/browser.json').exists(), 'files must outlive Pi'
     (root/'container.json').unlink()
+    if c['config']['Tty'] and mode('connected-runtime-settlement-retry'):
+        resources=root/'run/resources.json'
+        resources.rename(root/'run/saved-resources.json')
+        resources.mkdir()
+    if c['config']['Tty'] and mode('pi-rm-lost'): sys.exit(1)
+    if c['config']['Tty'] and mode('pi-absence-daemon-change'): (root/'removed-pi-id').write_text(c['id'])
 else: sys.exit(99)
 "#
             .replace("__PYTHON__", root.path().join("python").to_str().unwrap())
@@ -819,6 +828,7 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
         "connected-runtime"
             | "connected-runtime-record-retry"
             | "connected-runtime-record-retry-interrupt"
+            | "connected-runtime-settlement-retry"
             | "connected-runtime-nonzero"
             | "connected-runtime-signaled"
             | "connected-runtime-interrupt"
@@ -856,6 +866,32 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
         runtime.admit_and_start_pi().unwrap();
         assert_eq!(runtime.phase(), RuntimePhase::Ready);
         assert_eq!(runtime.terminal_exit_code(), None);
+        if mode == "connected-runtime-settlement-retry" {
+            assert_eq!(
+                runtime.run_until_terminal(Duration::from_millis(2)),
+                RuntimePoll::RecoveryRequired
+            );
+            let resources = f.root.path().join("run/resources.json");
+            let saved = f.root.path().join("run/saved-resources.json");
+            assert!(resources.is_dir() && saved.is_file());
+            assert!(!f.root.path().join("container.json").exists());
+            assert!(f.root.path().join("credential/broker-client.json").exists());
+            let snapshot: Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+            let pi = snapshot["resources"].as_array().unwrap().last().unwrap();
+            assert_eq!(pi["local_reaped"], true);
+            assert!(pi["pi_exit"].is_object() && !pi["observed_id"].is_null());
+            fs::remove_dir(&resources).unwrap();
+            fs::rename(&saved, &resources).unwrap();
+            assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+            assert!(!f.root.path().join("credential/broker-client.json").exists());
+            drop(runtime);
+            assert!(
+                ResourceManifest::open(&f.root.path().join("run"), "connected-run")
+                    .unwrap()
+                    .is_settled()
+            );
+            return;
+        }
         if mode == "connected-runtime-record-retry"
             || mode == "connected-runtime-record-retry-interrupt"
         {
@@ -1223,6 +1259,38 @@ elif a[0]=='run' and 'sha256:'+'c'*64 in a:
         assert!(f.root.path().join("credential/broker-client.json").exists());
         return;
     }
+    if matches!(mode.as_str(), "pi-rm-lost" | "pi-absence-daemon-change") {
+        assert!(docker.reconcile_resources(&mut m).is_err(), "{mode}");
+        assert!(!m.is_settled());
+        assert_eq!(m.records()[3].state(), State::Indeterminate);
+        assert!(!f.root.path().join("container.json").exists());
+        assert!(f.root.path().join("credential/broker-client.json").exists());
+        let snapshot = f.snapshot();
+        let pi = &snapshot["resources"][3];
+        assert_eq!(pi["removed"], false);
+        let id = pi["observed_id"].as_str().unwrap();
+        let calls = fs::read_to_string(f.root.path().join("calls")).unwrap();
+        let ops: Vec<Vec<String>> = calls
+            .lines()
+            .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap()[4..].to_vec())
+            .collect();
+        let rm: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.as_slice() == ["container", "rm", "--force", id])
+            .collect();
+        assert_eq!(rm.len(), 1);
+        let after = &ops[rm[0].0 + 1..];
+        if mode == "pi-absence-daemon-change" {
+            let pos = after
+                .iter()
+                .position(|op| op.contains(&format!("id={id}")))
+                .unwrap();
+            assert_eq!(after[pos + 1][0], "info");
+            assert!(f.root.path().join("changed-daemon").exists());
+        }
+        return;
+    }
     docker.reconcile_resources(&mut m).unwrap();
     assert!(m.is_settled());
     let expected = if matches!(
@@ -1516,6 +1584,12 @@ fn offline_host_coordinator_admits_serves_status_runs_fixed_pi_and_settles() {
 }
 
 #[test]
+fn managed_pi_requires_confirmed_removal_on_the_original_daemon() {
+    run_fixture("pi-rm-lost");
+    run_fixture("pi-absence-daemon-change");
+}
+
+#[test]
 fn managed_pi_gets_only_a_search_capability_until_cleanup() {
     run_fixture("host-coordinator-search");
     run_fixture("host-coordinator-search-status");
@@ -1539,6 +1613,11 @@ fn connected_runtime_admits_serves_status_runs_pi_and_settles_in_order() {
 #[test]
 fn signal_wins_after_pi_reap_when_manifest_record_is_retried() {
     run_fixture("connected-runtime-record-retry-interrupt");
+}
+
+#[test]
+fn connected_runtime_retries_poisoned_settlement_after_storage_recovers() {
+    run_fixture("connected-runtime-settlement-retry");
 }
 
 #[test]

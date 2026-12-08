@@ -7,9 +7,9 @@ mod tests;
 use super::{Shutdown, ShutdownReason};
 use std::{
     fmt,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
-    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -20,7 +20,8 @@ use std::{
 /// 0..=16 MiB per stream. Zero retention still drains and detects truncation.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Absolute runtime measured from immediately before spawn (default 30 s).
+    /// Absolute runtime measured from immediately before spawn (default 30 s),
+    /// or the grace window following explicit EOF for a held-input client.
     pub runtime: Duration,
     /// TERM-to-KILL grace; leader remains unreaped throughout (default 250 ms).
     pub term_grace: Duration,
@@ -30,7 +31,7 @@ pub struct Limits {
     pub drain_timeout: Duration,
     /// Maximum sleep between execute polls, clipped to deadlines (default 5 ms).
     pub poll_interval: Duration,
-    /// Maximum bytes read **per stream** per poll, including discarded bytes.
+    /// Maximum bytes read or written **per stream** per poll, including discarded bytes.
     pub bytes_per_tick: usize,
     /// Maximum retained prefix **per stream**; excess is drained and discarded.
     pub retained_bytes_per_stream: usize,
@@ -81,6 +82,8 @@ impl Limits {
 pub enum Error {
     #[error("invalid local child resource or deadline limits")]
     InvalidLimits,
+    #[error("local child is not holding stdin open")]
+    InvalidInputState,
     #[error("local child start cancelled ({0:?})")]
     Cancelled(ShutdownReason),
     #[error("a child is still owned; poll it before starting another")]
@@ -149,11 +152,45 @@ pub enum Outcome {
     UnresolvedReaping { reason: StopReason },
 }
 
+/// Local stdin delivery evidence, not proof the subprocess consumed the bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputReport {
+    Null,
+    Finite {
+        expected: usize,
+        written: usize,
+        write_error: bool,
+    },
+    Held {
+        eof_requested: bool,
+        setup_error: bool,
+    },
+}
+impl InputReport {
+    /// All finite bytes were written, or held EOF was explicitly requested.
+    /// This is neither a process-success result nor proof of local reap.
+    pub fn is_complete(&self) -> bool {
+        match self {
+            Self::Null => true,
+            Self::Finite {
+                expected,
+                written,
+                write_error,
+            } => expected == written && !*write_error,
+            Self::Held {
+                eof_requested,
+                setup_error,
+            } => *eof_requested && !*setup_error,
+        }
+    }
+}
+
 /// Redacted diagnostics plus explicitly accessible raw output. Inspect both
 /// output completeness and disposition; successful exit alone is insufficient.
 #[derive(Debug)]
 pub struct Report {
     pub outcome: Outcome,
+    pub input: InputReport,
     pub stdout: CapturedOutput,
     pub stderr: CapturedOutput,
     /// A group signal syscall failed (ESRCH, group already empty, is harmless).
@@ -185,10 +222,11 @@ pub struct Supervisor {
 #[derive(Debug)]
 struct Flight {
     child: Child,
+    input: Input,
     stdout: Pipe<ChildStdout>,
     stderr: Pipe<ChildStderr>,
     status: Option<ExitStatus>,
-    runtime_at: Instant,
+    runtime_at: Option<Instant>,
     drain_until: Option<Instant>,
     stop: Option<Stopping>,
     signal_error: bool,
@@ -208,6 +246,7 @@ impl Flight {
         if self.stop.is_some() || self.status.is_some() {
             return;
         }
+        self.input.close();
         self.stop = Some(Stopping {
             reason,
             kill_at: at + limits.term_grace,
@@ -240,6 +279,129 @@ impl Flight {
     }
 }
 
+enum InputMode {
+    Null,
+    Finite(Vec<u8>),
+    Held,
+}
+/// Inputs are owned by the same flight as their child. Keep raw bytes out of
+/// Debug and release the write end on completion, stop or actual reap.
+struct Input {
+    writer: Option<ChildStdin>,
+    bytes: Vec<u8>,
+    report: InputReport,
+}
+const MAX_INPUT: usize = 16 * 1024 * 1024;
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Input")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+impl Input {
+    fn new(writer: Option<ChildStdin>, mode: InputMode) -> Self {
+        let (report, bytes) = match mode {
+            InputMode::Null => (InputReport::Null, Vec::new()),
+            InputMode::Finite(bytes) => (
+                InputReport::Finite {
+                    expected: bytes.len(),
+                    written: 0,
+                    write_error: false,
+                },
+                bytes,
+            ),
+            InputMode::Held => (
+                InputReport::Held {
+                    eof_requested: false,
+                    setup_error: false,
+                },
+                Vec::new(),
+            ),
+        };
+        Self {
+            writer,
+            bytes,
+            report,
+        }
+    }
+    fn setup(&mut self) -> io::Result<()> {
+        if self.report == InputReport::Null {
+            return Ok(());
+        }
+        nonblocking(self.writer.as_ref().ok_or(io::ErrorKind::BrokenPipe)?)?;
+        if matches!(self.report, InputReport::Finite { expected: 0, .. }) {
+            self.close();
+        }
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.writer = None;
+        self.bytes = Vec::new();
+    }
+    fn fail(&mut self) {
+        match &mut self.report {
+            InputReport::Finite { write_error, .. } => *write_error = true,
+            InputReport::Held { setup_error, .. } => *setup_error = true,
+            InputReport::Null => {}
+        }
+        self.close();
+    }
+    fn feed(&mut self, limits: Limits) -> bool {
+        let Some(writer) = self.writer.as_mut() else {
+            return true;
+        };
+        let InputReport::Finite {
+            expected,
+            written,
+            write_error,
+        } = &mut self.report
+        else {
+            return true;
+        };
+        let mut remaining = limits.bytes_per_tick;
+        while remaining > 0 && *written < *expected {
+            let n = remaining.min(*expected - *written);
+            match writer.write(&self.bytes[*written..*written + n]) {
+                Ok(0) => {
+                    *write_error = true;
+                    break;
+                }
+                Ok(n) => {
+                    *written += n;
+                    remaining -= n;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => {
+                    *write_error = true;
+                    break;
+                }
+            }
+        }
+        let success = !*write_error;
+        if *written == *expected || !success {
+            self.close();
+        }
+        success
+    }
+}
+fn nonblocking(file: &impl AsRawFd) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    // SAFETY: caller owns this live descriptor; neither fcntl transfers ownership.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct Pipe<T> {
     reader: Option<T>,
@@ -256,17 +418,7 @@ impl<T: Read + AsRawFd> Pipe<T> {
 
     fn nonblocking(&self) -> io::Result<()> {
         let reader = self.reader.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
-        let fd = reader.as_raw_fd();
-        // SAFETY: fd is owned by a live pipe. These fcntl operations use integer
-        // arguments, preserve existing flags, and do not transfer ownership.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        nonblocking(reader)
     }
 
     fn drain(&mut self, limits: Limits) {
@@ -338,6 +490,15 @@ impl Supervisor {
         command: &mut Command,
         setup: impl FnOnce(&mut Flight) -> io::Result<()>,
     ) -> Result<(), Error> {
+        self.start_input(command, InputMode::Null, setup)
+    }
+
+    fn start_input(
+        &mut self,
+        command: &mut Command,
+        input: InputMode,
+        setup: impl FnOnce(&mut Flight) -> io::Result<()>,
+    ) -> Result<(), Error> {
         if self.is_in_flight() {
             return Err(Error::Busy);
         }
@@ -345,21 +506,36 @@ impl Supervisor {
             return Err(Error::Cancelled(reason));
         }
         self.limits.validate()?;
-        let runtime_at = Instant::now()
-            .checked_add(self.limits.runtime)
-            .ok_or(Error::InvalidLimits)?;
+        if matches!(&input,InputMode::Finite(bytes) if bytes.capacity()>MAX_INPUT) {
+            return Err(Error::InvalidLimits);
+        }
+        let runtime_at = if matches!(input, InputMode::Held) {
+            None
+        } else {
+            Some(
+                Instant::now()
+                    .checked_add(self.limits.runtime)
+                    .ok_or(Error::InvalidLimits)?,
+            )
+        };
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(if matches!(input, InputMode::Null) {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()
             .map_err(|e| Error::Spawn(e.kind()))?;
+        let input = Input::new(child.stdin.take(), input);
         let stdout = Pipe::new(child.stdout.take());
         let stderr = Pipe::new(child.stderr.take());
         // No fallible operation between spawn and installing the owned handles.
         self.flight = Some(Flight {
             child,
+            input,
             stdout,
             stderr,
             status: None,
@@ -370,7 +546,8 @@ impl Supervisor {
             wait_error: false,
         });
         let flight = self.flight.as_mut().expect("flight just installed");
-        if let Err(e) = setup(flight) {
+        if let Err(e) = flight.input.setup().and_then(|()| setup(flight)) {
+            flight.input.fail();
             flight.stdout.reader = None;
             flight.stderr.reader = None;
             flight.stdout.output.read_error = true;
@@ -399,12 +576,15 @@ impl Supervisor {
         if flight.status.is_none() && flight.stop.is_none() {
             if let Some(reason) = self.shutdown.reason() {
                 flight.begin_stop(StopReason::Shutdown(reason), Instant::now(), self.limits);
-            } else if Instant::now() >= flight.runtime_at {
-                flight.begin_stop(StopReason::RuntimeDeadline, flight.runtime_at, self.limits);
+            } else if let Some(at) = flight.runtime_at.filter(|at| Instant::now() >= *at) {
+                flight.begin_stop(StopReason::RuntimeDeadline, at, self.limits);
             }
         }
         flight.stdout.drain(self.limits);
         flight.stderr.drain(self.limits);
+        if !flight.input.feed(self.limits) {
+            flight.begin_stop(StopReason::IoFailure, Instant::now(), self.limits);
+        }
         if flight
             .stop
             .as_ref()
@@ -427,6 +607,7 @@ impl Supervisor {
                 }
             }
             if flight.status.is_some() {
+                flight.input.close();
                 flight.drain_until = Some(Instant::now() + self.limits.drain_timeout);
             }
         }
@@ -449,6 +630,7 @@ impl Supervisor {
                 };
                 return Poll::Finished(Report {
                     outcome,
+                    input: flight.input.report,
                     stdout: flight.stdout.output,
                     stderr: flight.stderr.output,
                     signal_error: flight.signal_error,
@@ -465,6 +647,7 @@ impl Supervisor {
                         outcome: Outcome::UnresolvedReaping {
                             reason: stop.reason,
                         },
+                        input: flight.input.report,
                         stdout: flight.stdout.output.clone(),
                         stderr: flight.stderr.output.clone(),
                         signal_error: flight.signal_error,
@@ -477,6 +660,28 @@ impl Supervisor {
     }
 
     /// True until handles settle, including after an unresolved report/setup error.
+    /// Check after polling. Ownership alone also includes shutdown and
+    /// output draining after reap; neither can prove a live holder.
+    pub(crate) fn healthy_held_input(&self) -> bool {
+        !self.shutdown.is_requested()
+            && self.flight.as_ref().is_some_and(|flight| {
+                flight.status.is_none()
+                    && flight.stop.is_none()
+                    && !flight.wait_error
+                    && !flight.signal_error
+                    && !flight.stdout.output.read_error
+                    && !flight.stderr.output.read_error
+                    && flight.input.writer.is_some()
+                    && matches!(
+                        flight.input.report,
+                        InputReport::Held {
+                            eof_requested: false,
+                            setup_error: false
+                        }
+                    )
+            })
+    }
+
     pub fn is_in_flight(&self) -> bool {
         self.flight.is_some()
     }
@@ -486,19 +691,92 @@ impl Supervisor {
             return Duration::ZERO;
         };
         let deadline = if let Some(deadline) = flight.drain_until {
-            deadline
+            Some(deadline)
         } else if let Some(stop) = &flight.stop {
-            if stop.killed {
+            Some(if stop.killed {
                 stop.reap_at
             } else {
                 stop.kill_at
-            }
+            })
         } else {
             flight.runtime_at
         };
-        self.limits
-            .poll_interval
-            .min(deadline.saturating_duration_since(Instant::now()))
+        deadline.map_or(self.limits.poll_interval, |at| {
+            self.limits
+                .poll_interval
+                .min(at.saturating_duration_since(Instant::now()))
+        })
+    }
+
+    /// Start a long-lived client with an empty, owned stdin pipe. Poll it
+    /// throughout its lifetime. No automatic runtime deadline is installed.
+    /// Use an independent shutdown token; do not request cancellation while
+    /// a dependent consumer still needs this client. Closure is explicit.
+    #[allow(dead_code)] // Active guard integration follows separately.
+    pub(crate) fn start_with_held_input(&mut self, command: &mut Command) -> Result<(), Error> {
+        self.start_input(command, InputMode::Held, |flight| {
+            flight
+                .stdout
+                .nonblocking()
+                .and_then(|()| flight.stderr.nonblocking())
+        })
+    }
+    /// Request EOF on a live held-input client, starting its finite runtime
+    /// grace window once. Repeated requests cannot extend that deadline. EOF
+    /// is not local closure: keep polling until an actual Finished report.
+    #[allow(dead_code)]
+    pub(crate) fn close_held_input(&mut self) -> Result<(), Error> {
+        let flight = self.flight.as_mut().ok_or(Error::InvalidInputState)?;
+        let InputReport::Held {
+            eof_requested,
+            setup_error,
+        } = &mut flight.input.report
+        else {
+            return Err(Error::InvalidInputState);
+        };
+        if *setup_error || flight.status.is_some() || flight.stop.is_some() {
+            return Err(Error::InvalidInputState);
+        }
+        if *eof_requested {
+            return Ok(());
+        }
+        if flight.input.writer.is_none() {
+            return Err(Error::InvalidInputState);
+        }
+        let at = Instant::now()
+            .checked_add(self.limits.runtime)
+            .ok_or(Error::InvalidLimits)?;
+        *eof_requested = true;
+        flight.input.close();
+        flight.runtime_at = Some(at);
+        Ok(())
+    }
+
+    /// Deliver finite bytes through owned nonblocking stdin; reject storage
+    /// capacity greater than MAX_INPUT, and close after exact delivery. A successful exit without complete
+    /// delivery is not a successful input operation. On setup or unresolved
+    /// reaping, keep polling this supervisor, just as for execute.
+    #[allow(dead_code)] // Active guard integration follows separately.
+    pub(crate) fn start_with_input(
+        &mut self,
+        command: &mut Command,
+        input: Vec<u8>,
+    ) -> Result<(), Error> {
+        self.start_input(command, InputMode::Finite(input), |flight| {
+            flight
+                .stdout
+                .nonblocking()
+                .and_then(|()| flight.stderr.nonblocking())
+        })
+    }
+    #[allow(dead_code)]
+    pub(crate) fn execute_with_input(
+        &mut self,
+        command: &mut Command,
+        input: Vec<u8>,
+    ) -> Result<Report, Error> {
+        self.start_with_input(command, input)?;
+        Ok(self.wait_for_report())
     }
 
     /// Start and synchronously poll with deadline-clipped sleeps. Returns on
@@ -506,9 +784,12 @@ impl Supervisor {
     /// Start errors (including Setup) return immediately; see [`Self::start`].
     pub fn execute(&mut self, command: &mut Command) -> Result<Report, Error> {
         self.start(command)?;
+        Ok(self.wait_for_report())
+    }
+    fn wait_for_report(&mut self) -> Report {
         loop {
             match self.poll() {
-                Poll::Finished(report) | Poll::UnresolvedReaping(report) => return Ok(report),
+                Poll::Finished(report) | Poll::UnresolvedReaping(report) => return report,
                 _ => std::thread::sleep(self.sleep_budget()),
             }
         }

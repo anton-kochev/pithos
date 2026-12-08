@@ -22,7 +22,11 @@ To build from source on other platforms:
 cargo install --git https://github.com/anton-kochev/pithos
 ```
 
-Requires a working Docker daemon at runtime.
+Requires a working Docker daemon at runtime. On Linux and macOS, container
+launches also require the effective OS account's login home to exist, be
+readable, be owned by that account, and not be writable by group or others.
+Overriding `HOME` continues to select settings for features that use it, but
+does not replace the login home used for host-wide worktree admission.
 
 ## Usage
 
@@ -476,10 +480,24 @@ trusted project already sets a preference there, it takes precedence.
 ### Session storage and migration
 
 Only the default session root is host-backed. Credentials, settings, installed
-extensions, and other home state remain in `pithos-home-<project>`. In an
-ordinary launch, Pithos sets `PI_CODING_AGENT_SESSION_DIR` for project storage.
-`--session-dir` still overrides it. To let Pi use its `sessionDir` setting
-instead, select volume storage below.
+extensions, and other home state remain in `pithos-home-<project>`. Both plain
+and broker launches use the same working-directory subdirectory of
+`.pi/sessions/` for project storage. In an ordinary launch, Pithos sets
+`PI_CODING_AGENT_SESSION_DIR`; an explicit `--session-dir` still overrides it.
+To let Pi use its `sessionDir` setting instead, select volume storage below.
+
+Older broker launches may have stored transcripts directly in `.pi/sessions/`.
+Pithos leaves those files in place. To see them in the session picker, stop
+other runs of the session and use an ordinary launch with the old directory:
+
+```sh
+pithos --session-dir .pi/sessions --resume
+```
+
+The default picker looks in the working-directory subdirectory. In the old
+store, switch the picker to All if the recorded working directory differs.
+You can also open an old transcript directly with
+`pithos --session .pi/sessions/<file>.jsonl` without importing a duplicate.
 
 Sessions may contain sensitive source, prompts, command output, and secrets.
 Pithos creates `.pi/sessions/.gitignore` (`*` and `!.gitignore`) but never overwrites

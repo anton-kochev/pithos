@@ -75,6 +75,8 @@ pub enum HostError {
     Signals,
     #[error("host Docker selection unavailable")]
     Docker,
+    #[error(transparent)]
+    WorktreeAdmission(PreflightError),
     #[error("host {0} image unavailable: {1}")]
     Image(ImageKind, PreflightError),
     #[error("host broker endpoint unavailable")]
@@ -306,9 +308,11 @@ impl ValidatedHostInputs {
     pub fn pi_command(&self) -> Vec<String> {
         let mut command: Vec<String> = PI_LAUNCH_ARGV.iter().map(|arg| (*arg).into()).collect();
         if self.sessions == SessionStorage::Project {
-            // The workspace is mounted at its host path, so this is the same
-            // `<workspace>/.pi/sessions` folder legacy runs use.
-            let sessions = self.input.workspace.join(".pi/sessions");
+            let workspace = &self.input.workspace;
+            let sessions = crate::sessions::directory_for_cwd(
+                &workspace.join(".pi/sessions"),
+                workspace.to_str().expect("validated UTF-8 workspace"),
+            );
             command.extend([
                 "--session-dir".into(),
                 sessions.to_string_lossy().into_owned(),
@@ -392,6 +396,12 @@ impl ValidatedHostInputs {
             shutdown,
         ) {
             Ok(docker) => docker,
+            Err(error @ PreflightError::WorktreeAdmission) => {
+                return Err(HostFailure::with_signals(
+                    HostError::WorktreeAdmission(error),
+                    signals,
+                ));
+            }
             Err(_) => return Err(HostFailure::with_signals(HostError::Docker, signals)),
         };
         let mut progress = self.progress.take().unwrap_or_else(|| Box::new(|_| {}));

@@ -4,6 +4,7 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { planModeState } from "./plan-state.ts";
 
@@ -172,7 +173,29 @@ function sameHeadTarget(left: HeadIdentity, right: HeadIdentity): boolean {
 		&& (left.kind === "detached" || (right.kind === "symbolic" && left.ref === right.ref));
 }
 
-async function checkLocalRepository(pi: ExtensionAPI, ctx: ExtensionContext, signal?: AbortSignal) {
+type LinkedLayout = readonly [checkout: string, common: string];
+
+function linkedLaunchLayout(): LinkedLayout | undefined {
+	// Only a local support hint about mounts the host already admitted. It does
+	// not give Pi authority to open host paths or prevent other Git writes.
+	const raw = process.env.PITHOS_LINKED_GIT_LAYOUT;
+	if (!raw || raw.length > 8192) return undefined;
+	try {
+		const pair: unknown = JSON.parse(raw);
+		if (Array.isArray(pair) && pair.length === 2 && pair.every(p => typeof p === "string" && isAbsolute(p))) {
+			return [pair[0], pair[1]];
+		}
+	} catch { /* Unusable launch hint. */ }
+}
+
+function linkedBranchRequired() {
+	return notCommitted(
+		"Commit not created: the linked worktree must be on a named local branch.",
+		"linked-worktree-unavailable",
+	);
+}
+
+async function checkLocalRepository(pi: ExtensionAPI, ctx: ExtensionContext, signal?: AbortSignal, linked?: LinkedLayout) {
 	// This is a container-local support check, not authority to resolve or mount host paths.
 	const result = await pi.exec("git", ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], {
 		cwd: ctx.cwd,
@@ -181,13 +204,22 @@ async function checkLocalRepository(pi: ExtensionAPI, ctx: ExtensionContext, sig
 	const paths = result.stdout.replace(/\n$/, "").split("\n");
 	if (result.code !== 0 || paths.length !== 2 || paths.some((path) => !path)) {
 		return notCommitted(
-			"Commit not created: Git repository metadata is unavailable or could not be identified. Linked worktree commits are not supported yet.",
+			"Commit not created: Git repository metadata is unavailable or could not be identified. Linked worktree commits require a Pithos-approved shared Git mount.",
 			"repository-unavailable",
 		);
 	}
-	if (paths[0] !== paths[1]) {
+	if (paths[0] !== paths[1] || linked) {
+		const [admin, common] = paths;
+		if (linked && ctx.cwd === linked[0] && common === linked[1] && dirname(admin) === join(common, "worktrees")) {
+			const root = await pi.exec("git", ["rev-parse", "--show-toplevel"], { cwd: ctx.cwd, signal });
+			if (root.code === 0 && root.stdout === `${linked[0]}\n`) {
+				const branch = await pi.exec("git", ["symbolic-ref", "--quiet", "HEAD"], { cwd: ctx.cwd, signal });
+				if (branch.code === 0 && branch.stdout.startsWith("refs/heads/")) return;
+				return linkedBranchRequired();
+			}
+		}
 		return notCommitted(
-			"Commit not created: linked worktree commits are not supported yet. This workflow only commits in local ordinary repositories.",
+			"Commit not created: linked worktree commits are not supported without a matching Pithos-approved shared Git mount.",
 			"linked-worktree-unavailable",
 		);
 	}
@@ -283,6 +315,7 @@ function emitCommitText(
 }
 
 export default function registerCommitWorkflow(pi: ExtensionAPI): void {
+	const linked = linkedLaunchLayout();
 	pi.registerCommand("commit", {
 		description: "Prepare a context-scoped Conventional Commit with mandatory interactive confirmation",
 		async handler(args, ctx) {
@@ -308,7 +341,7 @@ export default function registerCommitWorkflow(pi: ExtensionAPI): void {
 				return;
 			}
 			try {
-				const unsupported = await checkLocalRepository(pi, ctx, ctx.signal);
+				const unsupported = await checkLocalRepository(pi, ctx, ctx.signal, linked);
 				if (unsupported) {
 					emitCommitText(ctx, unsupported.content[0].text, "warning");
 					return;
@@ -359,7 +392,7 @@ export default function registerCommitWorkflow(pi: ExtensionAPI): void {
 				);
 			}
 
-			const unsupported = await checkLocalRepository(pi, ctx, signal);
+			const unsupported = await checkLocalRepository(pi, ctx, signal, linked);
 			if (unsupported) return unsupported;
 
 			if (await hasActiveMerge(pi, ctx, signal)) {
@@ -372,6 +405,9 @@ export default function registerCommitWorkflow(pi: ExtensionAPI): void {
 			// Capture both approval anchors before rendering. Every displayed byte is then
 			// derived from immutable Git objects rather than from the mutable index.
 			const approvedHead = await readHeadIdentity(pi, ctx, signal);
+			if (linked && (approvedHead.kind !== "symbolic" || !approvedHead.ref.startsWith("refs/heads/"))) {
+				return linkedBranchRequired();
+			}
 			const capturedTarget = approvedHead.kind === "symbolic" ? approvedHead.ref : "HEAD";
 			const baselineTree = await readBaselineTree(pi, ctx, approvedHead.hash, signal);
 			const approvedTree = await readStagedTree(pi, ctx, signal);
@@ -390,7 +426,7 @@ export default function registerCommitWorkflow(pi: ExtensionAPI): void {
 			try {
 				approved = await ctx.ui.confirm(
 					"Create this git commit?",
-					approvalMessage(message, stagedFiles, noVerify),
+					(linked ? `Branch: ${capturedTarget}\n\n` : "") + approvalMessage(message, stagedFiles, noVerify),
 					{ signal },
 				);
 			} catch {
@@ -405,7 +441,7 @@ export default function registerCommitWorkflow(pi: ExtensionAPI): void {
 			}
 
 			signal?.throwIfAborted();
-			const currentUnsupported = await checkLocalRepository(pi, ctx, signal);
+			const currentUnsupported = await checkLocalRepository(pi, ctx, signal, linked);
 			if (currentUnsupported) return currentUnsupported;
 			const currentHead = await readHeadIdentity(pi, ctx, signal);
 			const currentTree = await readStagedTree(pi, ctx, signal);

@@ -4,7 +4,7 @@ mod provider;
 mod server;
 
 pub use config::WebConfigError;
-pub(crate) use config::{WebConfig, guard_mounts, new_run_dir};
+pub(crate) use config::{WebConfig, dynamic_control_paths, guard_mounts, new_run_dir};
 use server::SearchBroker;
 use std::{ffi::OsString, io, path::Path};
 

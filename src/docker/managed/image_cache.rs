@@ -302,7 +302,7 @@ struct PostgresCandidate {
 
 /// A data path the official image may declare: plain components below
 /// `/var/lib/postgresql`, so a tmpfs there cannot shadow anything else.
-fn postgres_volume(path: &str) -> bool {
+pub(super) fn postgres_volume(path: &str) -> bool {
     path.strip_prefix("/var/lib/postgresql")
         .is_some_and(|rest| {
             rest.is_empty()

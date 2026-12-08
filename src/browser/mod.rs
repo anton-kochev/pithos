@@ -303,6 +303,8 @@ pub struct BrowserRun {
     /// The headless sidecar's host guard. Dropped after `cleanup`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     guards: Vec<crate::docker::host_guard::HostGuard>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    _transition: crate::worktree_trust::transition::TransitionGate,
 }
 impl BrowserRun {
     /// `sidecar_image` is the prepared Chromium image; only headless runs use one.
@@ -324,6 +326,9 @@ impl BrowserRun {
                 "--browser=host requires macOS with Docker Desktop",
             ));
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let transition =
+            crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()?;
         let _operation = OPERATION.lock().unwrap();
         let home =
             std::env::var_os("HOME")
@@ -334,6 +339,8 @@ impl BrowserRun {
         let home = PathBuf::from(home);
         let state = home.join(".pithos-browser-runs");
         private_dir(&state)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        transition.protect_bind_sources([state.as_path()])?;
         recover(&state)?;
         let owned = OwnedRun {
             id: random_hex(16)?,
@@ -353,6 +360,8 @@ impl BrowserRun {
             host: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             guards: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            _transition: transition,
         };
         *ACTIVE.lock().unwrap() = Some(run.owned.clone());
         // Even short-lived helpers need ownership before they start: killing a
@@ -610,6 +619,16 @@ impl BrowserRun {
     pub fn dev_name(&self) -> String {
         self.owned.dev()
     }
+    pub(crate) fn dev_bind_sources(&self) -> [(PathBuf, &'static str); 2] {
+        [
+            (
+                self.owned.root.join("client.json"),
+                "/run/pithos-browser/client.json",
+            ),
+            (self.owned.root.join("browser/skills"), SKILL_TARGET),
+        ]
+    }
+
     pub fn configure_dev(&self, values: &mut Vec<OsString>) -> io::Result<()> {
         let name = values
             .iter()
@@ -633,13 +652,7 @@ impl BrowserRun {
                 DEV_ALIAS,
             ])),
         }
-        for (source, target) in [
-            (
-                self.owned.root.join("client.json"),
-                "/run/pithos-browser/client.json",
-            ),
-            (self.owned.root.join("browser/skills"), SKILL_TARGET),
-        ] {
+        for (source, target) in self.dev_bind_sources() {
             extra.extend(["--mount".into(), readonly_bind(&source, target)?]);
         }
         values.splice(1..1, extra);

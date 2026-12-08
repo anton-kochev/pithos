@@ -39,6 +39,14 @@ pub const HOST_NAME: &str = "host.docker.internal";
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Offline active guard plan; production keeps the existing inactive owner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(super) mod active_owner;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+mod active_plan;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GuardError {
     #[error("host guard: {0}")]
@@ -95,6 +103,7 @@ pub struct HostGuard {
     client: Child,
     stdin: Option<ChildStdin>,
     docker: Docker,
+    _transition: crate::worktree_trust::transition::TransitionGate,
 }
 
 impl std::fmt::Debug for HostGuard {
@@ -113,6 +122,8 @@ impl HostGuard {
 
     /// [`Self::start`] through the caller's Docker engine selection.
     pub fn start_with(spec: &GuardSpec, docker: Docker) -> Result<Self, GuardError> {
+        let transition =
+            crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()?;
         let mut client = docker()
             .args(holder_args(spec))
             .stdin(Stdio::piped())
@@ -126,6 +137,7 @@ impl HostGuard {
             client,
             stdin,
             docker,
+            _transition: transition,
         };
         guard.wait_running()?;
         let facts = guard.discover()?;

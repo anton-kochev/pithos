@@ -37,7 +37,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use process::{CapturedOutput, Error, Limits, Outcome, Poll, Report, StopReason, Supervisor};
+pub use process::{
+    CapturedOutput, Error, InputReport, Limits, Outcome, Poll, Report, StopReason, Supervisor,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod interactive;

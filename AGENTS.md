@@ -1,5 +1,18 @@
 # Pithos
 
+## Product decisions
+
+- Read the relevant Architecture Decision Records (ADRs) before proposing a
+  change to product behavior.
+- When we agree on a lasting choice, such as a CLI default, config contract,
+  or permission boundary, record it in `docs/adr/NNNN-short-title.md`.
+  Use the next number and keep one decision per file. Skip routine fixes.
+- Record the date, status, context, what we chose and why, alternatives we
+  considered, and the main trade-off. Mark it `Accepted` only after explicit
+  agreement. Until then, keep it in the plan or mark it `Proposed`.
+- If we change our minds, write a new ADR, mark the old one `Superseded`,
+  and link the two. Preserve the original reasoning.
+
 ## Changelog
 
 `CHANGELOG.md` follows [Keep a Changelog 1.0.0](https://keepachangelog.com/en/1.0.0/).

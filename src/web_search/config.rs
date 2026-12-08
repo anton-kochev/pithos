@@ -12,6 +12,7 @@ const WEB_DIR: &str = ".config/pithos/web";
 const RUN_FILES: &str = ".pithos-run-files";
 const CONTROL_DIRS: &[&str] = &[
     WEB_DIR,
+    crate::worktree_trust::CONTROL_DIR,
     RUN_FILES,
     ".pithos-broker",
     ".pithos-browser-runs",
@@ -83,22 +84,46 @@ fn home() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
+/// Actual process-home control names for a durable active admission record.
+/// Include the host's supplied naming route as well as its resolved home;
+/// admission records the identities and anchored missing suffixes itself.
+#[allow(dead_code)]
+pub(crate) fn dynamic_control_paths() -> io::Result<Vec<PathBuf>> {
+    let Some(home) = home() else {
+        return Ok(Vec::new());
+    };
+    let resolved = home.canonicalize()?;
+    let mut paths = Vec::new();
+    for root in [home, resolved] {
+        paths.extend(CONTROL_DIRS.iter().map(|control| root.join(control)));
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 /// Guard caller-supplied binds even when Web isn't configured. A concurrent
 /// run must not be able to replace the host-owned source for a later bind.
 pub(crate) fn guard_mounts(
     mounts: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> Result<(), WebConfigError> {
-    let Some(home) = home() else { return Ok(()) };
     let rejected = |_| WebConfigError::HostStateUnavailable;
-    let home = fs::canonicalize(home).map_err(rejected)?;
+    let mut controls = vec![
+        crate::worktree_trust::transition::account_home()
+            .map_err(rejected)?
+            .join(crate::worktree_trust::transition::ACTIVE_CONTROL_DIR),
+    ];
+    if let Some(home) = home() {
+        let home = fs::canonicalize(home).map_err(rejected)?;
+        controls.extend(CONTROL_DIRS.iter().map(|control| home.join(control)));
+    }
     for mount in mounts {
         let mount = fs::canonicalize(mount).map_err(rejected)?;
-        for control in CONTROL_DIRS {
-            let control = home.join(control);
-            if paths_overlap(&mount, &control).map_err(rejected)? {
+        for control in &controls {
+            if paths_overlap(&mount, control).map_err(rejected)? {
                 return Err(WebConfigError::HostStateMounted);
             }
-            if let Ok(resolved) = fs::canonicalize(&control) {
+            if let Ok(resolved) = fs::canonicalize(control) {
                 if paths_overlap(&mount, &resolved).map_err(rejected)? {
                     return Err(WebConfigError::HostStateMounted);
                 }

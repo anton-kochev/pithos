@@ -381,6 +381,10 @@ pub(super) fn build_app(
     inputs: AppBuild<'_>,
     staging_root: &Path,
 ) -> Result<ImmutableImageId, PreflightError> {
+    // Active build staging/control ownership is not qualified yet.
+    if docker.transition.state() == crate::worktree_trust::transition::PolicyState::Active {
+        return Err(PreflightError::WorktreeAdmission);
+    }
     if !crate::broker::app::valid_app_name(inputs.app)
         || inputs.run_id.is_empty()
         || inputs.run_id.len() > 64

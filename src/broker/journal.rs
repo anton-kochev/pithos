@@ -107,7 +107,7 @@ pub enum JournalError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     version: u32,
@@ -228,6 +228,7 @@ pub struct Journal {
     directory_lock: ExclusiveLock,
     snapshot: Snapshot,
     poisoned: bool,
+    freshly_initialized: bool,
 }
 
 impl Journal {
@@ -246,6 +247,13 @@ impl Journal {
     /// than reset history. Failed initialization may leave evidence requiring
     /// host inspection; it must not be silently deleted by a retry.
     pub fn open(directory: &Path, run_id: &str) -> Result<Self, JournalError> {
+        Self::open_with_initialization(directory, run_id, true)
+    }
+    pub(crate) fn open_with_initialization(
+        directory: &Path,
+        run_id: &str,
+        allow_initialize: bool,
+    ) -> Result<Self, JournalError> {
         validate_identity(run_id)?;
         let directory: PathBuf = directory.components().collect();
         check_permissions(&fs::symlink_metadata(&directory)?, true)?;
@@ -259,6 +267,9 @@ impl Journal {
         // the lease file. Keep this primary guard for the journal's lifetime.
         let directory_lock = ExclusiveLock::acquire(directory_file)?;
         let existing_lease = check_optional_file(&directory.join("lease"))?;
+        if !existing_lease && !allow_initialize {
+            return Err(JournalError::Corrupt);
+        }
         if check_optional_file(&directory.join("journal.json"))? && !existing_lease {
             return Err(JournalError::Corrupt);
         }
@@ -331,6 +342,7 @@ impl Journal {
             directory_lock,
             snapshot,
             poisoned: false,
+            freshly_initialized: !existing_lease,
         };
         let mut recovered = journal.snapshot.clone();
         let mut changed = !existing_lease;
@@ -348,6 +360,44 @@ impl Journal {
         Ok(journal)
     }
 
+    pub(crate) fn freshly_initialized(&self) -> bool {
+        self.freshly_initialized
+    }
+    /// Check the exact acknowledged snapshot while the original lease is held.
+    pub(crate) fn verify_saved(&self) -> Result<(), JournalError> {
+        self.ensure_writable()?;
+        for (path, held, directory) in [
+            (self.directory.clone(), &self.directory_lock.0, true),
+            (self.directory.join("lease"), &self._lease.0, false),
+        ] {
+            let named = fs::symlink_metadata(path)?;
+            let current = held.metadata()?;
+            check_permissions(&named, directory)?;
+            if named.dev() != current.dev()
+                || named.ino() != current.ino()
+                || (!directory && named.len() != 0)
+            {
+                return Err(JournalError::Corrupt);
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.directory.join("journal.json"))?;
+        check_permissions(&file.metadata()?, false)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(JournalError::Corrupt);
+        }
+        let saved: Snapshot = serde_json::from_slice(&bytes).map_err(|_| JournalError::Corrupt)?;
+        saved.validate()?;
+        if saved != self.snapshot {
+            return Err(JournalError::Corrupt);
+        }
+        Ok(())
+    }
     /// Last acknowledged records, in admission order, for explicit reconciliation.
     /// After a write failure these are cached evidence, not execution authority.
     pub fn records(&self) -> &[Record] {

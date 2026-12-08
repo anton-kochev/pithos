@@ -1,7 +1,7 @@
 # ADR 0002: Pithos owns the confirmed commit workflow
 
 - Date: 2026-12-04
-- Status: Accepted (product ownership and scope)
+- Status: Accepted for ownership; linked-worktree publication and approval superseded by [ADR 0012](0012-repository-wide-shared-git-approval.md) for repositories with explicit writable approval.
 - Supersedes: [ADR 0001](0001-linked-worktree-commits.md), changing the owner
   of the commit workflow. Its local-branch outcome and permission boundary
   remain in force.
@@ -54,7 +54,9 @@ interactive confirmation:
   a single Pithos-owned host approval for the exact commit. Pithos publishes
   only to the verified local branch, subject to the feasibility gate below.
   The host approval replaces the in-container commit confirmation, rather
-  than adding a second confirmation. The UI and transport are not settled.
+  than adding a second confirmation. The UI and transport were not settled
+  by this record; [ADR 0004](0004-host-dialog-for-linked-commit-approval.md)
+  selects a native host dialog for the initial UI.
 
 Standalone `/commit` and `create_commit` outside Pithos are not requirements
 for this direction. Do not introduce another package just to retain that

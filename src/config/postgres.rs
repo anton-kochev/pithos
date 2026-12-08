@@ -17,7 +17,7 @@ fn error(message: impl Into<String>) -> ConfigError {
 }
 
 // Lowercase so it never needs quoting in SQL; 63 bytes is Postgres' limit.
-fn valid_database(name: &str) -> bool {
+pub(crate) fn valid_database(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=63).contains(&bytes.len())
         && (bytes[0].is_ascii_lowercase() || bytes[0] == b'_')

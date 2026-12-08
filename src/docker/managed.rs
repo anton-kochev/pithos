@@ -98,6 +98,10 @@ pub enum PreflightError {
     ChildPending,
     #[error("invalid preflight resource limits")]
     InvalidLimits,
+    #[error(
+        "host worktree admission unavailable: check the effective account's login home (not a HOME override), private admission state and any activation in progress"
+    )]
+    WorktreeAdmission,
     #[error("docker build failed at {0}")]
     BuildFailed(BuildStep),
 }
@@ -233,6 +237,20 @@ pub struct ManagedDocker {
     // Caller owns/polls the InteractiveChild; only record_pi_exit clears this
     // random resource association. A CLI status never proves engine completion.
     active_pi: Option<String>,
+    // Positive local attach dispatch; never reconstructed from the manifest.
+    pi_attached: Option<probes::PiAttached>,
+    // Account-wide mount claim for the split create/start path. The manifest
+    // retains the same claim if this local owner must be recovered later.
+    pi_mount_use: Option<(String, crate::worktree_trust::admission::PendingUse)>,
+    // Targeted App cleanup must not take the interactive Pi's live receipt.
+    app_mount_use: Option<(String, crate::worktree_trust::admission::PendingUse)>,
+    pi_startup_evidence: Option<probes::PiStartupEvidence>,
+    guard_owners: BTreeMap<String, probes::ManagedGuardOwner>,
+    claimed_probe_flight: Option<probes::ClaimedProbeFlight>,
+    claimed_removal: Option<probes::ClaimedRemoval>,
+    claimed_browser_stop: Option<probes::ClaimedRemoval>,
+    browser_live: Option<probes::DetachedLive>,
+    postgres_live: Option<probes::DetachedLive>,
     changed: bool,
     daemon_id: Option<String>,
     /// The host guard's holder image and the project's allowed host ports.
@@ -240,6 +258,8 @@ pub struct ManagedDocker {
     /// Holders of guarded containers, by resource name. Each is dropped
     /// once its container is removed, and all before the run network.
     guards: Vec<(String, crate::docker::host_guard::HostGuard)>,
+    // Retained by the Docker owner, including prelease/runtime recovery.
+    transition: crate::worktree_trust::transition::TransitionGate,
 }
 
 #[derive(Deserialize)]
@@ -372,10 +392,10 @@ impl ImageInfo {
     }
 }
 
-struct FrozenPath {
+pub(super) struct FrozenPath {
     supplied: PathBuf,
-    resolved: PathBuf,
-    metadata: fs::Metadata,
+    pub(super) resolved: PathBuf,
+    pub(super) metadata: fs::Metadata,
     supplied_parents: Vec<(PathBuf, fs::Metadata)>,
     resolved_parents: Vec<(PathBuf, fs::Metadata)>,
 }
@@ -391,7 +411,7 @@ fn admin_writable_root_dir(metadata: &fs::Metadata) -> bool {
         && metadata.mode() & 0o002 == 0
 }
 
-fn trusted_parents(path: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, PreflightError> {
+pub(super) fn trusted_parents(path: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, PreflightError> {
     // SAFETY: scalar process query, no pointers or failure sentinel.
     let uid = unsafe { libc::geteuid() };
     let mut parents = Vec::new();
@@ -416,7 +436,7 @@ fn trusted_parents(path: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, Prefligh
     Ok(parents)
 }
 
-fn parents_unchanged(parents: &[(PathBuf, fs::Metadata)]) -> bool {
+pub(super) fn parents_unchanged(parents: &[(PathBuf, fs::Metadata)]) -> bool {
     parents.iter().all(|(path, original)| {
         fs::symlink_metadata(path).is_ok_and(|now| {
             // Directory contents can legitimately change (notably in /tmp).
@@ -433,7 +453,7 @@ fn parents_unchanged(parents: &[(PathBuf, fs::Metadata)]) -> bool {
 }
 
 impl FrozenPath {
-    fn capture(path: &Path) -> Result<Self, PreflightError> {
+    pub(super) fn capture(path: &Path) -> Result<Self, PreflightError> {
         let text = path.to_str().ok_or(PreflightError::InvalidSelection)?;
         if !path.is_absolute()
             || text.len() > 4096
@@ -468,7 +488,7 @@ impl FrozenPath {
         Ok(captured)
     }
 
-    fn unchanged(&self) -> bool {
+    pub(super) fn unchanged(&self) -> bool {
         parents_unchanged(&self.supplied_parents)
             && parents_unchanged(&self.resolved_parents)
             && fs::canonicalize(&self.supplied).ok().as_ref() == Some(&self.resolved)
@@ -807,7 +827,10 @@ impl ManagedDocker {
             return Err(PreflightError::InvalidSelection);
         }
         let config_file = read_config(&config.resolved, &executable.resolved)?;
+        let transition = crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()
+            .map_err(|_| PreflightError::WorktreeAdmission)?;
         Ok(Self {
+            transition,
             executable,
             endpoint: format!("unix://{}", socket.resolved.display()),
             socket,
@@ -849,6 +872,16 @@ impl ManagedDocker {
             work_shutdown: shutdown,
             active_probe: None,
             active_pi: None,
+            pi_attached: None,
+            pi_mount_use: None,
+            app_mount_use: None,
+            pi_startup_evidence: None,
+            guard_owners: BTreeMap::new(),
+            claimed_probe_flight: None,
+            claimed_removal: None,
+            claimed_browser_stop: None,
+            browser_live: None,
+            postgres_live: None,
             guard: None,
             guards: Vec::new(),
         })
@@ -861,6 +894,15 @@ impl ManagedDocker {
 
     /// Whether an internal query/probe/control child is retained after any error.
     /// The caller must separately check/poll its Pi InteractiveChild.
+    pub(crate) fn active_worktree_admission(&self) -> bool {
+        self.transition.state() == crate::worktree_trust::transition::PolicyState::Active
+    }
+    pub(crate) fn invalidate_pi_attach(&mut self) {
+        if let Some(pi) = self.pi_attached.as_mut() {
+            pi.invalidate();
+        }
+    }
+
     pub fn has_child(&self) -> bool {
         self.supervisor.is_in_flight()
             || self.probe_supervisor.is_in_flight()
@@ -872,10 +914,17 @@ impl ManagedDocker {
     /// One bounded poll. Continue polling retained children; Drop does not reap.
     /// No output or daemon observation is exposed by this method.
     pub fn poll_child(&mut self) -> PreflightChildState {
-        let mut state = PreflightChildState::Idle;
+        let mut state = match self.probe_supervisor.poll() {
+            Poll::Finished(report) => {
+                self.record_claimed_probe_reap(report);
+                PreflightChildState::Settled
+            }
+            Poll::UnresolvedReaping(_) => PreflightChildState::Unresolved,
+            Poll::Running => PreflightChildState::Running,
+            Poll::Idle => PreflightChildState::Idle,
+        };
         for poll in [
             self.supervisor.poll(),
-            self.probe_supervisor.poll(),
             self.build_supervisor.poll(),
             self.refresh_supervisor.poll(),
             self.control_supervisor.poll(),
@@ -1111,38 +1160,17 @@ impl ManagedDocker {
     /// userns and unknown options fail closed. Detected selection/ID replacement
     /// permanently invalidates this handle; unavailability never triggers fallback.
     pub fn check_daemon(&mut self) -> Result<(), PreflightError> {
-        let bytes = self.execute(&["info", "--format", INFO])?;
-        self.accept_daemon(&bytes)
+        let result = self
+            .execute(&["info", "--format", INFO])
+            .and_then(|bytes| self.accept_daemon(&bytes));
+        if result.is_err() {
+            self.invalidate_live_services();
+        }
+        result
     }
 
     fn accept_daemon(&mut self, bytes: &[u8]) -> Result<(), PreflightError> {
-        let info: DaemonInfo =
-            serde_json::from_slice(bytes).map_err(|_| PreflightError::InvalidResponse)?;
-        if info.os_type != "linux"
-            || info.id.is_empty()
-            || info.id.len() > 256
-            || !info.id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
-            })
-            || info.security_options.iter().any(|option| {
-                !matches!(
-                    option.as_str(),
-                    "name=seccomp"
-                        | "name=seccomp,profile=builtin"
-                        | "name=apparmor"
-                        | "name=selinux"
-                        | "name=cgroupns"
-                )
-            })
-        {
-            return Err(PreflightError::Unsupported);
-        }
-        if self.daemon_id.as_ref().is_some_and(|id| *id != info.id) {
-            self.changed = true;
-            return Err(PreflightError::Changed);
-        }
-        self.daemon_id = Some(info.id);
-        Ok(())
+        accept_daemon_observation(&mut self.daemon_id, &mut self.changed, bytes)
     }
 
     fn query(&mut self, args: &[&str]) -> Result<Vec<u8>, PreflightError> {
@@ -1153,18 +1181,68 @@ impl ManagedDocker {
     }
 
     fn check_selection(&mut self) -> Result<(), PreflightError> {
-        self.changed |= !self.executable.unchanged()
-            || !self.socket.unchanged()
-            || !self.config.unchanged()
-            || !read_config(&self.config.resolved, &self.executable.resolved)
-                .is_ok_and(|now| same_config(&self.config_file, &now));
-        if self.changed {
-            Err(PreflightError::Changed)
-        } else {
-            Ok(())
-        }
+        verify_frozen_selection(
+            &self.executable,
+            &self.socket,
+            &self.config,
+            &self.config_file,
+            &mut self.changed,
+        )
     }
-
+}
+fn accept_daemon_observation(
+    daemon_id: &mut Option<String>,
+    changed: &mut bool,
+    bytes: &[u8],
+) -> Result<(), PreflightError> {
+    let info: DaemonInfo =
+        serde_json::from_slice(bytes).map_err(|_| PreflightError::InvalidResponse)?;
+    if info.os_type != "linux"
+        || info.id.is_empty()
+        || info.id.len() > 256
+        || !info
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+        || info.security_options.iter().any(|option| {
+            !matches!(
+                option.as_str(),
+                "name=seccomp"
+                    | "name=seccomp,profile=builtin"
+                    | "name=apparmor"
+                    | "name=selinux"
+                    | "name=cgroupns"
+            )
+        })
+    {
+        return Err(PreflightError::Unsupported);
+    }
+    if daemon_id.as_ref().is_some_and(|id| *id != info.id) {
+        *changed = true;
+        return Err(PreflightError::Changed);
+    }
+    *daemon_id = Some(info.id);
+    Ok(())
+}
+fn verify_frozen_selection(
+    executable: &FrozenPath,
+    socket: &FrozenPath,
+    config: &FrozenPath,
+    config_file: &Option<ConfigFile>,
+    changed: &mut bool,
+) -> Result<(), PreflightError> {
+    *changed |= !executable.unchanged()
+        || !socket.unchanged()
+        || !config.unchanged()
+        || !read_config(&config.resolved, &executable.resolved)
+            .is_ok_and(|now| same_config(config_file, &now));
+    if *changed {
+        Err(PreflightError::Changed)
+    } else {
+        Ok(())
+    }
+}
+impl ManagedDocker {
     fn execute(&mut self, args: &[&str]) -> Result<Vec<u8>, PreflightError> {
         if self.has_child() {
             return Err(PreflightError::ChildPending);

@@ -150,6 +150,40 @@ fn settle(docker: &mut ManagedDocker) {
 }
 
 #[test]
+fn mount_origin_uses_the_frozen_selection_and_confirmed_daemon() {
+    let f = Fixture::new();
+    f.output(
+        "info",
+        json!({"id":"daemon.one_1", "os_type":"linux", "security_options":["name=seccomp"]})
+            .to_string(),
+    );
+    let mut docker = f.managed();
+    let origin = docker.mount_origin().unwrap();
+    assert_eq!(docker.mount_origin().unwrap(), origin);
+    f.output(
+        "info",
+        json!({"id":"daemon.two_2", "os_type":"linux", "security_options":["name=seccomp"]})
+            .to_string(),
+    );
+    assert!(matches!(
+        docker.mount_origin(),
+        Err(PreflightError::Changed)
+    ));
+    f.output(
+        "info",
+        json!({"id":"daemon.one_1", "os_type":"linux", "security_options":["name=seccomp"]})
+            .to_string(),
+    );
+    assert!(matches!(
+        docker.mount_origin(),
+        Err(PreflightError::Changed)
+    ));
+    assert_eq!(f.managed().mount_origin().unwrap(), origin);
+    f.client_config("{}");
+    assert_ne!(f.managed().mount_origin().unwrap(), origin);
+}
+
+#[test]
 fn test_ancestor_becoming_writable_invalidates_handle_before_command() {
     let f = Fixture::new();
     let mut docker = f.managed();

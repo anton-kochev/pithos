@@ -45,6 +45,8 @@ pub fn extract_versions(
         toolchains.windows(2).all(|w| w[0] <= w[1]),
         "extract_versions requires sorted toolchain names; caller must pass BTreeMap-sorted slice"
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _transition = crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()?;
     let args = assemble_extract_run_args(tag, toolchains);
     let output = Command::new("docker").args(&args).output()?;
     if !output.status.success() {

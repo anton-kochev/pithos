@@ -46,6 +46,30 @@ fn run_request(request_id: &str) -> String {
 }
 
 impl BrokerRuntime {
+    #[cfg(test)]
+    pub(crate) fn fixture_workspace_apps(&mut self, network: RunNetwork, image: ImmutableImageId) {
+        self.grant = HostGrant::workspace();
+        self.network = Some(network);
+        self.apps.images.insert("fixture".into(), image);
+        let staging = self.setup.run_directory.join("app-fixture-stage");
+        std::fs::create_dir(&staging).unwrap();
+        self.setup.stage_root = Some(staging);
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_has_finite_child(&self) -> bool {
+        self.docker.as_ref().is_some_and(ManagedDocker::has_child)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_pi_wait_failure(&mut self) {
+        assert!(matches!(
+            self.child.as_mut().unwrap().poll_with_wait_failure(),
+            InteractivePoll::Running
+        ));
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_app_request(&mut self, request: ApiRequest) -> (u16, Value) {
+        self.app_request(request)
+    }
     pub(super) fn app_request(&mut self, request: ApiRequest) -> (u16, Value) {
         let action = match &request {
             ApiRequest::Status => Action::Status,
@@ -62,6 +86,43 @@ impl BrokerRuntime {
         }
         if self.phase != RuntimePhase::Ready || self.shutdown.is_requested() {
             return error(503, "not_ready");
+        }
+        // Active App admission uses the actual interactive owner, not a
+        // persisted Pi row. Poll before each request, including multiple
+        // requests handled during one Ready turn.
+        if self
+            .docker
+            .as_ref()
+            .is_some_and(|d| d.active_worktree_admission())
+        {
+            match self.poll_pi() {
+                Ok(true) => {
+                    self.shutdown
+                        .request(crate::lifecycle::ShutdownReason::Requested);
+                    self.phase = RuntimePhase::Stopping;
+                    return error(503, "not_ready");
+                }
+                Err(_) => return error(503, "not_ready"),
+                Ok(false) => {}
+            }
+            if self.shutdown.is_requested()
+                || !self
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| child.healthy_attachment())
+            {
+                return error(503, "not_ready");
+            }
+            if let Some(docker) = self.docker.as_mut() {
+                match docker.poll_child() {
+                    crate::docker::PreflightChildState::Running => return error(503, "not_ready"),
+                    crate::docker::PreflightChildState::Unresolved => {
+                        self.phase = RuntimePhase::RecoveryRequired;
+                        return error(503, "not_ready");
+                    }
+                    _ => {}
+                }
+            }
         }
         match request {
             ApiRequest::Status => error(400, "bad_request"),

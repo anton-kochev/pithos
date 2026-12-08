@@ -1,5 +1,102 @@
 use super::*;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn plain_bind_inventory_includes_exact_workspace_and_late_auxiliary_sources() {
+    let layout = crate::docker::workspace::PiBinds::new(
+        Path::new("/src/api-a"),
+        Some(Path::new("/src/api/.git")),
+    )
+    .unwrap();
+    let optional = [
+        Bind {
+            source: "/private/settings.json".into(),
+            target: "/home/pi/.pi/agent/settings.json",
+            read_only: false,
+        },
+        Bind {
+            source: "/private/extensions.list".into(),
+            target: "/etc/pithos/extensions.list",
+            read_only: true,
+        },
+    ];
+    let browser = [
+        (
+            "/private/client.json".into(),
+            "/run/pithos-browser/client.json",
+        ),
+        ("/private/skills".into(), "/browser-skills"),
+    ];
+    let plan = plain_host_binds(
+        layout,
+        &optional,
+        &browser,
+        Some(Path::new("/private/search.sock")),
+    );
+    assert_eq!(
+        plan.iter()
+            .map(|bind| (
+                bind.source.to_str().unwrap(),
+                bind.destination.to_str().unwrap(),
+                bind.writable
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("/src/api-a", "/src/api-a", true),
+            ("/src/api/.git", "/src/api/.git", true),
+            (
+                "/private/settings.json",
+                "/home/pi/.pi/agent/settings.json",
+                true
+            ),
+            (
+                "/private/extensions.list",
+                "/etc/pithos/extensions.list",
+                false
+            ),
+            (
+                "/private/client.json",
+                "/run/pithos-browser/client.json",
+                false
+            ),
+            ("/private/skills", "/browser-skills", false),
+            (
+                "/private/search.sock",
+                crate::web_search::SOCKET_TARGET,
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn legacy_run_keeps_canonical_bind_spelling_for_equivalent_workspace_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().canonicalize().unwrap();
+    let supplied = format!("{}/", workspace.display());
+    let (target, resolved) = validated_workspace(Path::new(&supplied)).unwrap();
+    assert_eq!(target, supplied);
+    assert_eq!(resolved.as_os_str(), workspace.as_os_str());
+    let args = render_run_args(
+        "pithos:demo",
+        "demo",
+        super::super::workspace::PiBinds::new(&resolved, None).unwrap(),
+        42,
+        &[],
+        Default::default(),
+        &[],
+        None,
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "-w" && pair[1] == workspace.as_os_str())
+    );
+    assert!(args.windows(2).any(|pair| pair[0] == "--mount"
+        && pair[1] == super::super::workspace::mount(workspace.to_str().unwrap())));
+    assert!(args.windows(2).any(|pair| pair[0] == "-e"
+        && pair[1] == format!("GIT_CONFIG_VALUE_0={}", workspace.display()).as_str()));
+}
+
 #[test]
 fn initialization_mounts_only_home_without_host_environment_or_tty() {
     let args = initialize_home_args("pithos:demo", "pithos-home-demo");
@@ -208,6 +305,42 @@ fn assemble_run_args_names_container_and_hostname_from_project_and_pid() {
             "missing --hostname pithos-demo pair in {args:?}"
         );
     }
+}
+
+#[test]
+fn rendered_linked_layout_adds_only_git_and_keeps_workdir_and_git_trust_on_checkout() {
+    let linked = Path::new("/src/api-a");
+    let git = Path::new("/src/api/.git");
+    let layout = crate::docker::workspace::PiBinds::new(linked, Some(git)).unwrap();
+    let args = render_run_args(
+        "scratch",
+        "api-a",
+        layout,
+        123,
+        &[],
+        RunEnvironment::default(),
+        &[],
+        None,
+    );
+    let binds: Vec<_> = args
+        .windows(2)
+        .filter(|v| v[0] == "--mount")
+        .map(|v| &v[1])
+        .collect();
+    assert_eq!(
+        binds,
+        [
+            &crate::docker::workspace::mount("/src/api-a"),
+            &crate::docker::workspace::mount("/src/api/.git")
+        ]
+    );
+    assert!(args.windows(2).any(|v| v[0] == "-w" && v[1] == linked));
+    assert!(args.iter().any(|a| a == "GIT_CONFIG_VALUE_0=/src/api-a"));
+    assert!(!args.iter().any(|a| a == "GIT_CONFIG_VALUE_0=/src/api/.git"));
+    assert!(
+        args.windows(2).any(|v| v[0] == "-e"
+            && v[1] == r#"PITHOS_LINKED_GIT_LAYOUT=["/src/api-a","/src/api/.git"]"#)
+    );
 }
 
 #[test]

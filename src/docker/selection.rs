@@ -1,4 +1,8 @@
 //! Read-only host Docker selection; never an activation or launch authority.
+// The plain active-policy owner is still under development. No production
+// launcher selects this path until the rest of admission is ready.
+#[allow(dead_code)]
+pub(super) mod plain;
 use super::{ManagedDocker, PreflightError};
 use crate::lifecycle::Shutdown;
 use std::{

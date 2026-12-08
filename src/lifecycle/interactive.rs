@@ -292,9 +292,29 @@ impl InteractiveChild {
         self.flight.is_some()
     }
 
+    /// Check immediately after polling. A retained flight can be stopping or
+    /// quarantined after an I/O fault; neither authorizes new companion work.
+    pub(crate) fn healthy_attachment(&self) -> bool {
+        !self.shutdown.is_requested()
+            && self.flight.as_ref().is_some_and(|flight| {
+                flight.status.is_none()
+                    && flight.stop.is_none()
+                    && flight.wait_error.is_none()
+                    && flight.signal_error.is_none()
+            })
+    }
+
     /// At most one try_wait and one restore attempt; no blocking wait or sleep.
     pub fn poll(&mut self) -> InteractivePoll {
         self.poll_with(Child::try_wait, Terminal::restore)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_with_wait_failure(&mut self) -> InteractivePoll {
+        self.poll_with(
+            |_| Err(io::Error::other("fixture wait failure")),
+            Terminal::restore,
+        )
     }
 
     fn poll_with(

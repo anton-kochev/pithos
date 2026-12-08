@@ -121,7 +121,7 @@ fn fake_docker_records_invocations_even_without_home() {
     assert_eq!(fs::read_to_string(log).unwrap(), "info fixture-canary\n");
 }
 
-const USAGE_LINE: &str = "» usage: pithos [run | build | info | sessions | clean | rebuild-base | help | version] [options]\n";
+const USAGE_LINE: &str = "» usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]\n";
 
 #[test]
 fn granted_cli_rejects_options_managed_pi_cannot_honor() {
@@ -262,7 +262,7 @@ fn malformed_and_duplicate_cli_flags_exit_two_without_leaking_or_side_effects() 
         assert!(result.get_output().stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&result.get_output().stderr),
-            "» ERROR: --broker requires exactly one --broker=status or --broker=workspace in the run option prefix\n» usage: pithos [run | build | info | sessions | clean | rebuild-base | help | version] [options]\n"
+            "» ERROR: --broker requires exactly one --broker=status or --broker=workspace in the run option prefix\n» usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]\n"
         );
         assert_eq!(fixture.snapshot(), before);
     }

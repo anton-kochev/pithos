@@ -27,6 +27,10 @@ pub enum WorkspacePathError {
     #[error("project path must be an absolute UTF-8 path")]
     Invalid,
     #[error(
+        "shared Git mount must be the approved primary .git directory at its canonical host path"
+    )]
+    InvalidCommon,
+    #[error(
         "project path {0} collides with {1} inside the Pi container; move the project elsewhere"
     )]
     Reserved(String, &'static str),
@@ -47,6 +51,60 @@ pub fn target(workspace: &Path) -> Result<&str, WorkspacePathError> {
     }) {
         Some(reserved) => Err(WorkspacePathError::Reserved(path.into(), reserved)),
         None => Ok(path),
+    }
+}
+
+/// Same-path Pi binds. This checks Docker layout, not Git registration or
+/// operator consent. Only a host admission decision may supply `common`.
+#[derive(Clone, Copy)]
+pub(crate) struct PiBinds<'a> {
+    pub(crate) workdir: &'a str,
+    common: Option<&'a str>,
+}
+
+impl<'a> PiBinds<'a> {
+    pub(crate) fn new(
+        workspace: &'a Path,
+        common: Option<&'a Path>,
+    ) -> Result<Self, WorkspacePathError> {
+        let workdir = target(workspace)?;
+        let common = common
+            .map(|path| {
+                let dest = target(path)?;
+                let bundle = Path::new("/opt/pithos-commit");
+                if [workspace, path]
+                    .iter()
+                    .any(|p| p.starts_with(bundle) || bundle.starts_with(p))
+                    || path.file_name() != Some(std::ffi::OsStr::new(".git"))
+                    || (path.starts_with(workspace) && path.parent() != Some(workspace))
+                    || workspace.starts_with(path)
+                    || dest
+                        .split('/')
+                        .skip(1)
+                        .any(|s| matches!(s, "" | "." | ".."))
+                {
+                    return Err(WorkspacePathError::InvalidCommon);
+                }
+                Ok(dest)
+            })
+            .transpose()?;
+        Ok(Self { workdir, common })
+    }
+
+    pub(crate) fn targets(self) -> impl Iterator<Item = &'a str> {
+        std::iter::once(self.workdir).chain(self.common)
+    }
+
+    /// A container-local workflow hint, never used to authorize a host mount.
+    pub(crate) fn linked_environment(self) -> Option<String> {
+        self.common
+            .filter(|common| Path::new(common).parent() != Some(Path::new(self.workdir)))
+            .map(|common| {
+                format!(
+                    "PITHOS_LINKED_GIT_LAYOUT={}",
+                    serde_json::json!([self.workdir, common])
+                )
+            })
     }
 }
 
@@ -138,6 +196,43 @@ mod tests {
             mount("/Users/a b/x,y:z\"q"),
             "type=bind,\"source=/Users/a b/x,y:z\"\"q\",\"target=/Users/a b/x,y:z\"\"q\""
         );
+    }
+
+    #[test]
+    fn trusted_primary_pins_its_direct_git_without_a_linked_workflow_hint() {
+        let primary = Path::new("/src/api");
+        let common = primary.join(".git");
+        let layout = PiBinds::new(primary, Some(&common)).unwrap();
+        assert_eq!(
+            layout.targets().collect::<Vec<_>>(),
+            ["/src/api", "/src/api/.git"]
+        );
+        assert_eq!(layout.linked_environment(), None);
+    }
+
+    #[test]
+    fn pi_binds_only_add_the_selected_external_common_directory() {
+        let checkout = Path::new("/src/api-a");
+        let common = Path::new("/src/api/.git");
+        let default = PiBinds::new(checkout, None).unwrap();
+        assert_eq!(default.targets().collect::<Vec<_>>(), ["/src/api-a"]);
+        let linked = PiBinds::new(checkout, Some(common)).unwrap();
+        assert_eq!(
+            linked.targets().collect::<Vec<_>>(),
+            ["/src/api-a", "/src/api/.git"]
+        );
+        for invalid in [
+            "/src/api",
+            "/src/api-a/submodule/.git",
+            "/opt/pithos-commit/.git",
+            "/src/../other/.git",
+            "relative/.git",
+        ] {
+            assert!(
+                PiBinds::new(checkout, Some(Path::new(invalid))).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

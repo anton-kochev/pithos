@@ -58,6 +58,9 @@ impl ManagedDocker {
         if browser::private_file(inputs.script)? != bundled_script()? {
             return Err(ProbeError::Failed);
         }
+        self.transition
+            .protect_bind_sources([inputs.script])
+            .map_err(|_| PreflightError::WorktreeAdmission)?;
         self.check_daemon()?;
         let spec = spec(
             inputs.image,

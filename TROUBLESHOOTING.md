@@ -73,8 +73,9 @@ After rebuilding, verify again:
 
 ## 2. Decide whether the process is progressing
 
-By default, Pithos stores Pi sessions on the host in `.pi/sessions/`, overlaying
-`/home/pi/.pi/agent/sessions` inside the container. Inspect them without Docker:
+By default, Pithos stores Pi sessions on the host in `.pi/sessions/` through
+its workspace mount. Plain and broker launches use the same working-directory
+subdirectory. Inspect them without Docker:
 
 ```bash
 find .pi/sessions -type f -name '*.jsonl'
@@ -140,6 +141,12 @@ Add the isolation flags from the relevant test below when needed. JSON mode does
 
 ### Session storage startup or migration errors
 
+- Older broker runs may have saved sessions directly in `.pi/sessions/` instead
+  of its working-directory subdirectory. Those files are not deleted or moved.
+  Stop other writers to the session and run
+  `pithos --session-dir .pi/sessions --resume` without `--broker` to list them.
+  Switch the picker to All if the recorded cwd differs, or open the original
+  file with `pithos --session`.
 - Check `pithos info` for the configured default storage. Volume history is not
   automatically copied: build the project image, stop writers, then run
   `pithos sessions migrate` (or `--merge` to skip existing destination files).
@@ -312,14 +319,16 @@ Exit an interactive Pi process with:
 
 Alternatively, press Ctrl+C twice.
 
-Start a new process and resume the session from Pithos’s persistent home volume:
+Start a new process in the same project and resume the saved session:
 
 ```bash
 pithos run -- pi \
   --session <session-id>
 ```
 
-Only add `--session-dir <dir>` if the affected session was originally stored in an explicitly configured custom directory.
+Add `--session-dir <dir>` if the session was stored outside the current default
+working-directory subdirectory, such as an older broker session in the project
+session root or an explicitly configured custom directory.
 
 Restarting Pi reloads settings and discards stale in-memory request or cancellation state. It does not alter the persisted session.
 

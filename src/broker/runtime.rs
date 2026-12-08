@@ -289,6 +289,9 @@ pub struct BrokerRuntime {
     pending_terminal_exit_code: Option<u8>,
     recorded_terminal_exit_code: Option<u8>,
     pi_admitted: bool,
+    // Sticky fault distinct from an ordinary requested stop. A cooperating
+    // Pi client may exit zero when its guard disappears.
+    pi_guard_fault: bool,
     setup: RuntimeInputs,
     phase: RuntimePhase,
     cleanup_reconcile_attempted: bool,
@@ -311,6 +314,94 @@ struct RuntimeInputs {
 }
 
 impl BrokerRuntime {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guarded_poll_fixture(
+        root: &std::path::Path,
+        docker: ManagedDocker,
+        manifest: ResourceManifest,
+        credential: RunCredential,
+        child: InteractiveChild,
+        image: ImmutableImageId,
+        postgres_files: Option<PostgresFiles>,
+        endpoint: Option<BrokerEndpoint>,
+    ) -> Self {
+        // Earlier setup is supplied by the isolated managed guard fixture.
+        // Exercise the real ready-loop/cleanup/terminal publication only;
+        // this scratch lease does not qualify active home admission.
+        let volume = VolumeName::new("pi-home").unwrap();
+        let lease = HomeLease::broker(&root.join("runtime-test-lease"), &volume).unwrap();
+        let identity = HostIdentity::effective().unwrap();
+        let shutdown = docker.shutdown_token();
+        let (address, advertised_authority, host_access) = if let Some(endpoint) = &endpoint {
+            endpoint.set_nonblocking().unwrap();
+            (
+                endpoint.local_addr(),
+                endpoint.advertised_authority().to_owned(),
+                endpoint.host_access(),
+            )
+        } else {
+            (
+                "127.0.0.1:1234".parse().unwrap(),
+                "127.0.0.1:1234".into(),
+                HostAccess::Offline,
+            )
+        };
+        let setup = RuntimeInputs {
+            manifest_directory: manifest.directory().to_owned(),
+            run_directory: root.to_owned(),
+            stage_root: None,
+            extensions: None,
+            postgres: None,
+            env: None,
+            browser: None,
+            run_id: manifest.run_id().into(),
+            volume,
+            image,
+            identity,
+            workspace: root.join("workspace"),
+            command: vec!["pi".into()],
+        };
+        Self {
+            address,
+            advertised_authority,
+            host_access,
+            grant: HostGrant::managed_pi_run(),
+            endpoint,
+            connections: vec![],
+            network: None,
+            apps: apps::AppRegistry::default(),
+            shutdown,
+            docker: Some(docker),
+            manifest: Some(manifest),
+            credential: Some(credential),
+            credential_cleaned: false,
+            browser_files: None,
+            browser_files_cleaned: true,
+            extension: None,
+            extension_cleaned: true,
+            extensions_list: None,
+            extensions_list_cleaned: true,
+            postgres_files_cleaned: postgres_files.is_none(),
+            postgres_files,
+            pi_env: None,
+            pi_env_cleaned: true,
+            web_config: None,
+            web_search: None,
+            host_browser: None,
+            lease: Some(lease),
+            home_debt_cleared: 0,
+            child: Some(child),
+            pending_pi_report: None,
+            pending_terminal_exit_code: None,
+            recorded_terminal_exit_code: None,
+            pi_admitted: true,
+            pi_guard_fault: false,
+            setup,
+            phase: RuntimePhase::Ready,
+            cleanup_reconcile_attempted: false,
+        }
+    }
     /// Compatibility adapter for callers that have not yet queried Docker.
     /// Validates the grant and limits, freezes Docker with a new shutdown token,
     /// then delegates to [`Self::begin_with_docker`]. No cache observation is
@@ -464,6 +555,7 @@ impl BrokerRuntime {
             pending_terminal_exit_code: None,
             recorded_terminal_exit_code: None,
             pi_admitted: false,
+            pi_guard_fault: false,
             setup: inputs,
             phase: RuntimePhase::RecoveryRequired,
             cleanup_reconcile_attempted: false,
@@ -850,6 +942,26 @@ impl BrokerRuntime {
             return Ok(self.poll_cleanup_inner(false));
         }
 
+        if self
+            .docker
+            .as_ref()
+            .is_some_and(|d| d.active_worktree_admission())
+        {
+            if self.poll_pi()? {
+                self.shutdown.request(ShutdownReason::Requested);
+                self.phase = RuntimePhase::Stopping;
+                return Ok(self.poll_cleanup_inner(false));
+            }
+            if self.shutdown.is_requested() {
+                return Ok(self.poll_cleanup_inner(false));
+            }
+            if let Some(docker) = self.docker.as_mut() {
+                if docker.poll_child() == PreflightChildState::Unresolved {
+                    self.phase = RuntimePhase::RecoveryRequired;
+                    return Ok(RuntimePoll::RecoveryRequired);
+                }
+            }
+        }
         self.accept_one()?;
         self.poll_connections();
         if self.poll_pi()? {
@@ -952,14 +1064,48 @@ impl BrokerRuntime {
         let Some(child) = self.child.as_mut() else {
             return Ok(false);
         };
+        if child.is_in_flight()
+            && self
+                .docker
+                .as_mut()
+                .is_some_and(|docker| !docker.poll_pi_guard_health())
+        {
+            self.pi_guard_fault = true;
+            self.shutdown.request(ShutdownReason::Requested);
+            child.request_shutdown(ShutdownReason::Requested);
+        }
         match child.poll() {
-            InteractivePoll::Idle | InteractivePoll::Running => Ok(false),
+            InteractivePoll::Running => {
+                if !child.healthy_attachment()
+                    && self
+                        .docker
+                        .as_ref()
+                        .is_some_and(|d| d.active_worktree_admission())
+                {
+                    // Poll can retain a faulted child until the reap deadline.
+                    // That ownership is not liveness for admitting an App.
+                    self.docker.as_mut().unwrap().invalidate_pi_attach();
+                    self.shutdown.request(ShutdownReason::Requested);
+                    child.request_shutdown(ShutdownReason::Requested);
+                    self.phase = RuntimePhase::Stopping;
+                }
+                Ok(false)
+            }
+            InteractivePoll::Idle => Ok(false),
             InteractivePoll::Finished(report) => {
-                self.pending_terminal_exit_code = Some(Self::exit_code(&report));
+                let code = Self::exit_code(&report);
+                self.pending_terminal_exit_code = Some(if self.pi_guard_fault && code == 0 {
+                    1
+                } else {
+                    code
+                });
                 self.pending_pi_report = Some(report);
                 self.record_pending_pi_report()
             }
             InteractivePoll::RestoreFailed(_) | InteractivePoll::UnresolvedReaping(_) => {
+                if let Some(docker) = self.docker.as_mut() {
+                    docker.invalidate_pi_attach();
+                }
                 self.phase = RuntimePhase::RecoveryRequired;
                 Err(RuntimeError::Cleanup)
             }
@@ -1046,10 +1192,15 @@ impl BrokerRuntime {
         // Construction may have failed while opening the manifest, before any
         // credential or Docker mutation. Explicit recovery can retry that same
         // run's private directory once the host has restored it. The same
-        // reopen also repairs a poisoned exit-report write; neither path
-        // fabricates an observation or adopts a different run.
+        // reopen also repairs a poisoned exit-report or settlement write;
+        // neither path fabricates an observation or adopts a different run.
         if explicit_retry
-            && (self.manifest.is_none() || self.pending_pi_report.is_some())
+            && (self.manifest.is_none()
+                || self.pending_pi_report.is_some()
+                || self
+                    .manifest
+                    .as_ref()
+                    .is_some_and(ResourceManifest::is_poisoned))
             && self.reopen_manifest().is_err()
         {
             return RuntimePoll::RecoveryRequired;

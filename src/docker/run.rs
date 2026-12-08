@@ -148,15 +148,25 @@ pub fn run_pi_request(
     run_inner(request, Some(pi_args))
 }
 
+fn validated_workspace(request: &Path) -> Result<(&str, std::path::PathBuf), RunError> {
+    let target = super::workspace::target(request)?;
+    let workspace = request.canonicalize()?;
+    if workspace != request {
+        return Err(std::io::Error::other("expected a canonical workspace path").into());
+    }
+    // The original spelling is used for the session-directory encoding;
+    // Docker's workspace and Git trust use the canonical host spelling.
+    Ok((target, workspace))
+}
+
 fn run_inner(
     request: RunRequest<'_>,
     pi_args: Option<&[String]>,
 ) -> Result<std::process::ExitStatus, RunError> {
-    let target = super::workspace::target(request.workspace)?;
-    let workspace = request.workspace.canonicalize()?;
-    if workspace != request.workspace {
-        return Err(std::io::Error::other("expected a canonical workspace path").into());
-    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let transition = crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()?;
+    let (target, workspace) = validated_workspace(request.workspace)?;
+    let binds = super::workspace::PiBinds::new(&workspace, None)?;
     // Discover once, then use these same canonical sources for every check
     // and for Docker. No source name below the Pi-writable workspace can be
     // reinterpreted by Docker as a host path after this check.
@@ -187,6 +197,10 @@ fn run_inner(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let web_config = {
+        transition.protect_bind_sources(
+            std::iter::once(workspace.as_path())
+                .chain(mounts.iter().map(|bind| bind.source.as_path())),
+        )?;
         crate::web_search::guard_mounts(
             std::iter::once(workspace.as_path()).chain(
                 mounts
@@ -206,7 +220,7 @@ fn run_inner(
     let mut args = render_run_args(
         request.image_tag,
         request.project,
-        &workspace,
+        binds,
         std::process::id(),
         &render_mounts(&mounts)?,
         request.environment,
@@ -255,6 +269,26 @@ fn run_inner(
     } else {
         Vec::new()
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Account-wide exclusion checks the complete planned final bind
+        // inventory, including the late browser and search capability files.
+        let browser_sources = request
+            .environment
+            .browser
+            .map(|browser| browser.dev_bind_sources());
+        let inventory = plain_host_binds(
+            binds,
+            &mounts,
+            browser_sources
+                .as_ref()
+                .map_or(&[][..], |sources| &sources[..]),
+            web_session
+                .as_ref()
+                .and_then(|session| session.socket_source()),
+        );
+        transition.protect_bind_sources(inventory.iter().map(|bind| bind.source.as_path()))?;
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let guard = {
         let mut ports: std::collections::BTreeSet<u16> =
@@ -801,7 +835,7 @@ fn assemble_run_args(
     render_run_args(
         image_tag,
         project,
-        workspace,
+        super::workspace::PiBinds::new(workspace, None).unwrap(),
         std::process::id(),
         &render_mounts(&mounts).unwrap(),
         environment,
@@ -864,6 +898,38 @@ fn optional_mounts(
     mounts
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn plain_host_binds(
+    layout: super::workspace::PiBinds<'_>,
+    optional: &[Bind],
+    browser: &[(std::path::PathBuf, &'static str)],
+    web_socket: Option<&Path>,
+) -> Vec<crate::worktree_trust::mounts::HostBind> {
+    use crate::worktree_trust::mounts::HostBind;
+    let mut binds: Vec<_> = layout
+        .targets()
+        .map(|path| HostBind::same_path(Path::new(path)))
+        .collect();
+    binds.extend(optional.iter().map(|bind| HostBind {
+        source: bind.source.clone(),
+        destination: Path::new(bind.target).to_owned(),
+        writable: !bind.read_only,
+    }));
+    binds.extend(browser.iter().map(|(source, target)| HostBind {
+        source: source.clone(),
+        destination: Path::new(target).to_owned(),
+        writable: false,
+    }));
+    if let Some(source) = web_socket {
+        binds.push(HostBind {
+            source: source.to_owned(),
+            destination: Path::new(crate::web_search::SOCKET_TARGET).to_owned(),
+            writable: false,
+        });
+    }
+    binds
+}
+
 fn render_mounts(mounts: &[Bind]) -> std::io::Result<Vec<OsString>> {
     let mut args = Vec::new();
     for bind in mounts {
@@ -883,53 +949,74 @@ fn render_mounts(mounts: &[Bind]) -> std::io::Result<Vec<OsString>> {
 fn render_run_args(
     image_tag: &str,
     project: &str,
-    workspace: &Path,
+    binds: super::workspace::PiBinds<'_>,
     pid: u32,
     optional_mounts: &[OsString],
     environment: RunEnvironment<'_>,
     cmd: &[String],
     holder: Option<&str>,
 ) -> Vec<OsString> {
-    let container_name = format!("pithos-{project}-{pid}");
-    let volume = format!("pithos-home-{project}");
-    // `run_request` admits only `workspace::target`-checked paths.
-    let workdir = workspace.to_string_lossy();
-    let home_bind = format!("{volume}:/home/pi");
+    let mut mounts = Vec::new();
+    for path in binds.targets() {
+        mounts.extend(["--mount".into(), super::workspace::mount(path)]);
+    }
+    mounts.extend([
+        "-v".into(),
+        format!("pithos-home-{project}:/home/pi").into(),
+    ]);
+    mounts.extend_from_slice(optional_mounts);
+    render_container_args(
+        vec!["run".into(), "--rm".into()],
+        image_tag,
+        project,
+        binds,
+        pid,
+        &mounts,
+        environment,
+        cmd,
+        holder,
+    )
+}
 
-    let mut args: Vec<OsString> = vec![
-        "run".into(),
-        "--rm".into(),
-        "-it".into(),
-        "--name".into(),
-        container_name.into(),
-    ];
+// Keep the ordinary and active renderers on the same non-mount contract. The
+// caller supplies the complete mount argv and the creation/lifetime flags.
+#[allow(clippy::too_many_arguments)]
+fn render_container_args(
+    mut args: Vec<OsString>,
+    image_tag: &str,
+    project: &str,
+    binds: super::workspace::PiBinds<'_>,
+    pid: u32,
+    mounts: &[OsString],
+    environment: RunEnvironment<'_>,
+    cmd: &[String],
+    holder: Option<&str>,
+) -> Vec<OsString> {
+    let container_name = format!("pithos-{project}-{pid}");
+    let workdir = binds.workdir;
+    args.extend(["-it".into(), "--name".into(), container_name.into()]);
     match holder {
         // Network-scoped options live on the holder; see `holder_network_options`.
         Some(holder) => args.extend(["--network".into(), format!("container:{holder}").into()]),
         None => args.extend(holder_network_options(project, environment)),
     }
-    args.extend([
-        "--user".into(),
-        "501:20".into(),
-        "--mount".into(),
-        super::workspace::mount(&workdir),
-        "-v".into(),
-        home_bind.into(),
-    ]);
-
-    args.extend_from_slice(optional_mounts);
+    args.extend([OsString::from("--user"), "501:20".into()]);
+    args.extend_from_slice(mounts);
     args.push("-e".into());
     args.push("COLORTERM=truecolor".into());
     if environment.clipboard_url.is_some() {
         args.push("-e".into());
         args.push("PITHOS_CLIPBOARD_URL".into());
     }
-    for entry in super::workspace::git_safe_directory(&workdir) {
+    for entry in super::workspace::git_safe_directory(workdir) {
         args.push("-e".into());
         args.push(entry.into());
     }
+    if let Some(entry) = binds.linked_environment() {
+        args.extend(["-e".into(), entry.into()]);
+    }
     args.push("-w".into());
-    args.push(workdir.as_ref().into());
+    args.push(workdir.into());
     args.push(image_tag.into());
     for arg in cmd {
         args.push(arg.into());
@@ -959,15 +1046,22 @@ fn holder_network_options(project: &str, environment: RunEnvironment<'_>) -> Vec
     options
 }
 
-/// Pi opens its session directory through the existing workspace mount. Match
-/// Pi's default cwd encoding so --continue can still find pre-upgrade sessions.
+/// Set Pi's default through the existing workspace mount; explicit CLI options
+/// still take precedence over this environment variable.
 fn insert_session_dir(args: &mut Vec<OsString>, root: &Path, workspace: &str) {
-    let cwd = workspace.strip_prefix(['/', '\\']).unwrap_or(workspace);
-    let encoded = cwd.replace(['/', '\\', ':'], "-");
     let mut value = OsString::from("PI_CODING_AGENT_SESSION_DIR=");
-    value.push(root.join(format!("--{encoded}--")));
+    value.push(crate::sessions::directory_for_cwd(root, workspace));
     args.splice(1..1, [OsString::from("-e"), value]);
 }
+
+// Offline active-policy mount contract; the production plain owner still
+// refuses active admission until its complete lifecycle is connected.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+mod active_mounts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+mod active_owner;
 
 #[cfg(test)]
 mod tests;

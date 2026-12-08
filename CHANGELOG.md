@@ -7,9 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the host-side `pithos worktree trust` and `pithos worktree untrust`
+  commands for explicitly recording or revoking repository-wide linked-worktree
+  Git permission. This prepares the opt-in workflow; the launchers do not consume
+  the permission yet.
+
 ### Changed
 
 - Updated the base image's Bun runtime to 1.4.5. Rebuild the base image to use it locally.
+- **BREAKING:** On Linux and macOS, launching a container requires a readable
+  login home owned by the effective OS account and not writable by group or
+  others. If you use a custom `HOME`, ensure the account's actual login home
+  also meets these requirements; the override no longer suffices on its own.
 - **BREAKING:** Pithos now includes `/commit`, `create_commit` and the
   Conventional Commit skill instead of Guild. Upgrade to a Guild release
   that has removed those resources, or remove Guild. Upgrade or disable
@@ -19,6 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commits are not enabled yet.
 - Conventional Commit subjects describe the problem for fixes and the value
   added for other changes, so generated changelog entries read naturally.
+
+### Fixed
+
+- `/resume` finds the same default project sessions in plain and broker launches.
+  Older broker sessions stored directly in `.pi/sessions/` are kept in place;
+  open them with `pithos --session-dir .pi/sessions --resume`.
+
+### Security
+
+- Protect the host account's worktree admission state from Pi workspace and
+  auxiliary bind sources, independently of `HOME` and web search settings.
 
 ## [0.35.2] - 2026-12-02
 

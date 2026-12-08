@@ -49,7 +49,7 @@ enum RunTarget {
 }
 
 // Short usage line for fail-fast reject paths. `pithos help` prints the full usage.
-const USAGE: &str = "usage: pithos [run | build | info | sessions | clean | rebuild-base | help | version] [options]";
+const USAGE: &str = "usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]";
 
 // Never reflect a broker flag's untrusted value in host usage diagnostics.
 const BROKER_USAGE: &str =
@@ -76,6 +76,9 @@ enum Subcommand {
     Info,
     SessionsMigrate {
         merge: bool,
+    },
+    WorktreeTrust {
+        trust: bool,
     },
     Clean {
         all: bool,
@@ -166,6 +169,15 @@ impl Subcommand {
                 }
                 Self::SessionsMigrate { merge }
             }
+            Some("worktree") => match &args[2..] {
+                [verb] if verb == "trust" || verb == "untrust" => Self::WorktreeTrust {
+                    trust: verb == "trust",
+                },
+                _ => Self::Reject {
+                    kind: RejectKind::Usage,
+                    value: "usage: pithos worktree trust | untrust".into(),
+                },
+            },
             Some("clean") => {
                 let mut all = false;
                 for arg in args.iter().skip(2) {
@@ -538,6 +550,10 @@ fn launch(subcommand: Subcommand) -> ExitCode {
         _ => {}
     }
 
+    if let Subcommand::WorktreeTrust { trust } = &subcommand {
+        return run_worktree_trust(*trust, style);
+    }
+
     // Clean needs the daemon but neither cwd resolution nor Dockerfile emit —
     // short-circuiting here keeps the prelude single-purpose for build/run/info.
     if let Subcommand::Clean { all } = &subcommand {
@@ -652,13 +668,81 @@ fn launch(subcommand: Subcommand) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Subcommand::Clean { .. } | Subcommand::RebuildBase => {
+        Subcommand::Clean { .. } | Subcommand::RebuildBase | Subcommand::WorktreeTrust { .. } => {
             unreachable!("handled by short-circuit above")
         }
         Subcommand::Help | Subcommand::Version => {
             unreachable!("handled by fail-fast guard above")
         }
         Subcommand::Reject { .. } => unreachable!("handled by fail-fast guard above"),
+    }
+}
+
+fn run_worktree_trust(trust: bool, style: Style) -> ExitCode {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::io::IsTerminal;
+        let result = (|| -> io::Result<()> {
+            let cwd = env::current_dir()?.canonicalize()?;
+            if !trust {
+                let removed = pithos::worktree_trust::revoke(&cwd)?;
+                narrate(
+                    style,
+                    "» worktree:",
+                    if removed {
+                        "Permission revoked for future launches. Existing containers keep their mounts until removed."
+                    } else {
+                        "No matching saved permission. Existing containers, if any, are unaffected."
+                    },
+                );
+                return Ok(());
+            }
+            if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+                return Err(io::Error::other(
+                    "worktree trust requires an interactive host terminal",
+                ));
+            }
+            let approval = pithos::worktree_trust::prepare_grant(&cwd)?;
+            narrate(
+                style,
+                "» worktree:",
+                &format!("Primary repository: {:?}", approval.primary()),
+            );
+            narrate(
+                style,
+                "» worktree:",
+                &format!("Writable Git directory: {:?}", approval.common()),
+            );
+            narrate(
+                style,
+                "»",
+                "All current and future registered worktrees may receive this writable mount. Processes in those Pi sessions can change shared branches, hooks and config outside /commit.",
+            );
+            if !prompt_confirm(
+                "Trust this repository for linked-worktree Git access? [y/N]:",
+                style,
+            ) {
+                return Err(io::Error::other("worktree trust cancelled"));
+            }
+            approval.grant()?;
+            narrate(
+                style,
+                "» worktree:",
+                "Permission saved. Linked-worktree launch support is not enabled in this build.",
+            );
+            Ok(())
+        })();
+        if let Err(e) = result {
+            narrate(style, "» ERROR:", &format!("worktree: {e}"));
+            return ExitCode::from(1);
+        }
+        ExitCode::SUCCESS
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = trust;
+        narrate(style, "» ERROR:", "worktree trust requires Linux or macOS");
+        ExitCode::from(2)
     }
 }
 
@@ -909,6 +993,7 @@ fn help_text() -> String {
            build          Build the image without launching\n  \
            info           Print project config, fingerprint, and image status\n  \
            sessions migrate [--merge]  Copy legacy volume sessions to the project\n  \
+           worktree trust | untrust    Approve or revoke linked-worktree Git access from the primary checkout\n  \
            clean          Remove dangling pithos images (or all with --all)\n  \
            rebuild-base   Build Dockerfile.base into local :base for dev iteration\n  \
            help           Print this help\n  \
@@ -1376,6 +1461,20 @@ fn run_run(
     tmux: bool,
     style: Style,
 ) -> ExitCode {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _transition =
+        match pithos::worktree_trust::transition::TransitionGate::enter_inactive_launch().and_then(
+            |gate| {
+                gate.protect_bind_sources([inputs.cwd])?;
+                Ok(gate)
+            },
+        ) {
+            Ok(gate) => gate,
+            Err(error) => {
+                narrate(style, "» ERROR:", &format!("worktree admission: {error}"));
+                return ExitCode::from(1);
+            }
+        };
     let ensured = match ensure_image(inputs, mode, style) {
         Ok(e) => e,
         Err(code) => return code,
@@ -2860,6 +2959,26 @@ mod tests {
                 value: "extra".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn worktree_trust_is_a_host_subcommand_not_a_run_flag() {
+        for (verb, trust) in [("trust", true), ("untrust", false)] {
+            let cmd = Subcommand::from_args(&args(&["pithos", "worktree", verb]));
+            assert_eq!(cmd, Subcommand::WorktreeTrust { trust });
+            assert!(!cmd.requires_daemon());
+            assert!(!cmd.writes_dockerfile());
+        }
+        for tail in [
+            vec!["pithos", "worktree"],
+            vec!["pithos", "worktree", "approve"],
+            vec!["pithos", "worktree", "trust", "--yes"],
+        ] {
+            assert!(matches!(
+                Subcommand::from_args(&args(&tail)),
+                Subcommand::Reject { .. }
+            ));
+        }
     }
 
     #[test]

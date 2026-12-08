@@ -9,6 +9,14 @@ use std::{
 
 const IGNORE: &str = "*\n!.gitignore\n";
 
+/// Pi lists files directly in an explicit session directory, so both launchers
+/// must use the same encoded cwd leaf as Pi's default session layout.
+pub(crate) fn directory_for_cwd(root: &Path, cwd: &str) -> PathBuf {
+    let cwd = cwd.strip_prefix(['/', '\\']).unwrap_or(cwd);
+    let encoded = cwd.replace(['/', '\\', ':'], "-");
+    root.join(format!("--{encoded}--"))
+}
+
 fn directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -89,6 +97,12 @@ fn docker_output(args: &[&str]) -> io::Result<String> {
 }
 
 pub fn migrate(workspace: &Path, merge: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _transition = {
+        let gate = crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()?;
+        gate.protect_bind_sources([workspace])?;
+        gate
+    };
     let project = crate::project::name_from_path(workspace)
         .ok_or_else(|| io::Error::other("cannot derive project name"))?;
     let volume = format!("pithos-home-{project}");
