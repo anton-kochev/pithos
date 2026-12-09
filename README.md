@@ -540,7 +540,7 @@ toolchains:
 pi:
   version: "1.6.0"
   extensions:
-    "@pithos-kit/atlas": "npm:0.11.1"
+    "@pithos-kit/atlas": "npm:0.11.2"
     "@pithos-kit/squiggle": "npm:0.7.0"
     "@pithos-kit/telos": "npm:0.7.0"
 ```
