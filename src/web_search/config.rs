@@ -53,6 +53,11 @@ enum Setup {
 }
 
 impl WebConfig {
+    #[cfg(test)]
+    pub(crate) fn fixture_unconfigured() -> Self {
+        Self(Setup::Unconfigured)
+    }
+
     pub(crate) fn load(
         mounts: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<Self, WebConfigError> {
@@ -92,9 +97,13 @@ pub(crate) fn dynamic_control_paths() -> io::Result<Vec<PathBuf>> {
     let Some(home) = home() else {
         return Ok(Vec::new());
     };
+    dynamic_control_paths_under(&home)
+}
+
+pub(crate) fn dynamic_control_paths_under(home: &Path) -> io::Result<Vec<PathBuf>> {
     let resolved = home.canonicalize()?;
     let mut paths = Vec::new();
-    for root in [home, resolved] {
+    for root in [home, resolved.as_path()] {
         paths.extend(CONTROL_DIRS.iter().map(|control| root.join(control)));
     }
     paths.sort();

@@ -12,7 +12,8 @@ holder, rules, pi = ('a' * 64, 'b' * 64, 'd' * 64)
 
 
 def manifest():
-    return json.loads((root / 'run/resources.json').read_text())
+    directory = 'runtime-manifest' if (root / 'home-final-pi').exists() else 'run'
+    return json.loads((root / directory / 'resources.json').read_text())
 
 
 def parent():
@@ -95,6 +96,8 @@ if args[0] == 'create':
                        {'bridge': dict(NetworkID='', Aliases=None)})))
         print(cid)
     else:
+        if (root / 'home-final-pi').exists():
+            (root / 'home-final-pi-create-dispatched').touch()
         r = parent()
         op = r['spec']['operation']
         assert r['name'] == option('--name') and not r['local_reaped'] and r['observed_id'] is None
@@ -138,11 +141,24 @@ if args[:2] == ['container', 'inspect']:
     else:
         if cid == holder and (root / 'holder-inspection-loss').exists():
             sys.exit(1)
+        if cid == holder and (root / 'drop-home-before-guard-attach').exists() and record()['holder']['phase']['phase'] == 'created_closed':
+            observed = root / 'home-guard-created-inspected'
+            if observed.exists():
+                (root / 'runtime-manifest/managed-home-v1.json').unlink()
+                (root / 'drop-home-before-guard-attach').unlink()
+            else:
+                observed.touch()
+        if cid == holder and (root / 'drop-home-before-holder-removal-open').exists() and record()['holder']['phase']['phase'] == 'closed':
+            (root / 'runtime-manifest/managed-home-v1.json').unlink()
+            (root / 'drop-home-before-holder-removal-open').unlink()
         print(json.dumps(value))
 
 if args[0] == 'exec':
     assert args[1:3] == ['-i', holder] and load(holder)['State']['Running']
     if args[-1] == 'discover':
+        if (root / 'drop-home-before-guard-rules').exists():
+            (root / 'runtime-manifest/managed-home-v1.json').unlink()
+            (root / 'drop-home-before-guard-rules').unlink()
         print(json.dumps(dict(names={'host.docker.internal': ['192.0.2.1']}, nameservers=[], gateways=[])))
     else:
         assert args[-1] == 'probe' and record()['rules']['state']['settled']
@@ -161,9 +177,12 @@ if args[0] == 'start':
         save(cid, value)
         while not select.select([sys.stdin], [], [], .02)[0]:
             if (root / 'holder-early-exit').exists():
-                (root / 'holder-lost').touch()
                 value['State'] = state('exited')
                 save(cid, value)
+                if (root / 'holder-delayed-drain').exists():
+                    import subprocess
+                    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.5)'], stdin=subprocess.DEVNULL)
+                (root / 'holder-lost').touch()
                 sys.exit(3)
         assert sys.stdin.buffer.read() == b''
         r = next((r for r in manifest()['resources'] if r['request_id'] == 'runtime-pi-v1'), None)
@@ -177,6 +196,8 @@ if args[0] == 'start':
         value['State'] = state('exited')
         save(cid, value)
     else:
+        if (root / 'home-final-pi').exists():
+            (root / 'home-final-pi-attach-dispatched').touch()
         assert cid == pi and not parent()['local_reaped'] and parent()['observed_id'] == pi
         assert load(holder)['State']['Running'] and record()['consumer']['claim'] == parent()['spec']['operation']['mount_claim']
         assert all(os.isatty(fd) for fd in (0, 1, 2)) and os.tcgetpgrp(0) == os.getpgrp()
@@ -210,7 +231,7 @@ if args[:2] == ['container', 'rm']:
     cid = args[-1]
     assert args == ['container', 'rm', cid] and load(cid)['State']['Status'] in ('created', 'exited')
     if cid == holder:
-        assert ((root / 'holder-eof').exists() or (root / 'holder-lost').exists()) and record()['holder']['phase'] == dict(phase='removal_open', id=holder)
+        assert (load(holder)['State']['Status'] == 'created' or (root / 'holder-eof').exists() or (root / 'holder-lost').exists()) and record()['holder']['phase'] == dict(phase='removal_open', id=holder)
         assert record()['consumer_closed'] or record()['consumer'] is None
     elif cid == rules:
         assert record()['rules']['state']['phase'] == dict(phase='removal_open', id=rules)
@@ -218,5 +239,13 @@ if args[:2] == ['container', 'rm']:
     else:
         assert cid == pi and parent()['local_reaped'] and parent()['removal_open']
         assert (load(holder)['State']['Running'] or (root / 'holder-lost').exists()) and not (root / 'holder-eof').exists()
+        if (root / 'home-final-pi').exists():
+            with (root / 'home-pi-rm-attempts').open('a') as log:
+                log.write(cid + '\n')
+            if (root / 'home-pi-rm-noeffect').exists():
+                sys.exit(1)
     member_path(cid).unlink()
+    if cid == pi and (root / 'drop-home-after-pi-removal').exists():
+        (root / 'runtime-manifest/managed-home-v1.json').unlink()
+        (root / 'drop-home-after-pi-removal').unlink()
     (root / ('removed-' + cid[0])).touch()

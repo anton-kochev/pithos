@@ -123,6 +123,10 @@ impl ActivePlainHomeUse {
     ) -> io::Result<Self> {
         imp::Use::acquire_plain(root, volume.as_str(), claim, false).map(Self)
     }
+    #[cfg(test)]
+    pub(crate) fn fail_next_finish_sync() {
+        imp::FAIL_NEXT_PROTECTED_FINISH_SYNC.set(true);
+    }
     /// Only after positive closure of all associated home consumers and the
     /// corresponding mount settlement. Drop or a marker reference is not proof.
     pub(crate) fn finish(self) -> io::Result<()> {
@@ -167,6 +171,11 @@ mod imp {
     const MARKER: &[u8] = b"pithos-home-use-v1\noutstanding\n";
     const PLAIN_MARKER: &[u8] = b"pithos-plain-home-use-v1\noutstanding\n";
     const EXCLUSIVE_MARKER: &[u8] = b"pithos-exclusive-home-use-v1\noutstanding\n";
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static FAIL_NEXT_PROTECTED_FINISH_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     fn full_id(name: &str) -> bool {
         name.len() == 64
@@ -288,10 +297,17 @@ mod imp {
             Ok(())
         }
         pub(crate) fn matches(&self, root: &Path, volume: &str, claim: &str) -> bool {
+            self.matches_class(root, volume, claim, false)
+        }
+        #[cfg(test)]
+        pub(crate) fn matches_exclusive(&self, root: &Path, volume: &str, claim: &str) -> bool {
+            self.matches_class(root, volume, claim, true)
+        }
+        fn matches_class(&self, root: &Path, volume: &str, claim: &str, exclusive: bool) -> bool {
             self.root == root
                 && self.volume == volume
                 && self.claim == claim
-                && !self.exclusive
+                && self.exclusive == exclusive
                 && self.validate().is_ok()
         }
     }
@@ -528,7 +544,7 @@ mod imp {
             claim: &str,
         ) -> io::Result<super::HomeMarkerRef> {
             use crate::worktree_trust::Identity;
-            self.check()?;
+            self.verify_protected_marker()?;
             let exclusive = self
                 .marker_path
                 .file_name()
@@ -702,9 +718,51 @@ mod imp {
             check_file(&self.marker_path, &self.marker)
         }
 
-        pub(super) fn finish(self) -> io::Result<()> {
+        fn verify_protected_marker(&self) -> io::Result<()> {
+            trusted_parent(&self.root.path)?;
             self.check()?;
+            let name = self
+                .marker_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(invalid)?;
+            if !protected_name(name) || self.lock.metadata()?.len() != 0 {
+                return Err(invalid());
+            }
+            let expected = protected_marker_bytes(exclusive_name(name));
+            if self.marker.metadata()?.len() != expected.len() as u64 {
+                return Err(invalid());
+            }
+            let mut bytes = vec![0; expected.len()];
+            std::os::unix::fs::FileExt::read_exact_at(&self.marker, &mut bytes, 0)?;
+            if bytes != expected {
+                return Err(invalid());
+            }
+            Ok(())
+        }
+
+        pub(super) fn finish(self) -> io::Result<()> {
+            if self
+                .marker_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(protected_name)
+            {
+                self.verify_protected_marker()?;
+            } else {
+                self.check()?;
+            }
             fs::remove_file(&self.marker_path)?;
+            #[cfg(test)]
+            if self
+                .marker_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(protected_name)
+                && FAIL_NEXT_PROTECTED_FINISH_SYNC.replace(false)
+            {
+                return Err(io::Error::other("fixture home marker sync failure"));
+            }
             self.uses.file.sync_all()
             // Files close here: only after positive completion and durable unlink.
         }

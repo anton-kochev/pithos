@@ -4,6 +4,16 @@
 //! does not settle an outstanding attachment. Actual launcher admission and
 //! exact original-engine settlement are separate from this storage contract.
 
+mod local_broker;
+mod local_stage;
+#[cfg(test)]
+pub(crate) use local_broker::BrokerControlOwner;
+use local_broker::BrokerControlRecord;
+use local_stage::LocalControlRecord;
+pub(crate) use local_stage::LocalStageOwner;
+#[cfg(test)]
+pub(crate) use local_stage::before_fixture_stage_mkdir;
+
 use super::mounts::HostBind;
 use super::{
     Anchor, GrantRecord, Identity, Store, check_directory, disjoint, hex, mkdir_at, owned_child,
@@ -268,7 +278,7 @@ impl EngineOrigin {
         Ok(origin)
     }
 
-    pub(super) fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if !full_hex_id(self.selection.as_bytes())
             || self.daemon.is_empty()
             || self.daemon.len() > 256
@@ -413,7 +423,11 @@ impl UseRecord {
 
     fn load(store: &Store, name: &str) -> io::Result<Self> {
         let bytes = read_record_bounded(&store.dir, name, true, MAX_USE_BYTES)?;
-        let record: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        Self::decode(&bytes, name)
+    }
+
+    fn decode(bytes: &[u8], name: &str) -> io::Result<Self> {
+        let record: Self = serde_json::from_slice(bytes).map_err(io::Error::other)?;
         record.validate(name)?;
         if record.encode()? != bytes {
             return Err(refused("noncanonical host mount intent"));
@@ -436,16 +450,7 @@ impl UseRecord {
     }
 
     fn protect_controls(&self, writer: &Self) -> io::Result<()> {
-        if self
-            .controls
-            .iter()
-            .any(|control| writer.binds.iter().any(|bind| control.overlaps(bind)))
-        {
-            return Err(refused(
-                "writable host bind overlaps an outstanding private host control",
-            ));
-        }
-        Ok(())
+        protect_control_paths(self.controls.iter(), &writer.binds)
     }
 
     fn preserves(&self, anchor: &Anchor) -> io::Result<()> {
@@ -537,6 +542,43 @@ impl UseRecord {
     }
 }
 
+fn protect_control_paths<'a>(
+    mut controls: impl Iterator<Item = &'a ControlSnapshot>,
+    binds: &[BindSnapshot],
+) -> io::Result<()> {
+    if controls.any(|control| binds.iter().any(|bind| control.overlaps(bind))) {
+        return Err(refused(
+            "writable host bind overlaps an outstanding private host control",
+        ));
+    }
+    Ok(())
+}
+
+// The shared registry scans all intent kinds, but only a mount record
+// can carry a container receipt or a shared Git pin.
+enum OutstandingUse {
+    Mount(UseRecord),
+    LocalAppStage(LocalControlRecord),
+    BrokerControls(BrokerControlRecord),
+}
+
+impl OutstandingUse {
+    fn load(store: &Store, name: &str) -> io::Result<Self> {
+        let bytes = read_record_bounded(&store.dir, name, true, MAX_USE_BYTES)?;
+        let header: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        match header.get("version").and_then(serde_json::Value::as_u64) {
+            Some(2) => Ok(Self::Mount(UseRecord::decode(&bytes, name)?)),
+            Some(3) => Ok(Self::LocalAppStage(LocalControlRecord::decode(
+                &bytes, name,
+            )?)),
+            Some(4) => Ok(Self::BrokerControls(BrokerControlRecord::decode(
+                &bytes, name,
+            )?)),
+            _ => Err(refused("unknown host admission intent version")),
+        }
+    }
+}
+
 pub(super) fn private_child(store: &Store, name: &str, create: bool) -> io::Result<Option<Store>> {
     let dir = match owned_child(&store.dir, name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -570,14 +612,14 @@ fn uses(store: &Store, create: bool) -> io::Result<Option<Store>> {
 fn visit_uses(
     uses: &Store,
     recover: bool,
-    mut visit: impl FnMut(UseRecord) -> io::Result<()>,
+    mut visit: impl FnMut(OutstandingUse) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut scratch = None;
     super::visit_directory_names(&uses.dir, |name| {
         if name == "receipts" {
             check_directory(&owned_child(&uses.dir, name)?, true, true)?;
         } else if full_hex_id(name.as_bytes()) {
-            visit(UseRecord::load(uses, name)?)?;
+            visit(OutstandingUse::load(uses, name)?)?;
         } else if name.strip_prefix(".new-").is_some_and(|suffix| {
             suffix.len() == 32
                 && suffix
@@ -606,7 +648,10 @@ pub(super) fn check_enrollment(store: &Store, anchor: &Anchor) -> io::Result<()>
     let Some(uses) = uses(store, false)? else {
         return Ok(());
     };
-    visit_uses(&uses, false, |record| record.preserves(anchor))
+    visit_uses(&uses, false, |record| match record {
+        OutstandingUse::Mount(record) => record.preserves(anchor),
+        OutstandingUse::LocalAppStage(_) | OutstandingUse::BrokerControls(_) => Ok(()),
+    })
 }
 
 /// An exclusive, short host transaction. Never hold this across an interactive
@@ -864,6 +909,11 @@ impl AdmissionTxn {
             return uses.verify();
         };
         visit_uses(&uses, true, |record| {
+            // The local stage protocol has independent cleanup evidence.
+            // Never recover it through a container's PREPARED receipt.
+            let OutstandingUse::Mount(record) = record else {
+                return Ok(());
+            };
             let _owner = match OwnerLease::acquire(&uses, &record) {
                 Ok(owner) => owner,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -1109,57 +1159,10 @@ impl AdmissionTxn {
                 "active mount admission requires the original Docker engine",
             ));
         }
-        let uses =
-            uses(&self.store, true)?.ok_or_else(|| refused("host admission state unavailable"))?;
-        let receipts = private_child(&uses, "receipts", true)?
-            .ok_or_else(|| refused("private mount receipts unavailable"))?;
-        let mut random = [0; 32];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let claim = hex(&random);
-        match super::stat_at(&uses.dir, &claim) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-            Ok(_) => return Err(refused("duplicate host mount claim")),
-        }
-        match super::stat_at(&receipts.dir, &claim) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-            Ok(_) => return Err(refused("duplicate mount receipt")),
-        }
+        let (uses, receipts, claim) = self.reserve_names()?;
         let record =
             UseRecord::capture(claim, origin, binds, pinned_primary, allow_empty, controls)?;
-        for saved in &record.binds {
-            // Private host-generated auxiliary files may be deliberately
-            // admitted elsewhere, but the admission/approval tree never is.
-            disjoint(&self.protected_root, &saved.bind.source)?;
-        }
-        // Enrollment and ordinary reservation share this exclusive store lock.
-        // The reverse acquisition order cannot introduce an unpinned primary
-        // after a permission has been recorded.
-        let mut anchors = Vec::new();
-        for name in self.store.names()? {
-            let bytes = super::read_record(&self.store.dir, &name, true)?;
-            let version = if self.active {
-                super::ACTIVE_VERSION
-            } else {
-                super::VERSION
-            };
-            let grant = GrantRecord::decode_version(&bytes, &name, version)?;
-            let anchor = Anchor::open(Path::new(&grant.primary), Some(&grant))?;
-            if self.active {
-                record.permits_shared_git(&grant)?;
-            }
-            record.preserves(&anchor)?;
-            anchors.push(anchor);
-        }
-        visit_uses(&uses, true, |existing| {
-            for anchor in &anchors {
-                existing.preserves(anchor)?;
-            }
-            record.protect_controls(&existing)?;
-            existing.protect_controls(&record)?;
-            record.preserves_outstanding_pin(&existing)
-        })?;
+        self.check_reservation(&uses, Some(&record), None, &record.controls)?;
         let contents = record.encode()?;
         record.verify_current()?;
         self.store.verify()?;
@@ -1180,6 +1183,84 @@ impl AdmissionTxn {
             created_id: None,
             marker_unlinked: false,
             settled: None,
+        })
+    }
+
+    fn reserve_names(&self) -> io::Result<(Store, Store, String)> {
+        let uses =
+            uses(&self.store, true)?.ok_or_else(|| refused("host admission state unavailable"))?;
+        let receipts = private_child(&uses, "receipts", true)?
+            .ok_or_else(|| refused("private admission receipts unavailable"))?;
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let claim = hex(&random);
+        for dir in [&uses.dir, &receipts.dir] {
+            match super::stat_at(dir, &claim) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+                Ok(_) => return Err(refused("duplicate host admission claim")),
+            }
+        }
+        Ok((uses, receipts, claim))
+    }
+
+    fn check_reservation(
+        &self,
+        uses: &Store,
+        mount: Option<&UseRecord>,
+        local_root: Option<&ControlSnapshot>,
+        controls: &[ControlSnapshot],
+    ) -> io::Result<()> {
+        for saved in mount.into_iter().flat_map(|mount| &mount.binds) {
+            // Private host-generated auxiliary files may be deliberately
+            // admitted elsewhere, but the admission/approval tree never is.
+            disjoint(&self.protected_root, &saved.bind.source)?;
+        }
+        // Enrollment and ordinary reservation share this exclusive store lock.
+        // The reverse acquisition order cannot introduce an unpinned primary
+        // after a permission has been recorded.
+        let mut anchors = Vec::new();
+        for name in self.store.names()? {
+            let bytes = super::read_record(&self.store.dir, &name, true)?;
+            let version = if self.active {
+                super::ACTIVE_VERSION
+            } else {
+                super::VERSION
+            };
+            let grant = GrantRecord::decode_version(&bytes, &name, version)?;
+            let anchor = Anchor::open(Path::new(&grant.primary), Some(&grant))?;
+            if let Some(record) = mount {
+                if self.active {
+                    record.permits_shared_git(&grant)?;
+                }
+                record.preserves(&anchor)?;
+            }
+            anchors.push(anchor);
+        }
+        visit_uses(uses, true, |existing| match existing {
+            OutstandingUse::Mount(existing) => {
+                for anchor in &anchors {
+                    existing.preserves(anchor)?;
+                }
+                protect_control_paths(local_root.into_iter().chain(controls), &existing.binds)?;
+                if let Some(record) = mount {
+                    existing.protect_controls(record)?;
+                    record.preserves_outstanding_pin(&existing)?;
+                }
+                Ok(())
+            }
+            OutstandingUse::LocalAppStage(existing) => {
+                if let Some(record) = mount {
+                    protect_control_paths(existing.controls(), &record.binds)?;
+                }
+                Ok(())
+            }
+            OutstandingUse::BrokerControls(existing) => {
+                if let Some(record) = mount {
+                    protect_control_paths(existing.controls(), &record.binds)?;
+                }
+                Ok(())
+            }
         })
     }
 }
@@ -1226,11 +1307,15 @@ struct OwnerLease(File);
 
 impl OwnerLease {
     fn acquire(uses: &Store, record: &UseRecord) -> io::Result<Self> {
-        let file = Self::open(uses, &record.claim)?;
-        FileExt::try_lock_exclusive(&file)?;
-        let owner = Self(file);
+        let owner = Self::lock(uses, &record.claim)?;
         owner.verify(uses, record)?;
         Ok(owner)
+    }
+
+    fn lock(uses: &Store, claim: &str) -> io::Result<Self> {
+        let file = Self::open(uses, claim)?;
+        FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
     }
 
     fn open(uses: &Store, claim: &str) -> io::Result<File> {

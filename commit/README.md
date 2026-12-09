@@ -28,15 +28,15 @@ PITHOS_TEST_PI_PACKAGE=/path/to/pi-coding-agent \
 
 Omit `PITHOS_TEST_BUN` to run only the Node route. Set `PITHOS_TEST_MIGRATED_GUILD` to the migrated companion's `pithos.guild` directory to include tests with its actual resources. Set `PITHOS_TEST_PLAN_PACKAGE` to a Plan package directory to exercise Plan entry, reload and exit with the bundled workflow. The tests use temporary homes, sessions and image-style bundles, without a model request. They cover both explicit resources and discovery through the shared launcher; they do not replace real Docker launches or a human-approved commit.
 
-## Try the simpler linked-worktree prototype
+## Simpler linked-worktree prototype (historical qualification)
 
-The [disposable Mac runbook](qualification/shared-git-mac.md) opens a primary and linked Pi together. The linked session gets write access to the generated repository's real `.git` and uses the existing Pi confirmation. **Do not use a real checkout.** Normal launch commands and the production refusal have not changed.
+The [disposable Mac runbook](qualification/shared-git-mac.md) records the prototype that opened a primary and linked Pi together. The linked session got write access to the generated repository's real `.git` and used the existing Pi confirmation. Its source digest belongs to the original reviewed fixture; do not rerun the historical command with current sources or use a real checkout. Normal launch commands and the production refusal have not changed.
 
 ## Remembered repository approval (qualification only)
 
 [ADR 0007](../docs/adr/0007-remember-approved-primary-repositories.md) keeps both launch commands unchanged. The host remembers the primary repository; it still has to verify each linked worktree. This is separate from permission to commit.
 
-`python3 -B commit/qualification/test_repository_approval.py` exercises enrollment, automatic lookup in fresh processes and revocation using disposable directories. It does not enroll your checkout or write to your home. There is no user-facing enrollment command yet; see the [evidence and remaining launcher checks](../docs/linked-worktree-commit-feasibility.md#remembered-repository-approval-in-a-disposable-host-registry).
+`python3 -B commit/qualification/test_repository_approval.py` exercises enrollment, automatic lookup in fresh processes and revocation using disposable directories. It does not enroll your checkout or write to your home. The host CLI now provides preparation-only `pithos worktree trust` and `pithos worktree untrust`; these record or revoke permission without activating a shared Git mount. See the [current admission requirements and qualification evidence](../docs/linked-worktree-commit-feasibility.md).
 
 `python3 -B commit/qualification/test_primary_view.py` tests the original primary and a linked checkout together in disposable directories. It checks private staging, including partial changes, and shows why a directory of hard links cannot keep top-level edits live. It does **not** isolate the filesystem or run Pi. See [the results and the primary commit constraint](../docs/linked-worktree-commit-feasibility.md#keeping-the-original-primary-what-private-staging-solves). The [Mac FSKit runbook](qualification/fskit-mac.md) uses plain scratch files, **not** a checkout, to check whether Docker Desktop sees edits through a host filesystem extension. The [real-host result](../docs/linked-worktree-commit-feasibility.md#mac-primary-test-the-file-transport-before-building-a-git-filter) is pending; neither launcher is involved.
 

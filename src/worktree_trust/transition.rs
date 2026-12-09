@@ -149,6 +149,18 @@ impl TransitionGate {
         Self::enter_launch()?.require_inactive()
     }
 
+    pub(crate) fn verify_inactive(&self) -> io::Result<()> {
+        verify_gate_home(&self._home, &self._dir, self.strict_home)?;
+        if self.state != PolicyState::Inactive
+            || policy_state(&self._home, &self._dir)? != PolicyState::Inactive
+        {
+            return Err(super::refused(
+                "worktree admission is active; this launcher cannot consume it yet",
+            ));
+        }
+        Ok(())
+    }
+
     fn require_inactive(self) -> io::Result<Self> {
         if self.state == PolicyState::Active {
             return Err(super::refused(
@@ -160,6 +172,16 @@ impl TransitionGate {
 
     pub fn enter_transition() -> io::Result<Self> {
         Self::open_under(&account_home()?, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inactive_fixture(home: &Path) -> io::Result<Self> {
+        Self::open_under(home, false)?.require_inactive()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transition_fixture(home: &Path) -> io::Result<Self> {
+        Self::open_under(home, true)
     }
 
     #[cfg(test)]

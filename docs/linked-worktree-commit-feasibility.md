@@ -1,5 +1,13 @@
 # Linked-worktree commit feasibility
 
+**Current direction (2026-12-09):** [ADR 0017](adr/0017-rescope-linked-worktree-delivery.md)
+pauses expansion of general admission. [ADR 0018](adr/0018-stable-path-worktree-contract.md)
+accepts stable host paths as a usage condition for the simpler workflow. The
+experiments and next-step descriptions below preserve the earlier investigation;
+they do not require continuing the superseded global path-stability design.
+Shared-Git production launch support remains disabled pending implementation
+and qualification of the revised contract.
+
 Initial evidence: 2026-12-03 (published plan revision 12, steps 2–3).
 Follow-up: 2026-12-04 (revision 14, WT-02, WT-M source and image integration).
 The original product outcome and permission boundary are recorded in
@@ -578,10 +586,386 @@ workspace-grant contract changed. This qualifies host-side authenticated
 composition, not actual container reachability/credential binds, image
 builds, complete home admission or real Docker execution.
 
-**Remaining activation requirements:** qualify actual App build stages and
-local client/control ownership. Cover browser/profile,
-search, image/versions/migration and broker app containers, including all home-consumer
-associations. Complete the active plain launcher preparation, including
+**Local App staging (generated fixtures, no client dispatch):** a distinct
+v3 local-control record shares the existing account admission transaction and
+streamed inventory with v2 container intents. It reserves the actual existing
+private staging root and offline selected executable, socket, config and other
+host controls before selection validation or creating a fresh private child.
+The existing bounded App snapshot copies input into that child; a generated
+fixture also verifies a private frozen config copy. The local receipt protocol
+has separate prepared, open, not-created and cleaned states; container
+recovery cannot interpret it. Exact positive local removal and root sync
+precede terminal receipt publication and intent deletion; receipt cleanup is
+separate. Released owners and missing receipts do not settle claims. Generated
+checks cover both admission orders, compatible read-only/unrelated uses,
+unchanged parent claims, distinct supplied/resolved aliases, cancellation,
+invalid input and uncertain open/cleanup barriers. The staging wrapper retains
+the same live cleanup owner on registry contention before creation and after
+copying, rather than dropping its positive evidence. The initial review
+found this owner-loss issue and a missing supplied-alias assertion; the
+follow-up approved both corrections with no findings. The initial full serial
+library suite passed 585 tests with one ignored (1152s); all eight final local
+stage checks, the active-build refusal, nine inactive App build integrations
+and all-target warning-denying Clippy pass after the contention correction.
+No Docker client or preliminary daemon query is dispatched by this seam.
+The public active App build still refuses before staging. Staging-root
+provisioning before this seam, actual client/descendant/builder consumers and
+recovery after owner loss are not qualified by these checks.
+
+**Local finite App client (generated fixtures only):** the test-only client
+handoff adds a separate one-shot durable `app-stage-client-open-v1` barrier
+before a single dispatch. Staging-only cleanup cannot cross it, even after a
+failed barrier publication. The concrete generated client uses the existing
+build command renderer and real finite supervisor; it verifies the recorded
+barrier, staged external recipe/ignore and context paths, config/buildx paths
+and working directory before waiting for the test's release. The separate
+fixture slot retains the exact stage and the observed start failure or actual
+terminal child report. It fences all other build entry points during its
+lifetime, even after the local handles settle. Tests require explicit
+same-owner settlement and preserve disjoint container claims; they cover
+lock contention, terminal publication failure, failed barrier publication,
+cancellation, changed frozen selection, changed private stage policy and
+positive pre-exec failure. Actual nonzero exit, cancellation, deadline and
+setup faults retain the child until it reaps; a simulated wait fault retains
+an actual unresolved child until later real reap, with the wait error intact.
+Full serial library suite: 590 pass, one ignored (1240.60s), and 116 focused
+integrations before the final test-only lane guard corrections. The initial
+client review identified the need to reserve the shared build supervisor past
+reap and test the independent stage-policy recheck; the follow-up approved the
+corrections with no findings. The final 12 local-stage/client checks, active
+build refusal and all-target warning-denying Clippy pass. Production has no
+fixture dispatch slot or client-open producer.
+This establishes only local ownership for the known single-consumer fixture.
+A real builder/plugin/daemon or another descendant may still consume stage
+files after the CLI exits; the local report is not proof of such closure and
+no image or App-run authority is issued from this exercise.
+
+**Prepared managed home association (generated fixture):** the actual runtime
+uses a protected exclusive account-wide home marker instead of its legacy
+process-HOME lease in the restricted test-only active lane. Under the existing
+run manifest/journal lease it publishes a bounded `managed-home-v1.json`
+attachment: Prepared before acquisition, Held with the exact exclusive marker
+reference, ConsumersClosed only after positive local/consumer closure, and
+Complete after exact marker deletion durability. The attachment binds the
+run, pinned manifest directory, actual volume, account home, independent claim
+and original engine. No receipt reconstructs admission or allows a released
+owner to settle. Tests cover live and released shared debt, live and released
+exclusive debt, compatible other volumes, wrong marker/class/origin/receipt,
+missing initialized state, and same-owner publication and deletion retries.
+The initial prepared-only review found that an invalid association prevented
+local query reaping and listener closure, and that an existing run could be
+rewritten by generic journal recovery before fresh-only rejection. The
+corrections close and reap local owners without granting durable cleanup and
+reject nonempty manifests under the initialization directory lease. The
+follow-up approved this prepared-only increment with no findings. Existing
+legacy home behavior remains unchanged. Active missing-volume creation is
+also refused before the unjournaled volume-create call; existing-volume
+Provision and ordinary provisioning retain their current paths. The prepared
+increment does not establish actual final Pi or early broker control coverage.
+
+**Managed fixed-probe home lifetime (generated fixture):** the actual
+runtime now exercises existing-volume Provision (copy-up), Account, Home and
+Credential through their real finite create/start clients and independent
+mount receipts. The fixture starts from a fresh manifest, not synthetic
+success rows. All four probes carry the same Held home association through
+exact origin/volume checks and the actual create/start dispatch barriers;
+the saved row, Running journal record and live exclusive marker must match.
+The fixed-only scope still refuses final Pi. Cleanup requires actual
+client reap, original-ID removal, mount settlement and confirmed successful
+reconciliation before private-file cleanup and exact home completion. Tests
+retain the marker after deferred real clients, unknown create ID (even after
+empty observation), uncertain removal without replay, receipt loss and
+failed reconciliation. The fixed-consumer review found a missing last-barrier
+home check and a search refusal outside the cleanup transition. Both are
+corrected and the follow-up approved with no findings. Barrier fault tests
+disable the generated CLI's own marker assertion to verify that the actual
+Rust dispatcher refuses create/start. Full serial library suite: 608 pass,
+one ignored (1093.52s) before the final barrier/refusal corrections. Final
+13 runtime tests, six receipt tests, ten low-level fixed tests, the missing
+volume refusal, 143 focused integrations and all-target warning-denying
+Clippy pass after those corrections. The later guarded Pi increment below
+also preserves an independent automatic cleanup deadline for each fixed
+probe. Earlier manifest/control provisioning, active live-manifest repair and
+released-owner recovery remain separate requirements.
+
+**Managed guarded Pi home lifetime (generated fixture):** a separately
+selected test-only scope extends the same retained exclusive home association
+from runtime construction through the four actual fixed probes, the real
+local guard holder/rules clients and final Pi create and interactive attach.
+The fixture starts with an existing supported volume and preselected
+adapter, not synthetic successful probe rows. The exact home receipt, live
+marker, origin, guard debt and parent row are checked at the relevant
+reservation, publication and dispatch boundaries. Independent mount and
+home claims survive uncertainty. Cleanup settles the actual Pi report,
+original-ID removal and mount claim before holder EOF, guard removal and
+home completion. Only Complete exposes the terminal result.
+
+The reviews found gaps in guard/parent publication checks, reconciliation
+while home evidence was invalid, report-publication timing, bounded local
+guard drain and the independent fixed-probe cleanup deadline. These were
+corrected and the final follow-up approved the scoped increment. Generated
+fault cases verify refusal before guard create, attach and rules work,
+parent publication/link, Pi create/attach and removal dispatch. They also
+verify real local reaping with invalid association, retained terminal report,
+observed removal without replay, holder closure after mount settlement,
+sticky failure on home/guard loss and same-owner cleanup after exact receipt
+restoration. An expired startup-budget regression now confirms successful
+fixed-probe cleanup gets its own allowance. The final full serial library
+suite passed 611 tests with one ignored (1349.41s), including the expanded
+47-mode PTY aggregate; all-target warning-denying Clippy passed. Earlier
+focused regression covered 128 integrations. No real Docker was invoked.
+This does not qualify earlier host preparation, optional services, active
+manifest reopening, released-owner recovery or production launch admission.
+
+**Early broker preparation fence:** ordinary broker preparation now acquires
+the inactive transition gate before provisioning private state or discovering
+Docker (including the generated private Desktop config). The same gate moves
+from the prepared inputs to the actual managed adapter. Standalone state
+provision and selection wrappers are fenced too. Preparation preserves prior
+ordinary validation order; successful state creation followed by selection
+failure still retains the run evidence. Generated account fixtures verify
+that active policy and transition contention refuse before state creation,
+that the prepared inputs and retained pre-lease failure owner hold the gate,
+and that failed preparation and dropping a settled owner release it. The
+review found no blocking defect; its suggested actual-start failure test is
+now covered. Two focused tests, 79 ordinary integration tests and all-target
+warning-denying Clippy pass. No active producer or native Mac config claim.
+
+**Prepared broker control reservation (generated fixture):** a separate v4
+`broker-controls-v1` control-only record shares the account registry and
+streamed inventory with v2 mount and v3 App stage records. It reserves
+bounded original/resolved paths, including absent planned private state
+paths, before any use. Both writable bind admission orders conflict across
+engine selections; compatible local owners, read-only binds and unrelated
+workspaces remain possible. The retained owner can positively finish a
+never-used reservation, with terminal publication, intent deletion durability
+and receipt cleanup kept separate. Dropping it or losing a receipt does not
+permit mount recovery or ordinary sweep adoption. Generated tests cover both
+orders, canonical typed records, historical planned-path protection,
+contention and publication/deletion faults, and inconsistent live settlement
+evidence. The review found no blocking defect; its recommended negative
+settlement-evidence test is included. Five focused tests, the earlier 74
+trust tests and warning-denying Clippy pass. At this stage the primitive had
+no open, provisioning, selection, dispatch or production producer.
+
+**Actual broker state provisioning (generated fixture):** the existing
+`HostRunState` directory creation and synchronization path now has a
+restricted active fixture entry. It requires the retained broker-control
+reservation before the first private directory mutation. OPEN is durable
+before the operation is allowed; the owner checks the exact account and
+receipt, expected original controls and pinned directories for each step.
+Only the next reserved stable directory can be created or checked as already
+existing. A new directory may materialize only the next missing canonical
+prefix, with its own observed identity and unchanged ancestors. The owner
+holds an exact pending operation, admits one fresh run directory followed by
+its matching fresh manifest directory, and permits a new run name only after
+an actual run-name collision before successful creation. Manifest failure
+retains the new run and original evidence, without replay or settlement.
+After the actual provisioning and sync sequence completes, explicit
+provisioning-only settlement preserves every directory. The immutable original
+record remains outstanding until terminal publication and intent deletion.
+No-use settlement cannot follow OPEN; uncertain operation or publication
+outcomes remain outstanding. Review :24's operation-kind and deterministic
+collision findings were corrected; review :26 approved the scoped change.
+Eight broker-control tests, six state tests (three actual active fixture
+cases), 31 ordinary host integration tests and warning-denying Clippy pass.
+This exercises local directory provisioning, not discovery, client dispatch,
+or durable protection of moved newly materialized identities for a live
+consumer. Before admitting clients, the preparation must retain a second
+exact materialized control claim alongside the original historical one.
+
+**Early HostInputs state preparation (generated fixture):** a test-only
+entry uses the actual managed-Pi grant, captured process HOME and project
+validation, with a separate effective-account gate. A shared read-only
+candidate selection step preserves the first supplied Docker executable,
+socket and config names; ordinary discovery retains its original ordering.
+The shared broker state layout, selected names and resolved routes, config
+file names, dynamic process-HOME controls and installed executable are
+reserved before the real state provisioner runs. The owner keeps the original
+snapshot and planned controls, checks them before and after provisioning,
+and returns the same gate and owner on any failure after reservation. This
+fixture supports canonical paths, anchored absent suffixes and direct
+absolute aliases; uncovered alias chains refuse. The Desktop planner also
+keeps both plugin directory/file names and rejects nonregular plugin leaves.
+The actual fixture verifies conflicts in both orders, denied/forged inputs,
+changed selection before any state write, successful provisioning-only
+closure and retained ownership on uncertain OPEN. Review :27 identified a
+Desktop leaf planning gap; its generated RED/GREEN correction was approved
+by :28. Three focused host/selection tests, 78 trust tests, 70 ordinary host
+and selection integrations, 14 managed-home runtime tests, six home receipt
+tests, 12 local stage tests and warning-denying Clippy pass. The Desktop
+helper test is generated on Linux, not native Mac qualification. Actual
+protected discovery, generated config writes, exact materialized claim
+publication and runtime transfer remained open at this stage.
+
+**Protected read-only broker discovery (generated fixture):** the actual
+managed selection validator now returns a retained, sticky frozen-path and
+config-content proof in the preparation-only lane. Existing ordinary
+selection ordering and generated config handling are unchanged. The same
+OPEN control owner consumes an eligible discovery attempt before fallible
+checks, binds the actual selected named/resolved control set before
+validation, and refuses alternative closure or replay after any attempt.
+The coordinator's observed plan drift invalidates the proof too, not just
+changes observed by the lower-level verifier. Actual empty/default and
+explicit static config selection is covered, including aliases, invalid
+config contents, a changed earlier candidate, a mismatched state-only
+owner and original-route restoration. Discovery-only closure is explicit
+and retries only the same terminal durability operation. The fixture proves
+no selected client invocation. Review :29's three attempt/sticky/coverage
+findings each failed a focused regression before correction and were
+approved by :30. Full serial library before those corrections: 628 passed,
+one ignored (1215.75s, including the 47-mode PTY aggregate). Final focused
+host/proof/control/selection cases, 51 ordinary plus 56 additional CLI,
+runtime and probe integrations, 14 runtime-home tests and warning-denying
+Clippy pass. Generated Desktop config creation is still refused in this
+lane. At that stage there was no materialized companion or runnable adapter.
+
+**Materialized broker control pair (generated fixture):** after real
+read-only discovery, the same retained owner may publish a second immutable
+v4 control-only claim in the existing account registry. The original locked
+marker and historical missing-path routes remain unchanged. Under the active
+account transaction, the owner verifies its actual acknowledged current
+snapshots and pinned directories, adds the exact exclusive run and manifest
+identities, rechecks competing reservations, and publishes a distinct locked
+PREPARED companion. The pair protects both old names and actual materialized
+identities, including after a generated run or manifest directory is moved.
+No second registry, container receipt, Git pin or client authority is added.
+
+A projection attempt is one-shot. An uncertain publication without an exact
+retained companion cannot close or fall back to discovery-only settlement.
+A retained acknowledged pair can close only through the no-client preparation
+path: verify the exact pair and selection, settle the never-used companion,
+then the original OPEN owner. Retry each owner's known terminal/deletion
+barrier without republishing either claim. Maintenance-only receipt cleanup
+pending is reported separately from uncertain intent deletion. Run evidence
+is preserved. Review :31 found no implementation defect; its two coverage
+suggestions are now exercised: full independently calculated companion
+projection (all routes/identities/missing suffixes), both admission orders,
+released-pair refusal, both publication, terminal and marker sync barriers,
+missing receipt and aggregate receipt-cleanup outcomes. The combined host
+fixture, 78 trust tests, earlier 60 ordinary integrations, focused home and
+stage regression checks and warning-denying Clippy pass. The pair has no
+runtime dispatch authority or released-owner recovery.
+
+**Protected generated config operation (generated fixture):** the shared
+ordinary Desktop writer now distinguishes an exclusive newly created file
+by its retained handle from an existing file that was left untouched. The
+separate test-only protected discovery path authorizes exactly the planned
+private broker config directory and `config.json`, under the retained OPEN
+owner and selected control set. It acknowledges only the exact new file or
+unchanged prior identity, checks the exact bounded generated contents and
+private regular single-link file, syncs file and directory, and updates
+only the permitted materialization. A failed attempt retains the control
+claim and cannot be repeated or settled as provision-only. The final frozen
+selection and owner check the config again; the materialized companion
+carries the acknowledged generated file identity. The original claim is
+unchanged. Ordinary discovery keeps its existing renderer and selection
+behavior. Review :32 identified one redundant unbounded content read in
+protected discovery; the protected path now uses only bounded content
+checks, and requires an empty default directory when no entry is generated.
+Review :33 approved the correction. Linux fixture coverage includes actual
+exclusive creation, existing-file preservation, mismatched bytes, repeated
+operation refusal, exact projection and explicit paired closure. Four
+selection tests, the combined host fixture, 51 ordinary integrations,
+78 trust tests, six state tests and warning-denying Clippy pass. The native
+macOS generated-discovery fixture is present but not executed here. No
+client dispatch, runtime handoff or activation is authorized by this work.
+
+**Actual managed adapter custody (generated, no client):** the successful
+paired preparation now consumes its original gate, frozen selection, exact
+state and both control claims into the existing actual `ManagedDocker`.
+The ordinary inactive constructor and this test-only transfer share only
+non-spawning initialization and field assembly. There is no refreeze or
+second gate. Fallible initialization and exact validation precede the move;
+a refusal returns the whole original preparation for explicit handling.
+The sealed preparation-only handle exposes only immutable selection/state
+observations and explicit paired closure, not a raw adapter, query, runtime
+or dispatch API. Initial closure rechecks the captured plan and original
+proof; observed drift stays invalid. Closing retries use the retained pair's
+existing terminal/deletion protocol. Review :35 approved this slice.
+Eleven generated subprocess modes exercise default and explicit static
+config, invalid limits, incomplete discovery, missing receipt, terminal,
+deletion and receipt sync outcomes, config and plan drift, and released
+owner retention. The test checks both exact live lock owners, unchanged
+marker bytes and receipts, continuous gate ownership, preserved run/manifest
+evidence and no selected-client invocation. The final fixture, 26 focused
+regressions, 102 integration tests and warning-denying Clippy pass. No
+runtime begin, manifest, credential or managed-home acquisition has been
+introduced. The next boundary needs a separate durable client-use barrier
+for the exact pair before any actual client can be admitted.
+
+**Paired client-use barrier (sealed generated fixture, no dispatch):**
+the same preparation-only owner can now consume one barrier attempt for
+the fixed-probe fixture scope. It verifies the captured plan, frozen proof,
+exact pair and acknowledged run, then monotonically replaces the original
+OPEN receipt with one bounded record linking both exact claims, run ID and
+fixed fixture scope. The companion remains the immutable nested projection,
+not independent dispatch authority. Both the pair and selection must still
+verify before the barrier is acknowledged. Attempted or uncertain publication
+cannot be repeated or closed as ordinary preparation. The still-sealed owner
+has a separate positive no-dispatch closure: recognize only the exact old or
+new receipt allowed by the retained publication state, sync it, verify the
+pair, settle the never-used companion first and then the original. Existing
+known terminal/deletion retries and receipt-maintenance outcomes are reused.
+No client or runtime API is exposed, including after barrier acknowledgement;
+no released-owner recovery interprets the record as fresh authority. Review
+:36 found no blocking defect and one coverage gap, now exercised for the
+original-side terminal, deletion and receipt sync failures. A separate
+lower-level test checks final-validation refusal after publication. The final
+23-mode custody fixture and nine local-control tests pass, including
+prepublication and postrename failures, missing receipt repair, sticky
+plan drift, both halves of settlement and released-owner retention. Earlier
+78 trust, four selection, 14 runtime-home and 71 integration tests and final
+warning-denying Clippy also pass. Actual fixed-runtime handoff and live
+consumer closure remain separate work; native macOS and real Docker remain
+unqualified here.
+
+**Retained project binding (generated-only):** before reserving controls,
+protected preparation now retains the actual validated workspace directory
+with a pinned identity, effective host identity, project name and ordinary
+project-derived volume. The exact binding moves with the same custody into
+the sealed managed adapter. The narrowly defined fixed fixture project
+eligibility (volume sessions, empty toolchains and no other options) is not
+client or runtime admission. Other validated projects can complete no-client
+preparation but cannot arm this fixed fixture scope. The captured workspace
+and plan are rechecked before state work, discovery, transfer, barrier and
+initial closure. Review :38 found that observed early drift could be lost
+before the frozen proof existed; an irreversible retained plan flag now
+prevents renewed discovery, while exact provision-only closure remains
+available. Review :39 approved the correction after RED/GREEN coverage of
+actual provisioned pre-discovery drift and restoration. The final 26-mode
+custody fixture, full host preparation fixture, nine controls, two prior
+inactive-gate tests and warning-denying Clippy pass. At that stage no generated
+executable provenance or runtime entry had been qualified.
+
+**Sealed fixed-runtime entry preparation (generated-only):** a private
+fixture generator owns one literal finite info-only client, its exact
+read-only executable handle and local socket listener. Its proof matches the
+actual frozen executable/socket identities and bounded exact client bytes;
+it does not rely on an environment switch or arbitrary supplied command.
+The actual `BrokerRuntime` entry preparation consumes one eligible attempt
+from acknowledged linked custody, checks the retained project, original
+frozen plan and exact pair, fixture provenance, offline endpoint,
+cancellation and fresh run/manifest directories. It derives the setup from
+the actual retained state and project, with the fixed fixture image and no
+Pi command, optional services or host ports. Success owns this immutable
+setup, sealed adapter, fixture and listener; refusal returns the original
+sealed owner and fixture and closes the listener. No replay after a consumed
+attempt, including after restoration. Both remain non-dispatchable, with only
+explicit positive no-dispatch settlement; no manifest, credential, home
+association or runtime has been created here. Review :40 found no blocking
+defect; its provenance coverage suggestion is now exercised with same-path
+content changes and same-bytes replacement identity, as well as distinct
+fixtures and listener closure. Final 32-mode custody and independent
+fixture tests, 79 trust, 14 runtime-home, 60 ordinary integration tests
+and warning-denying Clippy pass. Actual finite client ownership, live pair
+checks and runtime construction/teardown remain the next distinct boundary.
+
+**Remaining activation requirements:** qualify real App builder, plugin and
+descendant/daemon context consumption and closure tied to the exact attempt;
+local CLI reap alone is insufficient. Cover browser/profile, search,
+image/versions/migration and early broker preparation, including all
+home-consumer associations. Complete the active plain launcher preparation, including
 associated helpers and its early/late control lifetime. Capture actual host control paths
 before earlier discovery/provisioning and protect them through later cleanup,
 not just the final container's lifetime; retain original executable naming

@@ -6,6 +6,9 @@
 //! evidence. Callers must retain credentials and home-use debt while unsettled.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[cfg(test)]
+pub(crate) mod managed_home;
+
 use super::journal::{Admission, Journal, JournalError, MAX_RECORDS, Record, State};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -770,6 +773,13 @@ impl ResourceManifest {
     /// Snapshots are bounded, single-link 0600 files; publication syncs the file
     /// before rename and then the directory. Reopen restores both barriers.
     pub fn open(directory: &Path, run_id: &str) -> Result<Self, ResourceError> {
+        Self::open_mode(directory, run_id, false)
+    }
+    pub(crate) fn open_mode(
+        directory: &Path,
+        run_id: &str,
+        fresh_only: bool,
+    ) -> Result<Self, ResourceError> {
         // An existing resource snapshot must already have its original
         // journal. An empty journal does not prove no pre-parent guard debt.
         let allow_initialize = match fs::symlink_metadata(directory.join("resources.json")) {
@@ -777,7 +787,15 @@ impl ResourceManifest {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(error.into()),
         };
-        let journal = Journal::open_with_initialization(directory, run_id, allow_initialize)?;
+        #[cfg(test)]
+        let allow_initialize = allow_initialize
+            && match fs::symlink_metadata(directory.join(managed_home::NAME)) {
+                Ok(_) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(error.into()),
+            };
+        let journal =
+            Journal::open_with_initialization(directory, run_id, allow_initialize, fresh_only)?;
         let directory = fs::canonicalize(directory)?;
         let directory_file = OpenOptions::new()
             .read(true)

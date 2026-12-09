@@ -1,8 +1,12 @@
 # ADR 0011: Trust independent host Docker clients not to bypass worktree admission
 
 - Date: 2026-12-07
-- Status: Accepted for independent Docker clients; the blanket Git mount exclusion is superseded for explicitly approved repositories by [ADR 0012](0012-repository-wide-shared-git-approval.md).
+- Status: Accepted for independent Docker clients; the blanket Git mount exclusion is superseded for explicitly approved repositories by [ADR 0012](0012-repository-wide-shared-git-approval.md), and account-wide mount enforcement for the stable-path worktree workflow is superseded by [ADR 0018](0018-stable-path-worktree-contract.md).
 - Extends: [ADR 0008](0008-keep-the-existing-primary-checkout.md)
+
+The original decision below is preserved. ADR 0018 makes stable paths and the
+absence of additional overlapping writable mounts an operator-maintained
+condition for the simplified worktree workflow.
 
 ## Context
 

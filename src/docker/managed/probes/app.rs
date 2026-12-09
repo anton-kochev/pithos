@@ -378,6 +378,8 @@ impl ManagedDocker {
             Some(&expected_network),
             self.project_ports(),
             &controls,
+            #[cfg(test)]
+            None,
         )?;
         if let ProbeKind::App {
             holder: slot,

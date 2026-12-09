@@ -9,7 +9,7 @@ use crate::worktree_trust::{
 
 #[derive(Clone, Copy)]
 pub(super) enum ClaimedCreateInput<'a> {
-    Fixed,
+    Fixed(#[cfg(test)] Option<&'a ManagedHome>),
     Browser(&'a Path),
     Postgres(&'a postgres::PostgresEnv),
     App,
@@ -56,6 +56,7 @@ impl ManagedDocker {
         mut r: Resource,
         mut args: Vec<String>,
         program: Vec<String>,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(), ProbeError> {
         if self.pi_mount_use.is_some()
             || self.app_mount_use.is_some()
@@ -76,6 +77,10 @@ impl ManagedDocker {
             return Err(PreflightError::Changed.into());
         }
         let mut budget = CleanupBudget::new();
+        #[cfg(test)]
+        {
+            budget.home = home;
+        }
         let before = self.fixed_volume(volume.as_ref(), &mut budget)?;
         let binds = mounts.host_binds().cloned().collect::<Vec<_>>();
         let mut controls = vec![
@@ -93,6 +98,10 @@ impl ManagedDocker {
         controls.extend(binds.iter().map(|b| b.source.clone()));
         let txn = AdmissionTxn::open_active(&self.transition)
             .map_err(|_| PreflightError::WorktreeAdmission)?;
+        #[cfg(test)]
+        if let Some(home) = home {
+            home.verify_before_consumer(resources, &self.transition, &origin)?;
+        }
         txn.recover_released_prepared()
             .map_err(|_| PreflightError::WorktreeAdmission)?;
         let reserved = txn
@@ -110,6 +119,10 @@ impl ManagedDocker {
         #[cfg(test)]
         tests::before_intent();
         self.check_work()?;
+        #[cfg(test)]
+        if let Some(home) = home {
+            home.verify_before_consumer(resources, &self.transition, &origin)?;
+        }
         resources.begin(r.clone())?;
         let pending = self.create_fixed_probe(
             resources,
@@ -121,7 +134,10 @@ impl ManagedDocker {
             volume.as_ref(),
             &before,
             &mut budget,
-            ClaimedCreateInput::Fixed,
+            ClaimedCreateInput::Fixed(
+                #[cfg(test)]
+                home,
+            ),
         )?;
         let id = r.observed_id.clone().ok_or(ProbeError::Indeterminate)?;
         if !pending.matches_created_id(&id)
@@ -135,6 +151,7 @@ impl ManagedDocker {
         pending
             .verify_sources()
             .map_err(|_| PreflightError::WorktreeAdmission)?;
+        budget.verify_association(resources, &self.transition)?;
         r.local_reaped = false;
         if let Err(error) = resources.update(r.clone()) {
             r.local_reaped = true;
@@ -151,11 +168,21 @@ impl ManagedDocker {
             pending
                 .verify_sources()
                 .map_err(|_| PreflightError::WorktreeAdmission)?;
+            #[cfg(test)]
+            if let Some(home) = home {
+                home.verify_fixed_dispatch(resources, &self.transition, &origin, &r)?;
+            }
             Ok(())
         })();
         if let Err(error) = final_check {
             r.local_reaped = true;
-            self.persist_pi_startup(resources, r, None)?;
+            self.persist_pi_startup_associated(
+                resources,
+                r,
+                None,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(error);
         }
         let mut command = self.command(&["start".into(), "-a".into(), id]);
@@ -168,7 +195,13 @@ impl ManagedDocker {
             return Err(ProbeError::Indeterminate);
         }
         r.local_reaped = true;
-        self.persist_pi_startup(resources, r.clone(), None)?;
+        self.persist_pi_startup_associated(
+            resources,
+            r.clone(),
+            None,
+            #[cfg(test)]
+            home,
+        )?;
         // Release the live creation handle before cleanup reopens the exact
         // claim. A reopened handle can settle, never dispatch start.
         drop(pending);
@@ -185,7 +218,17 @@ impl ManagedDocker {
                 && !report.signal_error
                 && !report.wait_error
         });
-        let exit = self.cleanup_resource(resources, &mut r, &mut CleanupBudget::new())?;
+        #[cfg(test)]
+        tests::before_fixed_automatic_cleanup(&mut budget);
+        // Finite create/start execution has its own deadlines. Reconciliation
+        // receives a fresh cleanup allowance and the same retained home owner.
+        let mut cleanup = CleanupBudget::new();
+        #[cfg(test)]
+        {
+            cleanup.home = home;
+        }
+        let exit = self.cleanup_resource(resources, &mut r, &mut cleanup)?;
+        cleanup.verify_association(resources, &self.transition)?;
         let success = normal_success && exit == Some(0);
         resources.finish(
             &r.request_id,
@@ -246,7 +289,7 @@ impl ManagedDocker {
                     | ProbeKind::Home { .. }
                     | ProbeKind::Provision { .. }
                     | ProbeKind::Credential { .. },
-                ClaimedCreateInput::Fixed
+                ClaimedCreateInput::Fixed(..)
             ) | (
                 ProbeKind::Browser {
                     guard_claim: Some(_),
@@ -272,8 +315,26 @@ impl ManagedDocker {
         {
             return Err(ProbeError::Admission);
         }
+        #[cfg(test)]
+        let home = match input {
+            ClaimedCreateInput::Fixed(home) => home,
+            _ => None,
+        };
+        #[cfg(test)]
+        if let Some(home) = home {
+            if let Err(error) = home.verify_fixed_dispatch(resources, &self.transition, origin, r) {
+                self.finish_fixed_no_spawn_associated(resources, r, reserved, Some(home))?;
+                return Err(error.into());
+            }
+        }
         if reserved.begin_create().is_err() {
-            self.finish_fixed_no_spawn(resources, r, reserved)?;
+            self.finish_fixed_no_spawn_associated(
+                resources,
+                r,
+                reserved,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(PreflightError::WorktreeAdmission.into());
         }
         let mut command = self.command(args);
@@ -295,7 +356,7 @@ impl ManagedDocker {
             }
             self.verify_active_pi_guard(resources, r)?;
             match input {
-                ClaimedCreateInput::Fixed => {}
+                ClaimedCreateInput::Fixed(..) => {}
                 ClaimedCreateInput::Browser(profile) => browser::check_browser_profile(profile)?,
                 ClaimedCreateInput::Postgres(env) => {
                     self.confirm_postgres_image(
@@ -315,10 +376,20 @@ impl ManagedDocker {
             reserved
                 .verify_sources()
                 .map_err(|_| PreflightError::WorktreeAdmission)?;
+            #[cfg(test)]
+            if let ClaimedCreateInput::Fixed(Some(home)) = input {
+                home.verify_fixed_dispatch(resources, &self.transition, origin, r)?;
+            }
             Ok(())
         })();
         if let Err(error) = final_check {
-            self.finish_fixed_no_spawn(resources, r, reserved)?;
+            self.finish_fixed_no_spawn_associated(
+                resources,
+                r,
+                reserved,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(error);
         }
         let report = self.execute_claimed_client(&mut command);
@@ -336,7 +407,13 @@ impl ManagedDocker {
                 | crate::lifecycle::Error::Spawn(_)
                 | crate::lifecycle::Error::InvalidLimits)
         ) {
-            self.finish_fixed_no_spawn(resources, r, reserved)?;
+            self.finish_fixed_no_spawn_associated(
+                resources,
+                r,
+                reserved,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(ProbeError::Failed);
         }
         if !closed_probe_client(&report) {
@@ -345,7 +422,13 @@ impl ManagedDocker {
         r.local_reaped = true;
         let id = report.as_ref().ok().and_then(confirmed_create_id);
         let Some(id) = id else {
-            self.persist_pi_startup(resources, r.clone(), None)?;
+            self.persist_pi_startup_associated(
+                resources,
+                r.clone(),
+                None,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(ProbeError::Indeterminate);
         };
         let mut budget = CleanupBudget::new();
@@ -358,6 +441,17 @@ impl ManagedDocker {
             return Err(PreflightError::Changed.into());
         }
         r.observed_id = Some(id.clone());
+        #[cfg(test)]
+        if let Some(home) = home {
+            if let Err(error) = home.verify_binding(resources, &self.transition) {
+                self.pi_startup_evidence = Some(PiStartupEvidence::new(
+                    resources,
+                    r.clone(),
+                    Some(reserved.retain_for_cleanup()),
+                ));
+                return Err(error.into());
+            }
+        }
         if reserved.record_created(&id).is_err() {
             self.pi_startup_evidence = Some(PiStartupEvidence::new(
                 resources,
@@ -366,7 +460,13 @@ impl ManagedDocker {
             ));
             return Err(ProbeError::Indeterminate);
         }
-        self.persist_pi_startup(resources, r.clone(), None)?;
+        self.persist_pi_startup_associated(
+            resources,
+            r.clone(),
+            None,
+            #[cfg(test)]
+            home,
+        )?;
         let inspection = match &input {
             ClaimedCreateInput::Browser(_) => self.inspect_browser_resource(r, &id, &mut budget)?.0,
             ClaimedCreateInput::Postgres(env) => {
@@ -375,7 +475,7 @@ impl ManagedDocker {
                 inspection
             }
             ClaimedCreateInput::App => self.inspect_app_resource(r, &id, &mut budget)?.0,
-            ClaimedCreateInput::Fixed => self.inspect_standard_resource(r, &id, &mut budget)?.0,
+            ClaimedCreateInput::Fixed(..) => self.inspect_standard_resource(r, &id, &mut budget)?.0,
         };
         if inspection["state"]["Status"] != "created" {
             return Err(ProbeError::Indeterminate);
@@ -391,6 +491,10 @@ impl ManagedDocker {
             )
             .map_err(|_| ProbeError::Indeterminate)?;
         self.verify_active_pi_guard(resources, r)?;
+        #[cfg(test)]
+        if let Some(home) = home {
+            home.verify_binding(resources, &self.transition)?;
+        }
         reserved
             .complete_creation(&configured, &effective)
             .map_err(|_| ProbeError::Indeterminate)
@@ -402,12 +506,39 @@ impl ManagedDocker {
         r: &mut Resource,
         reserved: ReservedOrdinary,
     ) -> Result<(), ProbeError> {
+        self.finish_fixed_no_spawn_associated(
+            resources,
+            r,
+            reserved,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn finish_fixed_no_spawn_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        r: &mut Resource,
+        reserved: ReservedOrdinary,
+        #[cfg(test)] home: Option<&ManagedHome>,
+    ) -> Result<(), ProbeError> {
         r.not_spawned = true;
         r.local_reaped = true;
         r.removed = true;
-        self.persist_pi_startup(resources, r.clone(), None)?;
+        self.persist_pi_startup_associated(
+            resources,
+            r.clone(),
+            None,
+            #[cfg(test)]
+            home,
+        )?;
         drop(reserved);
-        self.settle_pi_mount_claim(resources, r, &mut CleanupBudget::new())
+        let mut budget = CleanupBudget::new();
+        #[cfg(test)]
+        {
+            budget.home = home;
+        }
+        self.settle_pi_mount_claim(resources, r, &mut budget)
     }
 
     pub(super) fn cleanup_claimed_container(
@@ -445,6 +576,7 @@ impl ManagedDocker {
                 self.stop_claimed_service(resources, r, &origin, &id, budget)?;
             }
             let observed_exit = self.inspect_closed_claim(r, &id, budget)?;
+            budget.verify_association(resources, &self.transition)?;
             if self.claimed_removal.is_none() {
                 self.claimed_removal = Some(ClaimedRemoval::new(resources, r));
             }
@@ -461,6 +593,7 @@ impl ManagedDocker {
             #[cfg(test)]
             tests::before_claimed_removal_dispatch(budget);
             let mut command = self.prepare_control_command(&["container", "rm", &id], budget)?;
+            budget.verify_association(resources, &self.transition)?;
             self.claimed_removal = None;
             let removal = self.execute_prepared_control(&mut command);
             if self.has_child() || !self.id_absent(&id, budget)? {
@@ -470,6 +603,7 @@ impl ManagedDocker {
                 exit = observed_exit;
             }
         }
+        budget.verify_association(resources, &self.transition)?;
         if self
             .claimed_removal
             .as_ref()

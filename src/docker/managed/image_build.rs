@@ -1,5 +1,12 @@
 //! Guarded host-owned build; never a launch token or daemon-side cancellation claim.
 mod app_snapshot;
+#[cfg(test)]
+mod fixture_client;
+#[cfg(test)]
+pub(super) use fixture_client::{
+    FixtureBuildFlight, after_fixture_client_barrier, fail_fixture_client_setup,
+    settle_fixture_app_build, start_fixture_app_build,
+};
 
 use super::{BuildStep, ImmutableImageId, ManagedDocker, PreflightError, image_cache};
 use crate::{
@@ -10,7 +17,7 @@ use crate::{
 use saphyr::YamlOwned;
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -109,6 +116,8 @@ pub(super) fn ensure(
     staging_root: &Path,
     client: crate::browser::BrowserClientLayer,
 ) -> Result<ImmutableImageId, PreflightError> {
+    #[cfg(test)]
+    check_fixture_build_lane(docker)?;
     // Validate input, identity, and staging before ANY Docker query or filesystem write.
     let parsed = crate::config::load(pithos).map_err(|_| PreflightError::InvalidInput)?;
     if &parsed != yaml {
@@ -179,6 +188,8 @@ pub(super) fn ensure_browser(
     workspace: &Path,
     staging_root: &Path,
 ) -> Result<ImmutableImageId, PreflightError> {
+    #[cfg(test)]
+    check_fixture_build_lane(docker)?;
     if HostIdentity::effective().ok() != Some(identity) {
         return Err(PreflightError::InvalidInput);
     }
@@ -315,6 +326,8 @@ pub(super) fn ensure_postgres(
     workspace: &Path,
     staging_root: &Path,
 ) -> Result<super::PostgresImage, PreflightError> {
+    #[cfg(test)]
+    check_fixture_build_lane(docker)?;
     let exact = version.split('.').count() == 2
         && version.split('.').all(|part| {
             !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit())
@@ -385,16 +398,9 @@ pub(super) fn build_app(
     if docker.transition.state() == crate::worktree_trust::transition::PolicyState::Active {
         return Err(PreflightError::WorktreeAdmission);
     }
-    if !crate::broker::app::valid_app_name(inputs.app)
-        || inputs.run_id.is_empty()
-        || inputs.run_id.len() > 64
-        || !inputs
-            .run_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(PreflightError::InvalidInput);
-    }
+    #[cfg(test)]
+    check_fixture_build_lane(docker)?;
+    validate_app_request(&inputs)?;
     let root = private_root(staging_root, inputs.workspace)?;
     if docker.work_shutdown.is_requested() {
         return Err(PreflightError::Unavailable);
@@ -402,6 +408,30 @@ pub(super) fn build_app(
     if docker.has_child() {
         return Err(PreflightError::ChildPending);
     }
+    let (labels, tag) = app_build_identity(&inputs);
+    let stage = Stage::new(root)?;
+    let dockerfile = app_snapshot::stage(
+        &inputs,
+        stage.dir.path(),
+        &stage.context,
+        &docker.work_shutdown,
+    )?;
+    // The iid is CLI output, not build input. In particular, a project may
+    // already have an image.iid file in its context.
+    let iid = stage.dir.path().join("image.iid");
+    run_build(
+        docker,
+        stage,
+        &dockerfile,
+        &iid,
+        &labels,
+        &tag,
+        |_| Ok(()),
+        |docker, built| image_cache::verify_app(docker, built, inputs.run_id, inputs.app),
+    )
+}
+
+fn app_build_identity(inputs: &AppBuild<'_>) -> ([String; 2], String) {
     use sha2::Digest as _;
     let mut hash = sha2::Sha256::new();
     for part in [inputs.run_id, inputs.app] {
@@ -416,21 +446,231 @@ pub(super) fn build_app(
         format!("{APP_RUN_LABEL}={}", inputs.run_id),
         format!("{APP_LOGICAL_LABEL}={}", inputs.app),
     ];
-    let stage = Stage::new(root)?;
-    let dockerfile = app_snapshot::stage(&inputs, &stage, &docker.work_shutdown)?;
-    // The iid is CLI output, not build input. In particular, a project may
-    // already have an image.iid file in its context.
-    let iid = stage.dir.path().join("image.iid");
-    run_build(
-        docker,
-        stage,
-        &dockerfile,
-        &iid,
-        &labels,
-        &format!("pithos-broker-app:{suffix}"),
-        |_| Ok(()),
-        |docker, built| image_cache::verify_app(docker, built, inputs.run_id, inputs.app),
-    )
+    (labels, format!("pithos-broker-app:{suffix}"))
+}
+
+fn validate_app_request(inputs: &AppBuild<'_>) -> Result<(), PreflightError> {
+    if !crate::broker::app::valid_app_name(inputs.app)
+        || inputs.run_id.is_empty()
+        || inputs.run_id.len() > 64
+        || !inputs
+            .run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(PreflightError::InvalidInput);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_STAGE_RESERVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static AFTER_STAGE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn before_fixture_stage_copy(hook: impl FnOnce() + 'static) {
+    AFTER_STAGE_RESERVATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn after_fixture_stage_copy(hook: impl FnOnce() + 'static) {
+    AFTER_STAGE_COPY.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[allow(dead_code)]
+pub(super) struct ActiveStageFailure {
+    pub(super) error: PreflightError,
+    pub(super) retained: Option<Box<crate::worktree_trust::admission::LocalStageOwner>>,
+}
+impl From<PreflightError> for ActiveStageFailure {
+    fn from(error: PreflightError) -> Self {
+        Self {
+            error,
+            retained: None,
+        }
+    }
+}
+impl std::fmt::Debug for ActiveStageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveStageFailure")
+            .field("error", &self.error)
+            .field("retained", &self.retained.is_some())
+            .finish()
+    }
+}
+
+/// Qualify the snapshot and its local controls independently of any builder.
+/// Deliberately not used by build_app until the client and builder lifetimes
+/// also have an owner. A successful snapshot grants no dispatch authority.
+#[allow(dead_code)]
+pub(super) fn stage_active_app_only(
+    docker: &mut ManagedDocker,
+    inputs: AppBuild<'_>,
+    staging_root: &Path,
+) -> Result<crate::worktree_trust::admission::LocalStageOwner, ActiveStageFailure> {
+    stage_active_app(docker, inputs, staging_root).map(|(owner, _)| owner)
+}
+
+fn stage_active_app(
+    docker: &mut ManagedDocker,
+    inputs: AppBuild<'_>,
+    staging_root: &Path,
+) -> Result<(crate::worktree_trust::admission::LocalStageOwner, PathBuf), ActiveStageFailure> {
+    use crate::worktree_trust::admission::{AdmissionTxn, SettlementOutcome};
+    #[cfg(test)]
+    check_fixture_build_lane(docker)?;
+    let admission_error = |_| PreflightError::WorktreeAdmission;
+    validate_app_request(&inputs)?;
+    let root = private_root(staging_root, inputs.workspace)?;
+    if docker.work_shutdown.is_requested() {
+        return Err(PreflightError::Unavailable.into());
+    }
+    if docker.has_child() {
+        return Err(PreflightError::ChildPending.into());
+    }
+    // Use offline frozen names, not a preliminary Docker query. Protect the
+    // actual stage location and selected controls before reading the frozen
+    // configuration or creating any stage files.
+    let controls = active_stage_controls(docker)?;
+    let mut owner = AdmissionTxn::open_active(&docker.transition)
+        .map_err(admission_error)?
+        .reserve_local_app_stage(root, &controls)
+        .map_err(admission_error)?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_STAGE_RESERVATION.take() {
+        hook();
+    }
+    let staged = (|| {
+        if docker.work_shutdown.is_requested() {
+            return Err(PreflightError::Unavailable);
+        }
+        owner.verify_reserved().map_err(admission_error)?;
+        docker.check_selection()?;
+        private_root(root, inputs.workspace)?;
+        let path = owner
+            .create_stage_dir()
+            .map_err(admission_error)?
+            .to_owned();
+        let context = path.join("context");
+        let config = path.join("config");
+        for directory in [&context, &path.join("buildx"), &config] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(directory)
+                .map_err(|_| PreflightError::Unavailable)?;
+        }
+        owner.verify_stage().map_err(admission_error)?;
+        let recipe = app_snapshot::stage(&inputs, &path, &context, &docker.work_shutdown)?;
+        copy_active_stage_config(docker, &config)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_STAGE_COPY.take() {
+            hook();
+        }
+        docker.check_selection()?;
+        owner.verify_stage().map_err(admission_error)?;
+        if docker.work_shutdown.is_requested() {
+            return Err(PreflightError::Unavailable);
+        }
+        Ok(recipe)
+    })();
+    match staged {
+        Ok(recipe) => Ok((owner, recipe)),
+        Err(error) => {
+            // This owner never dispatched a client. Explicitly close its one
+            // local stage, or retain the durable debt on any uncertain cleanup.
+            match owner.finish_staging() {
+                Ok(SettlementOutcome::Settled) => Err(error.into()),
+                Ok(SettlementOutcome::ReceiptCleanupPending) => {
+                    Err(PreflightError::WorktreeAdmission.into())
+                }
+                // Registry contention or a durability failure can clear later.
+                // Preserve this exact owner's positive local evidence rather than
+                // forcing recovery to infer a closure it cannot prove.
+                Err(_) => Err(ActiveStageFailure {
+                    error: PreflightError::WorktreeAdmission,
+                    retained: Some(Box::new(owner)),
+                }),
+            }
+        }
+    }
+}
+
+// Even after local handles settle, the fixture owns the shared build
+// supervisor's lane until its exact stage settlement is acknowledged.
+#[cfg(test)]
+fn check_fixture_build_lane(docker: &ManagedDocker) -> Result<(), PreflightError> {
+    if docker.fixture_build.is_some() {
+        return Err(PreflightError::ChildPending);
+    }
+    Ok(())
+}
+
+fn active_stage_controls(docker: &ManagedDocker) -> Result<Vec<PathBuf>, PreflightError> {
+    let invalid = |_| PreflightError::WorktreeAdmission;
+    let mut controls = crate::web_search::dynamic_control_paths().map_err(invalid)?;
+    for path in [&docker.executable, &docker.socket, &docker.config] {
+        controls.extend([path.supplied.clone(), path.resolved.clone()]);
+    }
+    controls.extend([
+        docker.config.supplied.join("config.json"),
+        docker.config.resolved.join("config.json"),
+        std::env::current_exe().map_err(invalid)?,
+    ]);
+    // check_selection may validate Desktop's buildx location. Protect the
+    // offline naming route (including an absent plugin) before that lookup.
+    if cfg!(target_os = "macos") {
+        let dir = docker
+            .executable
+            .resolved
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(PreflightError::InvalidSelection)?
+            .join("cli-plugins");
+        controls.extend([dir.join("docker-buildx"), dir]);
+    }
+    controls.sort();
+    controls.dedup();
+    Ok(controls)
+}
+
+fn copy_active_stage_config(
+    docker: &ManagedDocker,
+    destination: &Path,
+) -> Result<(), PreflightError> {
+    use sha2::Digest as _;
+    let Some(frozen) = &docker.config_file else {
+        return Ok(());
+    };
+    let invalid = |_| PreflightError::InvalidSelection;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(docker.config.resolved.join("config.json"))
+        .map_err(invalid)?;
+    if !super::same_metadata(&frozen.metadata, &file.metadata().map_err(invalid)?) {
+        return Err(PreflightError::Changed);
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(invalid)?;
+    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    if bytes.len() > 65536
+        || digest != frozen.digest
+        || !super::same_metadata(&frozen.metadata, &file.metadata().map_err(invalid)?)
+    {
+        return Err(PreflightError::Changed);
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination.join("config.json"))
+        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(|_| PreflightError::Unavailable)
 }
 
 /// A private 0700 stage. Only `context` is uploaded; buildx keeps its state
@@ -439,7 +679,6 @@ pub(super) fn build_app(
 struct Stage {
     dir: tempfile::TempDir,
     context: PathBuf,
-    buildx: PathBuf,
     config: PathBuf,
 }
 impl Stage {
@@ -469,7 +708,6 @@ impl Stage {
         Ok(Self {
             dir,
             context,
-            buildx,
             config,
         })
     }
@@ -489,6 +727,8 @@ fn run_build(
     before: impl FnOnce(&mut ManagedDocker) -> Result<(), PreflightError>,
     verify: impl FnOnce(&mut ManagedDocker, &ImmutableImageId) -> Result<(), PreflightError>,
 ) -> Result<ImmutableImageId, PreflightError> {
+    #[cfg(test)]
+    check_fixture_build_lane(docker)?;
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -508,36 +748,7 @@ fn run_build(
         Err(_) => return Err(PreflightError::Unavailable),
     }
     docker.check_selection()?;
-    let mut command = Command::new(&docker.executable.resolved);
-    command
-        .env_clear()
-        .env("BUILDX_CONFIG", &stage.buildx)
-        // Plain image, no provenance/SBOM manifests, no CLI telemetry.
-        .env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1")
-        .env("DOCKER_CLI_TELEMETRY_OPTOUT", "1")
-        .current_dir(&stage.config)
-        .arg("--host")
-        .arg(&docker.endpoint)
-        .arg("--config")
-        .arg(&stage.config)
-        // Builder-neutral flags only: without buildx, Docker falls back to the
-        // legacy builder, which rejects BuildKit-only flags.
-        .arg("build")
-        // Quiet keeps a failure's step summary small enough to be captured.
-        .arg("-q")
-        .arg("--pull=false")
-        .arg("-f")
-        .arg(dockerfile);
-    for label in labels {
-        command.arg("--label").arg(label);
-    }
-    command
-        // The containerd image store drops unnamed build results.
-        .arg("--tag")
-        .arg(tag)
-        .arg("--iidfile")
-        .arg(iid)
-        .arg(&stage.context);
+    let mut command = build_command(docker, stage.dir.path(), dockerfile, iid, labels, tag);
     docker.build_stage = Some(stage.dir);
     let report = docker.build_supervisor.execute(&mut command);
     let result = (|| {
@@ -564,6 +775,48 @@ fn run_build(
         docker.build_stage = None;
     }
     result
+}
+
+fn build_command(
+    docker: &ManagedDocker,
+    stage: &Path,
+    dockerfile: &Path,
+    iid: &Path,
+    labels: &[String],
+    tag: &str,
+) -> Command {
+    let config = stage.join("config");
+    let mut command = Command::new(&docker.executable.resolved);
+    command
+        .env_clear()
+        .env("BUILDX_CONFIG", stage.join("buildx"))
+        // Plain image, no provenance/SBOM manifests, no CLI telemetry.
+        .env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1")
+        .env("DOCKER_CLI_TELEMETRY_OPTOUT", "1")
+        .current_dir(&config)
+        .arg("--host")
+        .arg(&docker.endpoint)
+        .arg("--config")
+        .arg(&config)
+        // Builder-neutral flags only: without buildx, Docker falls back to the
+        // legacy builder, which rejects BuildKit-only flags.
+        .arg("build")
+        // Quiet keeps a failure's step summary small enough to be captured.
+        .arg("-q")
+        .arg("--pull=false")
+        .arg("-f")
+        .arg(dockerfile);
+    for label in labels {
+        command.arg("--label").arg(label);
+    }
+    command
+        // The containerd image store drops unnamed build results.
+        .arg("--tag")
+        .arg(tag)
+        .arg("--iidfile")
+        .arg(iid)
+        .arg(stage.join("context"));
+    command
 }
 
 /// The kind of Dockerfile step a failed build stopped at. Reads only the

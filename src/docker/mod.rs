@@ -40,10 +40,16 @@ pub use managed::{
     ReadOnlyPreflight, VolumeName,
 };
 pub mod workspace;
+#[cfg(test)]
+pub(crate) use managed::{
+    FrozenHostSelection, GeneratedInfoFixture, ManagedInitialization, PreparedManagedDocker,
+};
 pub use run::{
     RunEnvironment, RunError, RunRequest, run, run_pi_request, run_request, stage_run_directory,
     stage_run_files, tmux_wrap,
 };
+#[cfg(test)]
+pub(crate) use selection::{CandidateSelection, planned_control_route};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use selection::{DockerSelection, HostDockerSnapshot};
 pub use versions::{ExtractError, extract_versions};

@@ -247,12 +247,13 @@ impl Journal {
     /// than reset history. Failed initialization may leave evidence requiring
     /// host inspection; it must not be silently deleted by a retry.
     pub fn open(directory: &Path, run_id: &str) -> Result<Self, JournalError> {
-        Self::open_with_initialization(directory, run_id, true)
+        Self::open_with_initialization(directory, run_id, true, false)
     }
     pub(crate) fn open_with_initialization(
         directory: &Path,
         run_id: &str,
         allow_initialize: bool,
+        fresh_only: bool,
     ) -> Result<Self, JournalError> {
         validate_identity(run_id)?;
         let directory: PathBuf = directory.components().collect();
@@ -266,6 +267,11 @@ impl Journal {
         // Serialize component inspection and initialization before publishing
         // the lease file. Keep this primary guard for the journal's lifetime.
         let directory_lock = ExclusiveLock::acquire(directory_file)?;
+        // A fresh-only caller cannot even enter recovery of an older run.
+        // Check under the same directory lock used for initialization.
+        if fresh_only && fs::read_dir(&directory)?.next().transpose()?.is_some() {
+            return Err(JournalError::Corrupt);
+        }
         let existing_lease = check_optional_file(&directory.join("lease"))?;
         if !existing_lease && !allow_initialize {
             return Err(JournalError::Corrupt);

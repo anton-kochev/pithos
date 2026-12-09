@@ -40,6 +40,7 @@ thread_local! {
     static FAIL_NEXT_REPLACEMENT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static FAIL_NEXT_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SYNC_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_PUBLICATION_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -49,6 +50,16 @@ pub(crate) fn fail_next_publication_sync() {
 #[cfg(test)]
 pub(crate) fn fail_next_update_sync() {
     FAIL_NEXT_SYNC.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_update_after(successes: usize) {
+    FAIL_SYNC_AFTER.with(|remaining| remaining.set(Some(successes)));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_publication_after(successes: usize) {
+    FAIL_PUBLICATION_AFTER.with(|remaining| remaining.set(Some(successes)));
 }
 
 #[cfg(test)]
@@ -845,6 +856,20 @@ impl Store {
                 if FAIL_NEXT_PUBLICATION_SYNC.with(|fail| fail.replace(false)) {
                     return Err(io::Error::other("fixture publication sync failed"));
                 }
+                #[cfg(test)]
+                if FAIL_PUBLICATION_AFTER.with(|remaining| match remaining.get() {
+                    Some(0) => {
+                        remaining.set(None);
+                        true
+                    }
+                    Some(n) => {
+                        remaining.set(Some(n - 1));
+                        false
+                    }
+                    None => false,
+                }) {
+                    return Err(io::Error::other("fixture delayed publication sync failed"));
+                }
                 self.dir.sync_all().and_then(|_| self.verify())
             };
             if let Err(e) = sync() {
@@ -1467,6 +1492,612 @@ mod tests {
             .unwrap();
         assert!(reserve(std::slice::from_ref(&bind), &[], &origin).is_ok());
         assert!(reserve(&[mounts::HostBind::same_path(&moved)], &[moved], &origin).is_err());
+    }
+
+    #[test]
+    fn broker_local_controls_reserve_planned_paths_in_both_admission_orders() {
+        let f = Fixture::new();
+        let gate = f.active_gate();
+        let process_home = f.root.join("process-home");
+        let selected = f.root.join("selected");
+        fs::create_dir(&process_home).unwrap();
+        fs::create_dir(&selected).unwrap();
+        let broker = process_home.join(".pithos-broker");
+        let config = selected.join("config.json");
+        fs::write(&config, b"{}").unwrap();
+        let controls = [broker.clone(), config.clone()];
+        let origin = admission::EngineOrigin::new([7; 32], "daemon-one".into()).unwrap();
+        let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+        let reserve = || open().reserve_broker_controls(&controls);
+        let writer = |path: &Path| {
+            open().reserve_helper(&[mounts::HostBind::same_path(path)], origin.clone())
+        };
+        for path in [&process_home, &selected] {
+            let pending = writer(path).unwrap().retain_for_cleanup();
+            assert!(reserve().is_err());
+            let claim = pending.claim().to_owned();
+            drop(pending);
+            open().settle_prepared_claim(&claim).unwrap();
+        }
+        let mut owner = reserve().expect("reserve early broker controls, including absent paths");
+        let (store, _) = gate.active_registry().unwrap();
+        let claim = owner.claim().to_owned();
+        let marker = store.path.join("uses").join(&claim);
+        let receipt = store.path.join("uses/receipts").join(&claim);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(record["version"], 4);
+        assert_eq!(record["kind"], "broker-controls-v1");
+        assert!(record.get("origin").is_none() && record.get("binds").is_none());
+        assert_eq!(
+            fs::read(&receipt).unwrap(),
+            b"broker-controls-prepared-v1\n"
+        );
+        assert!(!broker.exists());
+        assert!(writer(&process_home).is_err());
+        assert!(writer(&selected).is_err());
+        assert!(writer(&f.linked).is_ok());
+        let mut read_only = mounts::HostBind::same_path(&selected);
+        read_only.writable = false;
+        assert!(open().reserve_helper(&[read_only], origin.clone()).is_ok());
+        let mut sibling_owner = reserve().unwrap();
+        assert_eq!(
+            sibling_owner.finish_without_use().unwrap(),
+            admission::SettlementOutcome::Settled
+        );
+        assert!(open().recover_claim(&claim, &origin).is_err());
+        assert!(open().settle_prepared_claim(&claim).is_err());
+        assert_eq!(
+            owner.finish_without_use().unwrap(),
+            admission::SettlementOutcome::Settled
+        );
+        assert!(!marker.exists() && !receipt.exists());
+        assert!(writer(&process_home).is_ok());
+        assert!(writer(&selected).is_ok());
+        assert_eq!(fs::read(&config).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn broker_local_controls_released_prepared_owner_is_not_container_recovery() {
+        for missing_receipt in [false, true] {
+            let f = Fixture::new();
+            let gate = f.active_gate();
+            let process_home = f.root.join("process-home");
+            fs::create_dir(&process_home).unwrap();
+            let broker = process_home.join(".pithos-broker");
+            let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+            let local = open()
+                .reserve_broker_controls(std::slice::from_ref(&broker))
+                .unwrap();
+            let (store, _) = gate.active_registry().unwrap();
+            let claim = local.claim().to_owned();
+            let marker = store.path.join("uses").join(&claim);
+            let receipt = store.path.join("uses/receipts").join(&claim);
+            let bytes = fs::read(&marker).unwrap();
+            if missing_receipt {
+                fs::remove_file(&receipt).unwrap();
+            }
+            let original_receipt = fs::read(&receipt).ok();
+            drop(local);
+            fs::create_dir(&broker).unwrap();
+            let origin = admission::EngineOrigin::new([9; 32], "other-daemon".into()).unwrap();
+            open().recover_released_prepared().unwrap();
+            assert!(open().prove_prepared_for(&claim, Some(&origin)).is_err());
+            assert!(open().settle_prepared_claim(&claim).is_err());
+            assert!(open().settle_no_spawn_claim_for(&claim, &origin).is_err());
+            assert!(open().recover_claim(&claim, &origin).is_err());
+            assert!(
+                open()
+                    .confirm_settled_claim(&claim, &"f".repeat(64))
+                    .is_err()
+            );
+            assert!(
+                open()
+                    .reserve_helper(&[mounts::HostBind::same_path(&broker)], origin.clone())
+                    .is_err()
+            );
+            assert!(
+                open()
+                    .reserve_helper(&[mounts::HostBind::same_path(&f.linked)], origin)
+                    .is_ok()
+            );
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert_eq!(fs::read(&receipt).ok(), original_receipt);
+        }
+    }
+
+    #[test]
+    fn broker_local_controls_same_owner_retries_only_no_use_settlement() {
+        for mode in ["contention", "terminal-sync", "marker-sync", "receipt-sync"] {
+            let f = Fixture::new();
+            let gate = f.active_gate();
+            let control = f.root.join("broker-private");
+            let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+            let mut local = open()
+                .reserve_broker_controls(std::slice::from_ref(&control))
+                .unwrap();
+            let (store, _) = gate.active_registry().unwrap();
+            let claim = local.claim().to_owned();
+            let marker = store.path.join("uses").join(&claim);
+            let receipt = store.path.join("uses/receipts").join(&claim);
+            let held = (mode == "contention").then(open);
+            match mode {
+                "contention" => {}
+                "terminal-sync" => fail_next_publication_sync(),
+                "marker-sync" => fail_next_update_sync(),
+                "receipt-sync" => FAIL_SYNC_AFTER.with(|remaining| remaining.set(Some(1))),
+                _ => unreachable!(),
+            }
+            let outcome = local.finish_without_use();
+            drop(held);
+            match mode {
+                "contention" | "terminal-sync" => {
+                    assert!(matches!(
+                        outcome,
+                        Err(admission::SettlementError::NotConfirmed(_))
+                    ));
+                    assert!(marker.exists());
+                    assert_eq!(
+                        fs::read(&receipt).unwrap(),
+                        if mode == "contention" {
+                            b"broker-controls-prepared-v1\n".as_slice()
+                        } else {
+                            b"broker-controls-not-used-v1\n"
+                        }
+                    );
+                }
+                "marker-sync" => {
+                    assert!(matches!(
+                        outcome,
+                        Err(admission::SettlementError::DeletionUncertain(_))
+                    ));
+                    assert!(!marker.exists());
+                    assert_eq!(
+                        fs::read(&receipt).unwrap(),
+                        b"broker-controls-not-used-v1\n"
+                    );
+                }
+                "receipt-sync" => {
+                    assert_eq!(
+                        outcome.unwrap(),
+                        admission::SettlementOutcome::ReceiptCleanupPending
+                    );
+                    assert!(!marker.exists());
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                local.finish_without_use().unwrap(),
+                admission::SettlementOutcome::Settled
+            );
+            assert!(!marker.exists() && !receipt.exists());
+            assert!(!control.exists());
+        }
+    }
+
+    #[test]
+    fn broker_local_controls_refuses_inconsistent_live_settlement_evidence() {
+        for mode in [
+            "missing-receipt",
+            "unattempted-terminal",
+            "wrong-receipt",
+            "changed-marker",
+            "replaced-marker",
+        ] {
+            let f = Fixture::new();
+            let gate = f.active_gate();
+            let control = f.root.join("broker-private");
+            let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+            let mut local = open()
+                .reserve_broker_controls(std::slice::from_ref(&control))
+                .unwrap();
+            let (store, _) = gate.active_registry().unwrap();
+            let claim = local.claim().to_owned();
+            let marker = store.path.join("uses").join(&claim);
+            let receipt = store.path.join("uses/receipts").join(&claim);
+            let original_marker = fs::read(&marker).unwrap();
+            let original_receipt = fs::read(&receipt).unwrap();
+            match mode {
+                "missing-receipt" => fs::remove_file(&receipt).unwrap(),
+                "unattempted-terminal" => {
+                    fs::write(&receipt, b"broker-controls-not-used-v1\n").unwrap()
+                }
+                "wrong-receipt" => fs::write(&receipt, b"prepared-v1\n").unwrap(),
+                "changed-marker" => fs::write(&marker, b"{}").unwrap(),
+                "replaced-marker" => {
+                    fs::rename(&marker, f.root.join("old-marker")).unwrap();
+                    fs::write(&marker, &original_marker).unwrap();
+                    fs::set_permissions(&marker, Permissions::from_mode(0o600)).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = (fs::read(&marker).unwrap(), fs::read(&receipt).ok());
+            assert!(
+                matches!(
+                    local.finish_without_use(),
+                    Err(admission::SettlementError::NotConfirmed(_))
+                ),
+                "{mode}"
+            );
+            assert_eq!(
+                (fs::read(&marker).unwrap(), fs::read(&receipt).ok()),
+                before
+            );
+            if mode == "replaced-marker" {
+                continue;
+            }
+            fs::write(&marker, &original_marker).unwrap();
+            fs::write(&receipt, &original_receipt).unwrap();
+            fs::set_permissions(&receipt, Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                local.finish_without_use().unwrap(),
+                admission::SettlementOutcome::Settled
+            );
+            assert!(!marker.exists() && !receipt.exists() && !control.exists());
+        }
+    }
+
+    #[test]
+    fn local_app_stage_controls_share_both_admission_orders() {
+        let f = Fixture::new();
+        let gate = f.active_gate();
+        prepare_active_grant(&gate, &f.primary)
+            .unwrap()
+            .grant()
+            .unwrap();
+        let stage = f.root.join("stage");
+        let selected = f.root.join("selected");
+        fs::create_dir(&stage).unwrap();
+        fs::set_permissions(&stage, Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&selected).unwrap();
+        let config = selected.join("config.json");
+        fs::write(&config, b"{}").unwrap();
+        let origin = admission::EngineOrigin::new([7; 32], "daemon-one".into()).unwrap();
+        let other = admission::EngineOrigin::new([8; 32], "daemon-two".into()).unwrap();
+        let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+        let reserve_stage =
+            || open().reserve_local_app_stage(&stage, std::slice::from_ref(&config));
+        let writer = |path: &Path| {
+            open().reserve_helper(&[mounts::HostBind::same_path(path)], other.clone())
+        };
+        for path in [&stage, &selected] {
+            let pending = writer(path).unwrap().retain_for_cleanup();
+            assert!(reserve_stage().is_err());
+            let claim = pending.claim().to_owned();
+            drop(pending);
+            open().settle_prepared_claim(&claim).unwrap();
+        }
+        let parent = open()
+            .select_pi(&f.linked)
+            .unwrap()
+            .reserve(
+                &[
+                    mounts::HostBind::same_path(&f.linked),
+                    mounts::HostBind::same_path(&f.common()),
+                ],
+                origin.clone(),
+            )
+            .unwrap()
+            .retain_for_cleanup();
+        let parent_receipt = parent.receipt_path();
+        let parent_marker = parent_receipt
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(parent.claim());
+        let before = (
+            fs::read(&parent_marker).unwrap(),
+            fs::read(&parent_receipt).unwrap(),
+        );
+        let mut local =
+            reserve_stage().expect("compatible shared Git parent permits local stage reservation");
+        let (store, _) = gate.active_registry().unwrap();
+        let marker = store.path.join("uses").join(local.claim());
+        let receipt = store.path.join("uses/receipts").join(local.claim());
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(record["version"], 3);
+        assert_eq!(record["kind"], "app-stage-v1");
+        assert!(record.get("origin").is_none());
+        assert!(record.get("binds").is_none());
+        assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-prepared-v1\n");
+        assert!(fs::read_dir(&stage).unwrap().next().is_none());
+        assert!(writer(&stage).is_err());
+        assert!(writer(&selected).is_err());
+        let mut read_only = mounts::HostBind::same_path(&stage);
+        read_only.writable = false;
+        let read = open()
+            .reserve_helper(&[read_only], other.clone())
+            .unwrap()
+            .retain_for_cleanup();
+        let read_claim = read.claim().to_owned();
+        drop(read);
+        open().settle_prepared_claim(&read_claim).unwrap();
+        assert!(writer(&f.linked).is_ok());
+        assert_eq!(
+            local.finish_without_stage().unwrap(),
+            admission::SettlementOutcome::Settled
+        );
+        assert!(!marker.exists() && !receipt.exists());
+        assert!(writer(&stage).is_ok());
+        assert!(writer(&selected).is_ok());
+        assert_eq!(
+            (
+                fs::read(parent_marker).unwrap(),
+                fs::read(parent_receipt).unwrap()
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn local_app_stage_owns_one_created_child_until_explicit_cleanup() {
+        let f = Fixture::new();
+        let gate = f.active_gate();
+        let stage = f.root.join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::set_permissions(&stage, Permissions::from_mode(0o700)).unwrap();
+        let config = f.root.join("client.json");
+        fs::write(&config, b"fixture").unwrap();
+        let sibling = stage.join("unrelated");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("data"), b"other stage").unwrap();
+        let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+        let mut local = open()
+            .reserve_local_app_stage(&stage, std::slice::from_ref(&config))
+            .unwrap();
+        let (store, _) = gate.active_registry().unwrap();
+        let claim = local.claim().to_owned();
+        let marker = store.path.join("uses").join(&claim);
+        let receipt = store.path.join("uses/receipts").join(&claim);
+        let origin = admission::EngineOrigin::new([7; 32], "daemon-one".into()).unwrap();
+        let writer =
+            || open().reserve_helper(&[mounts::HostBind::same_path(&stage)], origin.clone());
+        let child = local
+            .create_stage_dir()
+            .expect("durably open one fresh private stage")
+            .to_owned();
+        assert_eq!(child, stage.join(format!("pithos-image-{claim}")));
+        assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-open-v1\n");
+        assert_eq!(
+            fs::metadata(&child).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert!(local.create_stage_dir().is_err());
+        assert!(local.finish_without_stage().is_err());
+        assert!(open().recover_claim(&claim, &origin).is_err());
+        assert!(open().settle_prepared_claim(&claim).is_err());
+        assert!(writer().is_err());
+        fs::write(child.join("input"), b"fixture input").unwrap();
+        assert_eq!(
+            local.finish_cleaned_stage().unwrap(),
+            admission::SettlementOutcome::Settled
+        );
+        assert!(!child.exists() && !marker.exists() && !receipt.exists());
+        assert_eq!(fs::read(sibling.join("data")).unwrap(), b"other stage");
+        assert_eq!(fs::read(config).unwrap(), b"fixture");
+        assert!(writer().is_ok());
+    }
+
+    #[test]
+    fn local_app_stage_released_owner_is_not_container_recovery_evidence() {
+        for mode in ["prepared", "open", "client-open", "missing-receipt"] {
+            let f = Fixture::new();
+            let gate = f.active_gate();
+            let stage = f.root.join("stage");
+            fs::create_dir(&stage).unwrap();
+            fs::set_permissions(&stage, Permissions::from_mode(0o700)).unwrap();
+            let config = f.root.join("client.json");
+            fs::write(&config, b"fixture").unwrap();
+            let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+            let (store, _) = gate.active_registry().unwrap();
+            let mut local = open().reserve_local_app_stage(&stage, &[config]).unwrap();
+            let claim = local.claim().to_owned();
+            let marker = store.path.join("uses").join(&claim);
+            let receipt = store.path.join("uses/receipts").join(&claim);
+            let child = if matches!(mode, "open" | "client-open") {
+                Some(local.create_stage_dir().unwrap().to_owned())
+            } else {
+                None
+            };
+            if mode == "client-open" {
+                local.begin_fixture_client().unwrap();
+            }
+            let bytes = fs::read(&marker).unwrap();
+            if mode == "missing-receipt" {
+                fs::remove_file(&receipt).unwrap();
+            }
+            let original_receipt = fs::read(&receipt).ok();
+            drop(local);
+            let origin = admission::EngineOrigin::new([7; 32], "daemon-one".into()).unwrap();
+            let helper = open()
+                .reserve_helper(&[], origin.clone())
+                .unwrap()
+                .retain_for_cleanup();
+            let helper_claim = helper.claim().to_owned();
+            drop(helper);
+            open().recover_released_prepared().unwrap();
+            assert!(!store.path.join("uses").join(helper_claim).exists());
+            assert!(open().prove_prepared_for(&claim, Some(&origin)).is_err());
+            assert!(open().settle_prepared_claim(&claim).is_err());
+            assert!(open().settle_no_spawn_claim_for(&claim, &origin).is_err());
+            assert!(open().recover_claim(&claim, &origin).is_err());
+            assert!(
+                open()
+                    .confirm_settled_claim(&claim, &"f".repeat(64))
+                    .is_err()
+            );
+            assert!(
+                open()
+                    .reserve_helper(&[mounts::HostBind::same_path(&stage)], origin.clone())
+                    .is_err()
+            );
+            assert!(
+                open()
+                    .reserve_helper(&[mounts::HostBind::same_path(&f.linked)], origin)
+                    .is_ok()
+            );
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert_eq!(fs::read(&receipt).ok(), original_receipt);
+            if let Some(child) = child {
+                assert!(child.is_dir());
+            }
+        }
+    }
+
+    #[test]
+    fn local_app_stage_uncertain_open_and_cleanup_barriers_retain_exact_evidence() {
+        for mode in [
+            "open",
+            "root-sync",
+            "terminal-sync",
+            "marker-sync",
+            "receipt-sync",
+        ] {
+            let f = Fixture::new();
+            let gate = f.active_gate();
+            let stage = f.root.join("stage");
+            fs::create_dir(&stage).unwrap();
+            fs::set_permissions(&stage, Permissions::from_mode(0o700)).unwrap();
+            let config = f.root.join("client.json");
+            fs::write(&config, b"fixture").unwrap();
+            let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+            let (store, _) = gate.active_registry().unwrap();
+            let mut local = open().reserve_local_app_stage(&stage, &[config]).unwrap();
+            let claim = local.claim().to_owned();
+            let marker = store.path.join("uses").join(&claim);
+            let receipt = store.path.join("uses/receipts").join(&claim);
+            let origin = admission::EngineOrigin::new([7; 32], "daemon-one".into()).unwrap();
+            let writer =
+                || open().reserve_helper(&[mounts::HostBind::same_path(&stage)], origin.clone());
+            if mode == "open" {
+                fail_next_publication_sync();
+                assert!(local.create_stage_dir().is_err());
+                assert!(fs::read_dir(&stage).unwrap().next().is_none());
+                assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-open-v1\n");
+                assert!(local.create_stage_dir().is_err());
+                assert!(local.finish_without_stage().is_err());
+                assert!(local.finish_cleaned_stage().is_err());
+                assert!(marker.exists() && writer().is_err());
+                continue;
+            }
+            let child = local.create_stage_dir().unwrap().to_owned();
+            fs::write(child.join("data"), b"fixture").unwrap();
+            match mode {
+                "root-sync" => FAIL_NEXT_PARENT_SYNC.with(|fail| fail.set(true)),
+                "terminal-sync" => fail_next_publication_sync(),
+                "marker-sync" => fail_next_update_sync(),
+                "receipt-sync" => FAIL_SYNC_AFTER.with(|remaining| remaining.set(Some(1))),
+                _ => unreachable!(),
+            }
+            let outcome = local.finish_cleaned_stage();
+            assert!(!child.exists());
+            match mode {
+                "root-sync" => {
+                    assert!(matches!(
+                        outcome,
+                        Err(admission::SettlementError::NotConfirmed(_))
+                    ));
+                    assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-open-v1\n");
+                    assert!(marker.exists() && writer().is_err());
+                }
+                "terminal-sync" => {
+                    assert!(matches!(
+                        outcome,
+                        Err(admission::SettlementError::NotConfirmed(_))
+                    ));
+                    assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-cleaned-v1\n");
+                    assert!(marker.exists() && writer().is_err());
+                }
+                "marker-sync" => {
+                    assert!(matches!(
+                        outcome,
+                        Err(admission::SettlementError::DeletionUncertain(_))
+                    ));
+                    assert!(!marker.exists());
+                    assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-cleaned-v1\n");
+                }
+                "receipt-sync" => {
+                    assert_eq!(
+                        outcome.unwrap(),
+                        admission::SettlementOutcome::ReceiptCleanupPending
+                    );
+                    assert!(!marker.exists());
+                    assert!(writer().is_ok());
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                local.finish_cleaned_stage().unwrap(),
+                admission::SettlementOutcome::Settled,
+                "{mode}"
+            );
+            assert!(!marker.exists() && !receipt.exists());
+            assert!(writer().is_ok());
+        }
+    }
+
+    #[test]
+    fn local_app_stage_client_barrier_is_one_shot_and_separate_from_stage_cleanup() {
+        for mode in ["acknowledged", "before-rename", "after-rename"] {
+            let f = Fixture::new();
+            let gate = f.active_gate();
+            let stage = f.root.join("stage");
+            fs::create_dir(&stage).unwrap();
+            fs::set_permissions(&stage, Permissions::from_mode(0o700)).unwrap();
+            let config = f.root.join("client.json");
+            fs::write(&config, b"fixture").unwrap();
+            let open = || admission::AdmissionTxn::open_active(&gate).unwrap();
+            let (store, _) = gate.active_registry().unwrap();
+            let mut local = open().reserve_local_app_stage(&stage, &[config]).unwrap();
+            let claim = local.claim().to_owned();
+            let marker = store.path.join("uses").join(&claim);
+            let receipt = store.path.join("uses/receipts").join(&claim);
+            let child = local.create_stage_dir().unwrap().to_owned();
+            fs::write(child.join("input"), b"fixture").unwrap();
+            match mode {
+                "before-rename" => fail_next_replacement(),
+                "after-rename" => fail_next_publication_sync(),
+                _ => {}
+            }
+            let result = local.begin_fixture_client();
+            assert_eq!(result.is_ok(), mode == "acknowledged", "{mode}: {result:?}");
+            let expected: &[u8] = if mode == "before-rename" {
+                b"app-stage-open-v1\n"
+            } else {
+                b"app-stage-client-open-v1\n"
+            };
+            assert_eq!(fs::read(&receipt).unwrap(), expected);
+            assert!(local.begin_fixture_client().is_err());
+            assert!(local.verify_stage().is_err());
+            assert!(local.finish_staging().is_err());
+            assert!(local.finish_cleaned_stage().is_err());
+            assert!(local.finish_without_stage().is_err());
+            let origin = admission::EngineOrigin::new([7; 32], "fixture-daemon".into()).unwrap();
+            assert!(open().recover_claim(&claim, &origin).is_err());
+            assert!(open().settle_no_spawn_claim_for(&claim, &origin).is_err());
+            assert!(
+                open()
+                    .reserve_helper(&[mounts::HostBind::same_path(&stage)], origin)
+                    .is_err()
+            );
+            assert!(child.exists() && marker.exists());
+            // This fixture has made no local dispatch attempt. A later actual
+            // process owner must instead retain and prove that exact closure.
+            FAIL_NEXT_PARENT_SYNC.with(|fail| fail.set(true));
+            assert!(local.finish_fixture_without_client().is_err());
+            assert!(!child.exists() && marker.exists());
+            assert_eq!(fs::read(&receipt).unwrap(), expected);
+            assert!(local.begin_fixture_client().is_err());
+            assert_eq!(
+                local.finish_fixture_without_client().unwrap(),
+                admission::SettlementOutcome::Settled
+            );
+            assert!(!child.exists() && !marker.exists() && !receipt.exists());
+        }
     }
 
     #[test]

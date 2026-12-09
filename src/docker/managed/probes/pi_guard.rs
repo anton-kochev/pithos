@@ -74,6 +74,8 @@ impl ManagedDocker {
             expected_network,
             ports,
             controls,
+            #[cfg(test)]
+            None,
         )
     }
     pub(super) fn start_active_postgres_guard(
@@ -94,8 +96,11 @@ impl ManagedDocker {
             Some(expected_network),
             BTreeSet::new(),
             controls,
+            #[cfg(test)]
+            None,
         )
     }
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
     pub(super) fn start_active_pi_guard(
         &mut self,
         manifest: &mut ResourceManifest,
@@ -104,6 +109,7 @@ impl ManagedDocker {
         network: &[String],
         expected_network: Option<&str>,
         ports: BTreeSet<u16>,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(String, String), ProbeError> {
         self.start_active_guard(
             manifest,
@@ -114,6 +120,8 @@ impl ManagedDocker {
             expected_network,
             ports,
             &[],
+            #[cfg(test)]
+            home,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -127,6 +135,7 @@ impl ManagedDocker {
         expected_network: Option<&str>,
         ports: BTreeSet<u16>,
         controls: &[PathBuf],
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(String, String), ProbeError> {
         if self.transition.state() != PolicyState::Active
             || manifest.guard(kind).is_some()
@@ -191,7 +200,21 @@ impl ManagedDocker {
         let mut controls = controls.to_vec();
         controls.push(manifest.directory().to_owned());
         let mut budget = CleanupBudget::new();
+        #[cfg(test)]
+        let expected_origin = EngineOrigin::from_digest(selection.clone(), daemon_id.clone())
+            .map_err(|_| ProbeError::Indeterminate)?;
         let (gate, mut docker) = self.guard_adapter_parts(&mut budget)?;
+        #[cfg(test)]
+        {
+            docker.home = home.map(|home| {
+                (
+                    home,
+                    &*manifest,
+                    gate,
+                    HomeGuardStage::BeforeDebt(&expected_origin),
+                )
+            });
+        }
         let prepared = ActiveGuard::prepare_selected_on(
             gate,
             &mut docker,
@@ -240,26 +263,48 @@ impl ManagedDocker {
         );
         // Persist the association before any holder client can execute. If
         // publication fails the prospective owner stays available for cleanup.
-        if let Err(error) = manifest.reserve_guard_with_siblings(kind, debt, siblings) {
+        let publication = (|| -> Result<(), ProbeError> {
+            #[cfg(test)]
+            if let Some(home) = home {
+                home.verify_pi_before_guard(manifest, &self.transition, &expected_origin)?;
+            }
+            manifest.reserve_guard_with_siblings(kind, debt, siblings)?;
+            Ok(())
+        })();
+        if let Err(error) = publication {
             if let Some(owner) = self.guard_owners.get_mut(&claim) {
                 if let Ok(guard) = owner.live() {
                     guard.abandon_start();
                 }
             }
-            return Err(error.into());
+            return Err(error);
         }
         let mut owner = self
             .guard_owners
             .remove(&claim)
             .ok_or(ProbeError::Indeterminate)?;
         owner.published = true;
+        #[cfg(test)]
+        let association = owner.debt.clone();
         let result = (|| {
             let guard = owner.live()?;
             let mut budget = CleanupBudget::new();
-            let (_, mut docker) = self.guard_adapter_parts(&mut budget)?;
+            let (gate, mut docker) = self.guard_adapter_parts(&mut budget)?;
+            #[cfg(not(test))]
+            let _ = gate;
+            #[cfg(test)]
+            {
+                docker.home =
+                    home.map(|home| (home, &*manifest, gate, HomeGuardStage::Guard(&association)));
+            }
             guard.start_holder(&mut docker).map_err(guard_error)?;
             let mut budget = CleanupBudget::new();
             let (gate, mut docker) = self.guard_adapter_parts(&mut budget)?;
+            #[cfg(test)]
+            {
+                docker.home =
+                    home.map(|home| (home, &*manifest, gate, HomeGuardStage::Guard(&association)));
+            }
             guard.establish(gate, &mut docker).map_err(guard_error)?;
             let id = guard.ready_holder(&mut docker).map_err(guard_error)?;
             Ok((id, claim.clone()))
@@ -278,8 +323,20 @@ impl ManagedDocker {
     pub(super) fn link_active_pi_guard(
         &mut self,
         manifest: &ResourceManifest,
+        #[cfg(test)] binding: Option<(&ManagedHome, &Resource)>,
     ) -> Result<(), ProbeError> {
-        self.link_active_guard(manifest, GuardParentKind::Pi)
+        let claim = manifest
+            .guard(GuardParentKind::Pi)
+            .ok_or(ProbeError::Indeterminate)?
+            .holder_claim
+            .clone();
+        self.link_active_guard_claim_associated(
+            manifest,
+            GuardParentKind::Pi,
+            &claim,
+            #[cfg(test)]
+            binding,
+        )
     }
     pub(super) fn link_active_guard(
         &mut self,
@@ -299,6 +356,21 @@ impl ManagedDocker {
         kind: GuardParentKind,
         claim: &str,
     ) -> Result<(), ProbeError> {
+        self.link_active_guard_claim_associated(
+            manifest,
+            kind,
+            claim,
+            #[cfg(test)]
+            None,
+        )
+    }
+    fn link_active_guard_claim_associated(
+        &mut self,
+        manifest: &ResourceManifest,
+        kind: GuardParentKind,
+        claim: &str,
+        #[cfg(test)] binding: Option<(&ManagedHome, &Resource)>,
+    ) -> Result<(), ProbeError> {
         let mut owner = self
             .guard_owners
             .remove(claim)
@@ -309,6 +381,11 @@ impl ManagedDocker {
             }
             let mut budget = CleanupBudget::new();
             let (gate, mut docker) = self.guard_adapter_parts(&mut budget)?;
+            #[cfg(test)]
+            {
+                docker.home =
+                    binding.map(|(home, row)| (home, manifest, gate, HomeGuardStage::Parent(row)));
+            }
             let guard = owner.live()?;
             guard.verify_account(gate).map_err(guard_error)?;
             guard
@@ -362,6 +439,22 @@ impl ManagedDocker {
     }
     /// A held client is intentionally not a finite preflight child. Poll it
     /// separately while the runtime owns the interactive Pi client.
+    #[cfg(test)]
+    pub(crate) fn fixture_guard_holder_reaped(&self) -> bool {
+        self.guard_owners.values().any(|owner| matches!(&owner.lifetime, GuardLifetime::Live(guard) if guard.fixture_holder_reaped()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_retained_guard_clients(&mut self) -> bool {
+        let mut running = false;
+        for owner in self.guard_owners.values_mut() {
+            if let GuardLifetime::Live(guard) = &mut owner.lifetime {
+                running |= guard.poll_retained_clients().unwrap_or(false);
+            }
+        }
+        running
+    }
+
     pub fn poll_pi_guard_health(&mut self) -> bool {
         let mut healthy = true;
         for owner in self.guard_owners.values_mut() {
@@ -474,6 +567,7 @@ impl ManagedDocker {
                 return Err(ProbeError::Indeterminate);
             }
             manifest.verify_saved()?;
+            budget.verify_association(manifest, &self.transition)?;
             // Only a never-dispatched prospective live owner may retry the
             // initial association after a failed publication.
             if manifest.guard_for_claim(claim).is_none() {
@@ -491,6 +585,12 @@ impl ManagedDocker {
             }
             owner.published = true;
             let (gate, mut docker) = self.guard_adapter_parts(budget)?;
+            #[cfg(test)]
+            {
+                docker.cleanup_manifest = Some((&*manifest, gate));
+            }
+            #[cfg(not(test))]
+            let _ = &mut docker;
             match &mut owner.lifetime {
                 GuardLifetime::Live(guard) => {
                     guard
@@ -511,6 +611,7 @@ impl ManagedDocker {
                     }
                 }
             }
+            budget.verify_association(manifest, &self.transition)?;
             if !debt.settled {
                 manifest.settle_guard(kind, &debt)?;
             }
@@ -525,7 +626,15 @@ impl ManagedDocker {
 
 /// Borrow the existing engine identity and control child; never rediscover a
 /// Docker context or reconstruct a fresh owner after an uncertain query.
-pub(super) struct ManagedGuardDocker<'a> {
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum HomeGuardStage<'a> {
+    BeforeDebt(&'a EngineOrigin),
+    Guard(&'a PiGuardDebt),
+    Parent(&'a Resource),
+}
+
+pub(super) struct ManagedGuardDocker<'a, 'home> {
     executable: &'a FrozenPath,
     socket: &'a FrozenPath,
     endpoint: &'a str,
@@ -537,20 +646,29 @@ pub(super) struct ManagedGuardDocker<'a> {
     pi_attached: &'a mut Option<PiAttached>,
     supervisor: &'a mut Supervisor,
     limits: Limits,
-    budget: &'a mut CleanupBudget,
+    budget: &'a mut CleanupBudget<'home>,
+    #[cfg(test)]
+    home: Option<(
+        &'a ManagedHome,
+        &'a ResourceManifest,
+        &'a TransitionGate,
+        HomeGuardStage<'a>,
+    )>,
+    #[cfg(test)]
+    cleanup_manifest: Option<(&'a ResourceManifest, &'a TransitionGate)>,
 }
 impl ManagedDocker {
     #[cfg(test)]
-    pub(super) fn guard_adapter<'a>(
+    pub(super) fn guard_adapter<'a, 'home>(
         &'a mut self,
-        budget: &'a mut CleanupBudget,
-    ) -> Result<ManagedGuardDocker<'a>, ProbeError> {
+        budget: &'a mut CleanupBudget<'home>,
+    ) -> Result<ManagedGuardDocker<'a, 'home>, ProbeError> {
         self.guard_adapter_parts(budget).map(|(_, adapter)| adapter)
     }
-    fn guard_adapter_parts<'a>(
+    fn guard_adapter_parts<'a, 'home>(
         &'a mut self,
-        budget: &'a mut CleanupBudget,
-    ) -> Result<(&'a TransitionGate, ManagedGuardDocker<'a>), ProbeError> {
+        budget: &'a mut CleanupBudget<'home>,
+    ) -> Result<(&'a TransitionGate, ManagedGuardDocker<'a, 'home>), ProbeError> {
         if self.has_child() {
             return Err(PreflightError::ChildPending.into());
         }
@@ -569,11 +687,15 @@ impl ManagedDocker {
                 supervisor: &mut self.control_supervisor,
                 limits: self.control_limits,
                 budget,
+                #[cfg(test)]
+                home: None,
+                #[cfg(test)]
+                cleanup_manifest: None,
             },
         ))
     }
 }
-impl ManagedGuardDocker<'_> {
+impl ManagedGuardDocker<'_, '_> {
     fn invalidate_live_services(&mut self) {
         if let Some(pi) = self.pi_attached.as_mut() {
             pi.invalidated = true;
@@ -622,7 +744,7 @@ impl ManagedGuardDocker<'_> {
         Ok(report.stdout.raw_bytes().to_vec())
     }
 }
-impl GuardDocker for ManagedGuardDocker<'_> {
+impl GuardDocker for ManagedGuardDocker<'_, '_> {
     fn origin(&mut self) -> io::Result<EngineOrigin> {
         let result = (|| {
             let bytes = self.execute(&["info", "--format", INFO])?;
@@ -677,6 +799,34 @@ impl GuardDocker for ManagedGuardDocker<'_> {
             .args(args);
         self.check_selection()?;
         Ok(command)
+    }
+    #[cfg(test)]
+    fn verify_associated_startup(&self) -> io::Result<()> {
+        if let Some((home, manifest, gate, stage)) = self.home {
+            match stage {
+                HomeGuardStage::BeforeDebt(origin) => {
+                    home.verify_pi_before_guard(manifest, gate, origin)
+                }
+                HomeGuardStage::Guard(debt) => home.verify_pi_guard_dispatch(manifest, gate, debt),
+                HomeGuardStage::Parent(row) => {
+                    let origin =
+                        EngineOrigin::from_digest(row.selection.clone(), row.daemon_id.clone())?;
+                    home.verify_pi_dispatch(manifest, gate, &origin, row)
+                }
+            }
+            .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn verify_associated_cleanup(&self) -> io::Result<()> {
+        self.verify_associated_startup()?;
+        if let Some((manifest, gate)) = self.cleanup_manifest {
+            self.budget
+                .verify_association(manifest, gate)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
     }
     fn removal_limits(&mut self, base: Limits) -> io::Result<Limits> {
         #[cfg(test)]

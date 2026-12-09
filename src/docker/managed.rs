@@ -25,6 +25,10 @@
 
 mod image_build;
 pub use image_build::AppBuild;
+#[cfg(test)]
+mod fixed_info_fixture;
+#[cfg(test)]
+pub(crate) use fixed_info_fixture::GeneratedInfoFixture;
 
 /// The official Postgres image, pinned by immutable ID. `volumes` are its
 /// declared `VOLUME` paths; each must be covered by a tmpfs at run time, or
@@ -214,6 +218,15 @@ pub enum PreflightChildState {
     Settled,
 }
 
+fn local_child_state(poll: Poll) -> PreflightChildState {
+    match poll {
+        Poll::Idle => PreflightChildState::Idle,
+        Poll::Running => PreflightChildState::Running,
+        Poll::UnresolvedReaping(_) => PreflightChildState::Unresolved,
+        Poll::Finished(_) => PreflightChildState::Settled,
+    }
+}
+
 /// Owns a frozen selection and separate query, probe and cleanup children.
 /// Managed Pi uses a caller-owned interactive child and a fixed container
 /// policy; no arbitrary Docker command or cleanup-selection API exists.
@@ -229,6 +242,14 @@ pub struct ManagedDocker {
     refresh_stage: Option<tempfile::TempDir>,
     build_supervisor: Supervisor,
     build_stage: Option<tempfile::TempDir>,
+    #[cfg(test)]
+    fixture_build: Option<Box<image_build::FixtureBuildFlight>>,
+    #[cfg(test)]
+    fixture_fail_query_setup: bool,
+    #[cfg(test)]
+    fixture_home_scope: crate::broker::resources::managed_home::ConsumerScope,
+    #[cfg(test)]
+    prepared_controls: Option<Box<crate::broker::host::BrokerPreparationCustody>>,
     control_supervisor: Supervisor,
     control_limits: Limits,
     work_shutdown: Shutdown,
@@ -260,6 +281,260 @@ pub struct ManagedDocker {
     guards: Vec<(String, crate::docker::host_guard::HostGuard)>,
     // Retained by the Docker owner, including prelease/runtime recovery.
     transition: crate::worktree_trust::transition::TransitionGate,
+}
+
+// This sealed fixture handle owns the actual adapter, but cannot expose its
+// client or runtime APIs. Paired preparation is not client admission.
+#[cfg(test)]
+pub(crate) struct PreparedManagedDocker {
+    docker: ManagedDocker,
+}
+
+#[cfg(test)]
+impl PreparedManagedDocker {
+    pub(crate) fn new(
+        initialization: ManagedInitialization,
+        gate: crate::worktree_trust::transition::TransitionGate,
+        proof: FrozenHostSelection,
+        custody: crate::broker::host::BrokerPreparationCustody,
+    ) -> Self {
+        let mut docker = ManagedDocker::assemble(gate, proof, initialization);
+        docker.prepared_controls = Some(Box::new(custody));
+        Self { docker }
+    }
+
+    pub(crate) fn selection(&self) -> super::DockerSelection {
+        super::DockerSelection {
+            executable: self.docker.executable.resolved.clone(),
+            socket: self.docker.socket.resolved.clone(),
+            config: self.docker.config.resolved.clone(),
+        }
+    }
+    pub(crate) fn project_binding(&self) -> (&Path, &str, &VolumeName, HostIdentity) {
+        self.docker
+            .prepared_controls
+            .as_ref()
+            .expect("sealed preparation owns custody")
+            .project_binding()
+    }
+    pub(crate) fn state(&self) -> &crate::broker::state::HostRunState {
+        self.docker
+            .prepared_controls
+            .as_ref()
+            .expect("sealed preparation owns custody")
+            .state()
+    }
+    pub(crate) fn begin_fixed_fixture_barrier(&mut self) -> std::io::Result<()> {
+        let docker = &mut self.docker;
+        let custody = docker
+            .prepared_controls
+            .as_mut()
+            .expect("sealed preparation owns custody");
+        if !custody.project_allows_fixed_fixture() {
+            return Err(std::io::Error::other(
+                "project is outside fixed fixture scope",
+            ));
+        }
+        custody.begin_fixed_fixture_barrier(&docker.transition, |plan_matches| {
+            if !plan_matches {
+                docker.changed = true;
+                return Err(std::io::Error::other(
+                    "broker client barrier selection changed",
+                ));
+            }
+            verify_frozen_selection(
+                &docker.executable,
+                &docker.socket,
+                &docker.config,
+                &docker.config_file,
+                &mut docker.changed,
+            )
+            .map_err(|_| std::io::Error::other("broker client barrier selection changed"))
+        })
+    }
+    pub(crate) fn prepare_fixed_runtime_entry(
+        &mut self,
+        endpoint: &crate::broker::transport::BrokerEndpoint,
+        fixture: &GeneratedInfoFixture,
+    ) -> Result<crate::broker::runtime::RuntimeSetup, PreflightError> {
+        let docker = &mut self.docker;
+        let idle = !docker.has_child();
+        let custody = docker
+            .prepared_controls
+            .as_mut()
+            .expect("sealed preparation owns custody");
+        custody
+            .prepare_fixed_runtime_entry(&docker.transition, |plan_matches, state| {
+                let refuse = || std::io::Error::other("fixed fixture runtime entry unavailable");
+                if !plan_matches {
+                    docker.changed = true;
+                    return Err(refuse());
+                }
+                verify_frozen_selection(
+                    &docker.executable,
+                    &docker.socket,
+                    &docker.config,
+                    &docker.config_file,
+                    &mut docker.changed,
+                )
+                .map_err(|_| refuse())?;
+                fixture
+                    .verify_paths(&docker.executable, &docker.socket)
+                    .map_err(|_| refuse())?;
+                if !idle
+                    || docker.work_shutdown.is_requested()
+                    || endpoint.host_access() != crate::broker::transport::HostAccess::Offline
+                    || fs::read_dir(&state.run_directory)?.next().is_some()
+                    || fs::read_dir(&state.manifest_directory)?.next().is_some()
+                {
+                    return Err(refuse());
+                }
+                endpoint.set_nonblocking().map_err(|_| refuse())
+            })
+            .map_err(|_| PreflightError::WorktreeAdmission)?;
+        let state = custody.state();
+        let (workspace, _, volume, identity) = custody.project_binding();
+        Ok(crate::broker::runtime::RuntimeSetup {
+            executable: docker.executable.resolved.clone(),
+            socket: docker.socket.resolved.clone(),
+            config: docker.config.resolved.clone(),
+            run_directory: state.run_directory.clone(),
+            manifest_directory: state.manifest_directory.clone(),
+            lease_root: state.lease_root.clone(),
+            run_id: state.run_id.clone(),
+            volume: volume.clone(),
+            image: ImmutableImageId::new(&format!("sha256:{}", "1".repeat(64)))
+                .expect("literal fixture image"),
+            identity,
+            workspace: workspace.to_owned(),
+            command: Vec::new(),
+            interactive_limits: crate::lifecycle::InteractiveLimits::default(),
+            browser: None,
+            stage_root: None,
+            extensions: None,
+            postgres: None,
+            env: None,
+            host_ports: BTreeSet::new(),
+        })
+    }
+
+    pub(crate) fn finish_barrier_without_dispatch(
+        &mut self,
+    ) -> Result<
+        crate::worktree_trust::admission::SettlementOutcome,
+        crate::worktree_trust::admission::SettlementError,
+    > {
+        let docker = &mut self.docker;
+        let custody = docker
+            .prepared_controls
+            .as_mut()
+            .expect("sealed preparation owns custody");
+        if !custody.client_no_dispatch_closing() {
+            if !custody.matches_current_plan() {
+                docker.changed = true;
+                return Err(std::io::Error::other(
+                    "broker client no-dispatch closure is not confirmed",
+                )
+                .into());
+            }
+            verify_frozen_selection(
+                &docker.executable,
+                &docker.socket,
+                &docker.config,
+                &docker.config_file,
+                &mut docker.changed,
+            )
+            .map_err(|_| {
+                std::io::Error::other("broker client no-dispatch closure is not confirmed")
+            })?;
+        }
+        custody.finish_barrier_without_dispatch(&docker.transition)
+    }
+
+    pub(crate) fn finish_preparation_only(
+        &mut self,
+    ) -> Result<
+        crate::worktree_trust::admission::SettlementOutcome,
+        crate::worktree_trust::admission::SettlementError,
+    > {
+        let docker = &mut self.docker;
+        let custody = docker
+            .prepared_controls
+            .as_mut()
+            .expect("sealed preparation owns custody");
+        if !custody.closing() {
+            if !custody.matches_current_plan() {
+                docker.changed = true;
+                return Err(
+                    std::io::Error::other("materialized broker closure is not confirmed").into(),
+                );
+            }
+            verify_frozen_selection(
+                &docker.executable,
+                &docker.socket,
+                &docker.config,
+                &docker.config_file,
+                &mut docker.changed,
+            )
+            .map_err(|_| std::io::Error::other("materialized broker closure is not confirmed"))?;
+        }
+        custody.finish(&docker.transition)
+    }
+}
+
+// All fallible, non-spawning initialization is complete before an existing
+// preparation owner is split into the actual adapter's fields.
+pub(crate) struct ManagedInitialization {
+    supervisor: Supervisor,
+    probe_supervisor: Supervisor,
+    build_supervisor: Supervisor,
+    refresh_supervisor: Supervisor,
+    control_supervisor: Supervisor,
+    limits: Limits,
+    shutdown: Shutdown,
+}
+
+impl ManagedInitialization {
+    fn validate_limits(limits: Limits) -> Result<(), PreflightError> {
+        let max = ManagedDocker::default_limits();
+        if limits.runtime > max.runtime
+            || limits.term_grace > max.term_grace
+            || limits.reap_timeout > max.reap_timeout
+            || limits.drain_timeout > max.drain_timeout
+            || limits.poll_interval > max.poll_interval
+            || limits.bytes_per_tick > max.bytes_per_tick
+            || limits.retained_bytes_per_stream > max.retained_bytes_per_stream
+        {
+            return Err(PreflightError::InvalidLimits);
+        }
+        Ok(())
+    }
+
+    fn new(limits: Limits, shutdown: Shutdown) -> Result<Self, PreflightError> {
+        let new = |runtime| {
+            Supervisor::new(Limits { runtime, ..limits }, shutdown.clone())
+                .map_err(|_| PreflightError::InvalidLimits)
+        };
+        Ok(Self {
+            supervisor: new(limits.runtime)?,
+            probe_supervisor: new(Duration::from_secs(32))?,
+            build_supervisor: new(Duration::from_secs(3600))?,
+            refresh_supervisor: new(Duration::from_secs(30))?,
+            control_supervisor: Supervisor::new(limits, Shutdown::new())
+                .map_err(|_| PreflightError::InvalidLimits)?,
+            limits,
+            shutdown,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_no_client(
+        limits: Limits,
+        shutdown: Shutdown,
+    ) -> Result<Self, PreflightError> {
+        Self::validate_limits(limits)?;
+        Self::new(limits, shutdown)
+    }
 }
 
 #[derive(Deserialize)]
@@ -528,6 +803,38 @@ struct ConfigFile {
     digest: [u8; 32],
 }
 
+pub(crate) struct FrozenHostSelection {
+    executable: FrozenPath,
+    socket: FrozenPath,
+    config: FrozenPath,
+    config_file: Option<ConfigFile>,
+    changed: bool,
+}
+
+#[cfg(test)]
+impl FrozenHostSelection {
+    pub(crate) fn selection(&self) -> super::DockerSelection {
+        super::DockerSelection {
+            executable: self.executable.resolved.clone(),
+            socket: self.socket.resolved.clone(),
+            config: self.config.resolved.clone(),
+        }
+    }
+    pub(crate) fn invalidate(&mut self) {
+        self.changed = true;
+    }
+
+    pub(crate) fn verify(&mut self) -> Result<(), PreflightError> {
+        verify_frozen_selection(
+            &self.executable,
+            &self.socket,
+            &self.config,
+            &self.config_file,
+            &mut self.changed,
+        )
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StaticConfig {
@@ -794,17 +1101,41 @@ impl ManagedDocker {
         shutdown: Shutdown,
         limits: Limits,
     ) -> Result<Self, PreflightError> {
-        let max = Self::default_limits();
-        if limits.runtime > max.runtime
-            || limits.term_grace > max.term_grace
-            || limits.reap_timeout > max.reap_timeout
-            || limits.drain_timeout > max.drain_timeout
-            || limits.poll_interval > max.poll_interval
-            || limits.bytes_per_tick > max.bytes_per_tick
-            || limits.retained_bytes_per_stream > max.retained_bytes_per_stream
-        {
-            return Err(PreflightError::InvalidLimits);
-        }
+        let transition = crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()
+            .map_err(|_| PreflightError::WorktreeAdmission)?;
+        Self::with_limits_under(executable, endpoint, config, shutdown, limits, transition)
+    }
+
+    #[cfg(test)]
+    pub(super) fn freeze_host_selection(
+        executable: &Path,
+        endpoint: &str,
+        config: &Path,
+    ) -> Result<FrozenHostSelection, PreflightError> {
+        let (executable, socket, config, config_file) =
+            Self::freeze_selection(executable, endpoint, config)?;
+        Ok(FrozenHostSelection {
+            executable,
+            socket,
+            config,
+            config_file,
+            changed: false,
+        })
+    }
+
+    pub(super) fn validate_selection(
+        executable: &Path,
+        endpoint: &str,
+        config: &Path,
+    ) -> Result<(), PreflightError> {
+        Self::freeze_selection(executable, endpoint, config).map(|_| ())
+    }
+
+    fn freeze_selection(
+        executable: &Path,
+        endpoint: &str,
+        config: &Path,
+    ) -> Result<(FrozenPath, FrozenPath, FrozenPath, Option<ConfigFile>), PreflightError> {
         let executable = FrozenPath::capture(executable)?;
         let socket = FrozenPath::capture(Path::new(
             endpoint
@@ -827,47 +1158,96 @@ impl ManagedDocker {
             return Err(PreflightError::InvalidSelection);
         }
         let config_file = read_config(&config.resolved, &executable.resolved)?;
-        let transition = crate::worktree_trust::transition::TransitionGate::enter_inactive_launch()
+        Ok((executable, socket, config, config_file))
+    }
+
+    pub(crate) fn new_under(
+        executable: &Path,
+        endpoint: &str,
+        config: &Path,
+        shutdown: Shutdown,
+        transition: crate::worktree_trust::transition::TransitionGate,
+    ) -> Result<Self, PreflightError> {
+        Self::with_limits_under(
+            executable,
+            endpoint,
+            config,
+            shutdown,
+            Self::default_limits(),
+            transition,
+        )
+    }
+
+    fn with_limits_under(
+        executable: &Path,
+        endpoint: &str,
+        config: &Path,
+        shutdown: Shutdown,
+        limits: Limits,
+        transition: crate::worktree_trust::transition::TransitionGate,
+    ) -> Result<Self, PreflightError> {
+        transition
+            .verify_inactive()
             .map_err(|_| PreflightError::WorktreeAdmission)?;
-        Ok(Self {
+        ManagedInitialization::validate_limits(limits)?;
+        let (executable, socket, config, config_file) =
+            Self::freeze_selection(executable, endpoint, config)?;
+        let proof = FrozenHostSelection {
+            executable,
+            socket,
+            config,
+            config_file,
+            changed: false,
+        };
+        let initialization = ManagedInitialization::new(limits, shutdown)?;
+        Ok(Self::assemble(transition, proof, initialization))
+    }
+
+    fn assemble(
+        transition: crate::worktree_trust::transition::TransitionGate,
+        proof: FrozenHostSelection,
+        initialization: ManagedInitialization,
+    ) -> Self {
+        let FrozenHostSelection {
+            executable,
+            socket,
+            config,
+            config_file,
+            changed,
+        } = proof;
+        let ManagedInitialization {
+            supervisor,
+            probe_supervisor,
+            build_supervisor,
+            refresh_supervisor,
+            control_supervisor,
+            limits,
+            shutdown,
+        } = initialization;
+        Self {
             transition,
             executable,
             endpoint: format!("unix://{}", socket.resolved.display()),
             socket,
             config,
             config_file,
-            changed: false,
+            changed,
             daemon_id: None,
-            supervisor: Supervisor::new(limits, shutdown.clone())
-                .map_err(|_| PreflightError::InvalidLimits)?,
-            probe_supervisor: Supervisor::new(
-                Limits {
-                    runtime: Duration::from_secs(32),
-                    ..limits
-                },
-                shutdown.clone(),
-            )
-            .map_err(|_| PreflightError::InvalidLimits)?,
-            build_supervisor: Supervisor::new(
-                Limits {
-                    runtime: Duration::from_secs(3600),
-                    ..limits
-                },
-                shutdown.clone(),
-            )
-            .map_err(|_| PreflightError::InvalidLimits)?,
-            refresh_supervisor: Supervisor::new(
-                Limits {
-                    runtime: Duration::from_secs(30),
-                    ..limits
-                },
-                shutdown.clone(),
-            )
-            .map_err(|_| PreflightError::InvalidLimits)?,
+            supervisor,
+            probe_supervisor,
+            build_supervisor,
+            refresh_supervisor,
             refresh_stage: None,
             build_stage: None,
-            control_supervisor: Supervisor::new(limits, Shutdown::new())
-                .map_err(|_| PreflightError::InvalidLimits)?,
+            #[cfg(test)]
+            fixture_build: None,
+            #[cfg(test)]
+            fixture_fail_query_setup: false,
+            #[cfg(test)]
+            fixture_home_scope: Default::default(),
+            #[cfg(test)]
+            prepared_controls: None,
+            control_supervisor,
             control_limits: limits,
             work_shutdown: shutdown,
             active_probe: None,
@@ -884,7 +1264,7 @@ impl ManagedDocker {
             postgres_live: None,
             guard: None,
             guards: Vec::new(),
-        })
+        }
     }
 
     /// Shared cancellation token used by this adapter's query and probe children.
@@ -896,6 +1276,16 @@ impl ManagedDocker {
     /// The caller must separately check/poll its Pi InteractiveChild.
     pub(crate) fn active_worktree_admission(&self) -> bool {
         self.transition.state() == crate::worktree_trust::transition::PolicyState::Active
+    }
+    #[cfg(test)]
+    pub(crate) fn active_home_gate(&self) -> &crate::worktree_trust::transition::TransitionGate {
+        &self.transition
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_home_scope(
+        &self,
+    ) -> crate::broker::resources::managed_home::ConsumerScope {
+        self.fixture_home_scope
     }
     pub(crate) fn invalidate_pi_attach(&mut self) {
         if let Some(pi) = self.pi_attached.as_mut() {
@@ -923,18 +1313,18 @@ impl ManagedDocker {
             Poll::Running => PreflightChildState::Running,
             Poll::Idle => PreflightChildState::Idle,
         };
-        for poll in [
-            self.supervisor.poll(),
-            self.build_supervisor.poll(),
-            self.refresh_supervisor.poll(),
-            self.control_supervisor.poll(),
+        for next in [
+            local_child_state(self.supervisor.poll()),
+            self.poll_build_child(),
+            local_child_state(self.refresh_supervisor.poll()),
+            local_child_state(self.control_supervisor.poll()),
         ] {
-            match poll {
-                Poll::UnresolvedReaping(_) => state = PreflightChildState::Unresolved,
-                Poll::Running if state != PreflightChildState::Unresolved => {
+            match next {
+                PreflightChildState::Unresolved => state = PreflightChildState::Unresolved,
+                PreflightChildState::Running if state != PreflightChildState::Unresolved => {
                     state = PreflightChildState::Running
                 }
-                Poll::Finished(_) if state == PreflightChildState::Idle => {
+                PreflightChildState::Settled if state == PreflightChildState::Idle => {
                     state = PreflightChildState::Settled
                 }
                 _ => {}
@@ -947,6 +1337,28 @@ impl ManagedDocker {
             self.build_stage = None;
         }
         state
+    }
+
+    fn poll_build_child(&mut self) -> PreflightChildState {
+        let poll = self.build_supervisor.poll();
+        self.observe_build_poll(poll)
+    }
+
+    #[cfg(test)]
+    fn fixture_build_wait_failure(&mut self) -> PreflightChildState {
+        let poll = self.build_supervisor.poll_with_fixture_wait_failure();
+        self.observe_build_poll(poll)
+    }
+
+    fn observe_build_poll(&mut self, poll: Poll) -> PreflightChildState {
+        #[cfg(test)]
+        if let Poll::Finished(report) = poll {
+            if let Some(flight) = self.fixture_build.as_mut() {
+                flight.record_reap(report);
+            }
+            return PreflightChildState::Settled;
+        }
+        local_child_state(poll)
     }
 
     /// Inspect the built-in bridge through the frozen query path.
@@ -1146,6 +1558,34 @@ impl ManagedDocker {
         image_build::ensure_browser(self, identity, workspace, staging_root)
     }
 
+    #[cfg(test)]
+    fn start_fixture_app_build(
+        &mut self,
+        inputs: AppBuild<'_>,
+        root: &Path,
+    ) -> Result<(), PreflightError> {
+        image_build::start_fixture_app_build(self, inputs, root)
+    }
+
+    #[cfg(test)]
+    fn fixture_build_claim(&self) -> Option<&str> {
+        self.fixture_build.as_ref().map(|flight| flight.claim())
+    }
+
+    #[cfg(test)]
+    fn fixture_build_report(&self) -> Option<&crate::lifecycle::Report> {
+        self.fixture_build
+            .as_ref()
+            .and_then(|flight| flight.report())
+    }
+
+    #[cfg(test)]
+    fn settle_fixture_app_build(
+        &mut self,
+    ) -> Result<crate::worktree_trust::admission::SettlementOutcome, PreflightError> {
+        image_build::settle_fixture_app_build(self)
+    }
+
     /// Build a project app image from workspace-relative paths.
     pub fn build_app(
         &mut self,
@@ -1257,6 +1697,13 @@ impl ManagedDocker {
             .arg("--config")
             .arg(&self.config.resolved)
             .args(args);
+        #[cfg(test)]
+        if std::mem::take(&mut self.fixture_fail_query_setup) {
+            self.supervisor
+                .start_with_fixture_setup_failure(&mut command)
+                .map_err(|_| PreflightError::Unavailable)?;
+            return Err(PreflightError::Unavailable);
+        }
         let report = self
             .supervisor
             .execute(&mut command)
@@ -1286,6 +1733,53 @@ mod tests {
         let applications = fs::metadata("/Applications").unwrap();
         assert_eq!((applications.uid(), applications.gid()), (0, 80));
         assert!(trusted_parents(Path::new("/Applications/docker")).is_ok());
+    }
+
+    #[test]
+    fn prepared_managed_selection_retains_original_alias_and_config_proof() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let executable = root.join("docker-executable");
+        let alternate = root.join("docker-alternate");
+        for path in [&executable, &alternate] {
+            fs::write(path, b"#!/bin/sh\nexit 99\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let named = root.join("docker");
+        symlink(&executable, &named).unwrap();
+        let socket = root.join("docker.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let config = root.join("config");
+        fs::create_dir(&config).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = format!("unix://{}", socket.display());
+        let mut proof = ManagedDocker::freeze_host_selection(&named, &endpoint, &config)
+            .expect("actual frozen selection without constructing a client owner");
+        assert_eq!(
+            proof.selection(),
+            super::super::DockerSelection {
+                executable: executable.clone(),
+                socket: socket.clone(),
+                config: config.clone()
+            }
+        );
+        proof.verify().unwrap();
+        fs::remove_file(&named).unwrap();
+        symlink(&alternate, &named).unwrap();
+        assert_eq!(proof.verify().unwrap_err(), PreflightError::Changed);
+        fs::remove_file(&named).unwrap();
+        symlink(&executable, &named).unwrap();
+        assert_eq!(
+            proof.verify().unwrap_err(),
+            PreflightError::Changed,
+            "a changed proof cannot regain authority"
+        );
+        let mut proof = ManagedDocker::freeze_host_selection(&named, &endpoint, &config).unwrap();
+        let config_file = config.join("config.json");
+        fs::write(&config_file, b"{}").unwrap();
+        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(proof.verify().unwrap_err(), PreflightError::Changed);
     }
 
     #[test]

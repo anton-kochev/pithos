@@ -485,6 +485,17 @@ impl Supervisor {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_with_fixture_setup_failure(
+        &mut self,
+        command: &mut Command,
+    ) -> Result<(), Error> {
+        self.start_with_setup(command, |flight| {
+            flight.stdout.nonblocking()?;
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+    }
+
     fn start_with_setup(
         &mut self,
         command: &mut Command,
@@ -564,6 +575,11 @@ impl Supervisor {
     /// reaping until group KILL to retain the leader's PID/PGID pin.
     pub fn poll(&mut self) -> Poll {
         self.poll_with_wait(Child::try_wait)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_with_fixture_wait_failure(&mut self) -> Poll {
+        self.poll_with_wait(|_| Err(io::Error::from_raw_os_error(libc::ECHILD)))
     }
 
     fn poll_with_wait(

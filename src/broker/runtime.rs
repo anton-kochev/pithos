@@ -36,11 +36,11 @@ use crate::{
 use std::{io, net::SocketAddr, os::unix::process::ExitStatusExt, path::PathBuf, time::Duration};
 
 const MAX_STATUS_CONNECTIONS: usize = 8;
-const ACCOUNT_REQUEST: &str = "runtime-account-v1";
-const HOME_REQUEST: &str = "runtime-home-v1";
-const PROVISION_REQUEST: &str = "runtime-provision-v1";
-const CREDENTIAL_REQUEST: &str = "runtime-credential-v1";
-const PI_REQUEST: &str = "runtime-pi-v1";
+pub(super) const ACCOUNT_REQUEST: &str = "runtime-account-v1";
+pub(super) const HOME_REQUEST: &str = "runtime-home-v1";
+pub(super) const PROVISION_REQUEST: &str = "runtime-provision-v1";
+pub(super) const CREDENTIAL_REQUEST: &str = "runtime-credential-v1";
+pub(super) const PI_REQUEST: &str = "runtime-pi-v1";
 const NETWORK_REQUEST: &str = "runtime-network-v1";
 const BROWSER_REQUEST: &str = "runtime-browser-v1";
 const POSTGRES_REQUEST: &str = "runtime-postgres-v1";
@@ -103,6 +103,38 @@ pub struct RuntimeSetup {
     /// The project's `host_access` ports: host TCP ports Pi and its apps may
     /// reach past the host guard.
     pub host_ports: std::collections::BTreeSet<u16>,
+}
+
+// Entry preparation is still sealed. It owns the exact derived setup and
+// generation-owned finite fixture, without creating a runtime or admitting a
+// client. Live checks and finite-consumer closure must precede that transition.
+#[cfg(test)]
+pub(crate) struct PreparedFixedRuntimeEntry {
+    prepared: crate::docker::PreparedManagedDocker,
+    setup: RuntimeSetup,
+    endpoint: Option<BrokerEndpoint>,
+    _fixture: crate::docker::GeneratedInfoFixture,
+}
+#[cfg(test)]
+impl PreparedFixedRuntimeEntry {
+    pub(crate) fn setup(&self) -> &RuntimeSetup {
+        &self.setup
+    }
+    pub(crate) fn finish_without_dispatch(
+        &mut self,
+    ) -> Result<
+        crate::worktree_trust::admission::SettlementOutcome,
+        crate::worktree_trust::admission::SettlementError,
+    > {
+        drop(self.endpoint.take());
+        self.prepared.finish_barrier_without_dispatch()
+    }
+}
+#[cfg(test)]
+pub(crate) struct PreparedFixedRuntimeFailure {
+    pub(crate) prepared: Box<crate::docker::PreparedManagedDocker>,
+    pub(crate) fixture: Box<crate::docker::GeneratedInfoFixture>,
+    pub(crate) error: crate::docker::PreflightError,
 }
 
 /// Runtime lifecycle. `Ready` means the managed Pi was durably launched and is
@@ -282,7 +314,7 @@ pub struct BrokerRuntime {
     web_search: Option<WebSession>,
     /// Host mode's Chrome and bridge, closed before cleanup reconciles.
     host_browser: Option<crate::browser::host::HostBrowser>,
-    lease: Option<HomeLease>,
+    lease: Option<RuntimeLease>,
     home_debt_cleared: usize,
     child: Option<InteractiveChild>,
     pending_pi_report: Option<InteractiveReport>,
@@ -295,6 +327,19 @@ pub struct BrokerRuntime {
     setup: RuntimeInputs,
     phase: RuntimePhase,
     cleanup_reconcile_attempted: bool,
+    #[cfg(test)]
+    active_home_cleanup_confirmed: bool,
+    #[cfg(test)]
+    active_home_fault: bool,
+    #[cfg(test)]
+    fixture_before_pi_report: Option<Box<dyn FnOnce()>>,
+}
+
+enum RuntimeLease {
+    Legacy(HomeLease),
+    // Only prepared generated fixtures can currently enter this lane.
+    #[cfg(test)]
+    Active(Box<super::resources::managed_home::ManagedHome>),
 }
 
 struct RuntimeInputs {
@@ -389,7 +434,7 @@ impl BrokerRuntime {
             web_config: None,
             web_search: None,
             host_browser: None,
-            lease: Some(lease),
+            lease: Some(RuntimeLease::Legacy(lease)),
             home_debt_cleared: 0,
             child: Some(child),
             pending_pi_report: None,
@@ -400,6 +445,9 @@ impl BrokerRuntime {
             setup,
             phase: RuntimePhase::Ready,
             cleanup_reconcile_attempted: false,
+            active_home_cleanup_confirmed: false,
+            active_home_fault: false,
+            fixture_before_pi_report: None,
         }
     }
     /// Compatibility adapter for callers that have not yet queried Docker.
@@ -457,6 +505,27 @@ impl BrokerRuntime {
         Self::begin_with_docker(grant, endpoint, setup, docker)
     }
 
+    #[cfg(test)]
+    pub(crate) fn prepare_fixed_fixture_entry(
+        mut prepared: crate::docker::PreparedManagedDocker,
+        endpoint: BrokerEndpoint,
+        fixture: crate::docker::GeneratedInfoFixture,
+    ) -> Result<PreparedFixedRuntimeEntry, PreparedFixedRuntimeFailure> {
+        match prepared.prepare_fixed_runtime_entry(&endpoint, &fixture) {
+            Ok(setup) => Ok(PreparedFixedRuntimeEntry {
+                prepared,
+                setup,
+                endpoint: Some(endpoint),
+                _fixture: fixture,
+            }),
+            Err(error) => Err(PreparedFixedRuntimeFailure {
+                prepared: Box::new(prepared),
+                fixture: Box::new(fixture),
+                error,
+            }),
+        }
+    }
+
     /// Adopt the same frozen adapter used for cache and endpoint queries. Before
     /// acquiring the lease, all errors return it for explicit child polling.
     /// After acquisition, failures return the complete recovery owner instead.
@@ -481,23 +550,38 @@ impl BrokerRuntime {
             Ok(child) => child,
             Err(_) => return Err(Self::prelease_failure(RuntimeError::Interactive, docker)),
         };
-        // Holding the exclusive lock proves no pithos process uses the home, so
-        // leftover markers are dead runs' debt: cleared only if Docker says no
-        // container mounts the volume.
-        let recovered = HomeLease::broker_recovering(&setup.lease_root, &setup.volume, || {
-            docker
-                .home_mounted(&setup.volume)
-                .map_err(|_| io::Error::other("home volume consumers unknown"))
-        });
-        let (lease, home_debt_cleared) = match recovered {
-            Ok(recovered) => recovered,
-            Err(error) => {
-                let error = match error.kind() {
-                    io::ErrorKind::WouldBlock => RuntimeError::HomeBusy,
-                    io::ErrorKind::ResourceBusy => RuntimeError::HomeMounted,
-                    _ => RuntimeError::Lease,
-                };
-                return Err(Self::prelease_failure(error, docker));
+        let active = docker.active_worktree_admission();
+        if active
+            && (!cfg!(test)
+                || endpoint.host_access() != HostAccess::Offline
+                || grant.permits(Action::Build)
+                || setup.browser.is_some()
+                || setup.postgres.is_some()
+                || setup.stage_root.is_some()
+                || setup.extensions.is_some()
+                || setup.env.is_some())
+        {
+            return Err(Self::prelease_failure(RuntimeError::Lease, docker));
+        }
+        let (lease, home_debt_cleared) = if active {
+            (None, 0)
+        } else {
+            // Only legacy debt can be cleared using a positive current-engine
+            // home-volume absence observation.
+            match HomeLease::broker_recovering(&setup.lease_root, &setup.volume, || {
+                docker
+                    .home_mounted(&setup.volume)
+                    .map_err(|_| io::Error::other("home volume consumers unknown"))
+            }) {
+                Ok((lease, cleared)) => (Some(RuntimeLease::Legacy(lease)), cleared),
+                Err(error) => {
+                    let error = match error.kind() {
+                        io::ErrorKind::WouldBlock => RuntimeError::HomeBusy,
+                        io::ErrorKind::ResourceBusy => RuntimeError::HomeMounted,
+                        _ => RuntimeError::Lease,
+                    };
+                    return Err(Self::prelease_failure(error, docker));
+                }
             }
         };
         let inputs = RuntimeInputs {
@@ -549,7 +633,7 @@ impl BrokerRuntime {
             web_search: None,
             host_browser: None,
             home_debt_cleared,
-            lease: Some(lease),
+            lease,
             child: Some(child),
             pending_pi_report: None,
             pending_terminal_exit_code: None,
@@ -559,12 +643,45 @@ impl BrokerRuntime {
             setup: inputs,
             phase: RuntimePhase::RecoveryRequired,
             cleanup_reconcile_attempted: false,
+            #[cfg(test)]
+            active_home_cleanup_confirmed: false,
+            #[cfg(test)]
+            active_home_fault: false,
+            #[cfg(test)]
+            fixture_before_pi_report: None,
         };
 
-        owner.manifest = match ResourceManifest::open(&setup.manifest_directory, &setup.run_id) {
-            Ok(manifest) => Some(manifest),
-            Err(_) => return Err(owner.build_failure(RuntimeError::Manifest)),
-        };
+        owner.manifest =
+            match ResourceManifest::open_mode(&setup.manifest_directory, &setup.run_id, active) {
+                Ok(manifest) => Some(manifest),
+                Err(_) => return Err(owner.build_failure(RuntimeError::Manifest)),
+            };
+        #[cfg(test)]
+        if active {
+            use super::resources::managed_home::ManagedHome;
+            let docker = owner.docker.as_mut().expect("construction owns Docker");
+            let manifest = owner.manifest.as_ref().expect("construction owns manifest");
+            let origin = match docker.mount_origin() {
+                Ok(origin) => origin,
+                Err(_) => return Err(owner.build_failure(RuntimeError::Docker)),
+            };
+            let home = match ManagedHome::prepare_for_runtime(
+                manifest,
+                docker.active_home_gate(),
+                &owner.setup.volume,
+                origin,
+                docker.fixture_home_scope(),
+            ) {
+                Ok(home) => home,
+                Err(_) => return Err(owner.build_failure(RuntimeError::Lease)),
+            };
+            let mut home = Box::new(home);
+            let result = home.acquire(manifest, docker.active_home_gate());
+            owner.lease = Some(RuntimeLease::Active(home));
+            if result.is_err() {
+                return Err(owner.build_failure(RuntimeError::Lease));
+            }
+        }
         if owner.reconcile().is_err() {
             return Err(owner.build_failure(RuntimeError::Reconcile));
         }
@@ -603,6 +720,26 @@ impl BrokerRuntime {
         self.web_config = Some(config);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_configure_web_search(&mut self) {
+        self.configure_web_search(WebConfig::fixture_unconfigured());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_pending_pi_report(&self) -> bool {
+        self.pending_pi_report.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_before_pi_report(&mut self, callback: impl FnOnce() + 'static) {
+        self.fixture_before_pi_report = Some(Box::new(callback));
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_guard_holder_reaped(&self) -> bool {
+        self.docker
+            .as_ref()
+            .is_some_and(ManagedDocker::fixture_guard_holder_reaped)
+    }
+
     /// Run the synchronous typed preflight, fixed account/home/credential probes,
     /// then durably start Pi. Status service begins when the caller resumes
     /// polling; these existing synchronous probe APIs can each occupy the calling
@@ -623,49 +760,94 @@ impl BrokerRuntime {
             return Err(RuntimeError::State);
         }
         let result = (|| {
+            // The generated active lane currently supports only existing-volume
+            // fixed probes. Host auxiliary helpers and the final Pi are not armed.
+            #[cfg(test)]
+            if matches!(&self.lease, Some(RuntimeLease::Active(_))) && self.web_config.is_some() {
+                return Err(RuntimeError::Lease);
+            }
             let docker = self.docker.as_mut().ok_or(RuntimeError::State)?;
             let manifest = self.manifest.as_mut().ok_or(RuntimeError::State)?;
             let credential = self.credential.as_ref().ok_or(RuntimeError::State)?;
             let child = self.child.as_mut().ok_or(RuntimeError::State)?;
+            #[cfg(test)]
+            let home = match &self.lease {
+                Some(RuntimeLease::Active(home)) => Some(home.as_ref()),
+                _ => None,
+            };
+            #[cfg(test)]
+            let verify_home = |docker: &mut ManagedDocker,
+                               manifest: &ResourceManifest|
+             -> Result<(), RuntimeError> {
+                if let Some(home) = home {
+                    let origin = docker.mount_origin().map_err(|_| RuntimeError::Docker)?;
+                    home.verify_held(
+                        manifest,
+                        docker.active_home_gate(),
+                        &self.setup.volume,
+                        &origin,
+                    )
+                    .map_err(|_| RuntimeError::Lease)?;
+                }
+                Ok(())
+            };
             // A missing home is created and seeded first; existing homes are
             // never modified here and go through admission unchanged.
             progress(StartStep::Home);
+            #[cfg(test)]
+            verify_home(docker, manifest)?;
             docker
-                .provision_home(
+                .provision_home_associated(
                     manifest,
                     PROVISION_REQUEST,
                     &self.setup.volume,
                     &self.setup.image,
                     self.setup.identity,
+                    #[cfg(test)]
+                    home,
                 )
                 .map_err(failed(AdmissionStep::Provision))?;
+            #[cfg(test)]
+            verify_home(docker, manifest)?;
             docker
                 .preflight(&self.setup.volume, &self.setup.image, self.setup.identity)
                 .map_err(failed(AdmissionStep::Preflight))?;
+            #[cfg(test)]
+            verify_home(docker, manifest)?;
             docker
-                .probe_account(
+                .probe_account_associated(
                     manifest,
                     ACCOUNT_REQUEST,
                     &self.setup.image,
                     self.setup.identity,
+                    #[cfg(test)]
+                    home,
                 )
                 .map_err(failed(AdmissionStep::Account))?;
+            #[cfg(test)]
+            verify_home(docker, manifest)?;
             docker
-                .probe_home(
+                .probe_home_associated(
                     manifest,
                     HOME_REQUEST,
                     &self.setup.volume,
                     &self.setup.image,
                     self.setup.identity,
+                    #[cfg(test)]
+                    home,
                 )
                 .map_err(failed(AdmissionStep::Home))?;
+            #[cfg(test)]
+            verify_home(docker, manifest)?;
             docker
-                .probe_credential(
+                .probe_credential_associated(
                     manifest,
                     CREDENTIAL_REQUEST,
                     credential,
                     &self.setup.image,
                     self.setup.identity,
+                    #[cfg(test)]
+                    home,
                 )
                 .map_err(failed(AdmissionStep::Credential))?;
             // Sidecar first: Pi's browser client needs it healthy. Its files
@@ -831,6 +1013,13 @@ impl BrokerRuntime {
                 .chain(self.host_browser.as_ref().map(|host| host.bridge_port()))
                 .collect();
             progress(StartStep::Pi);
+            #[cfg(test)]
+            if let Some(home) = home {
+                verify_home(docker, manifest)?;
+                if !home.permits_pi() {
+                    return Err(RuntimeError::Lease);
+                }
+            }
             docker
                 .start_pi_with_search_socket(
                     manifest,
@@ -854,6 +1043,8 @@ impl BrokerRuntime {
                         env_file: self.pi_env.as_ref().map(PiEnvFile::path),
                     },
                     self.web_search.as_ref().and_then(WebSession::socket_source),
+                    #[cfg(test)]
+                    home,
                 )
                 .map_err(failed(AdmissionStep::Pi))?;
             // Kept for app requests while Pi runs.
@@ -942,6 +1133,16 @@ impl BrokerRuntime {
             return Ok(self.poll_cleanup_inner(false));
         }
 
+        #[cfg(test)]
+        if self.phase == RuntimePhase::Ready
+            && matches!(&self.lease, Some(RuntimeLease::Active(_)))
+            && !self.active_home_binding_valid()
+        {
+            self.active_home_fault = true;
+            self.shutdown.request(ShutdownReason::Requested);
+            self.phase = RuntimePhase::Stopping;
+            return Ok(self.poll_cleanup_inner(false));
+        }
         if self
             .docker
             .as_ref()
@@ -1093,13 +1294,7 @@ impl BrokerRuntime {
             }
             InteractivePoll::Idle => Ok(false),
             InteractivePoll::Finished(report) => {
-                let code = Self::exit_code(&report);
-                self.pending_terminal_exit_code = Some(if self.pi_guard_fault && code == 0 {
-                    1
-                } else {
-                    code
-                });
-                self.pending_pi_report = Some(report);
+                self.retain_pi_report(report);
                 self.record_pending_pi_report()
             }
             InteractivePoll::RestoreFailed(_) | InteractivePoll::UnresolvedReaping(_) => {
@@ -1112,7 +1307,32 @@ impl BrokerRuntime {
         }
     }
 
+    fn retain_pi_report(&mut self, report: InteractiveReport) {
+        let code = Self::exit_code(&report);
+        let lifecycle_fault = self.pi_guard_fault;
+        #[cfg(test)]
+        let lifecycle_fault = lifecycle_fault || self.active_home_fault;
+        self.pending_terminal_exit_code = Some(if lifecycle_fault && code == 0 {
+            1
+        } else {
+            code
+        });
+        self.pending_pi_report = Some(report);
+    }
+
     fn record_pending_pi_report(&mut self) -> Result<bool, RuntimeError> {
+        #[cfg(test)]
+        if let Some(callback) = self.fixture_before_pi_report.take() {
+            callback();
+        }
+        #[cfg(test)]
+        if matches!(&self.lease, Some(RuntimeLease::Active(_))) && !self.active_home_binding_valid()
+        {
+            self.mark_active_home_fault();
+            self.phase = RuntimePhase::RecoveryRequired;
+            self.shutdown.request(ShutdownReason::Requested);
+            return Ok(false);
+        }
         let report = self.pending_pi_report.as_ref().ok_or(RuntimeError::State)?;
         let result = self
             .docker
@@ -1179,6 +1399,60 @@ impl BrokerRuntime {
         }
     }
 
+    #[cfg(test)]
+    fn active_home_binding_valid(&self) -> bool {
+        match (&self.lease, &self.manifest, &self.docker) {
+            (Some(RuntimeLease::Active(home)), Some(manifest), Some(docker)) => home
+                .verify_binding(manifest, docker.active_home_gate())
+                .is_ok(),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_active_home_fault(&mut self) {
+        if self.pi_admitted || self.pending_pi_report.is_some() {
+            self.active_home_fault = true;
+            if self.pending_terminal_exit_code == Some(0) {
+                self.pending_terminal_exit_code = Some(1);
+            }
+            if self.recorded_terminal_exit_code == Some(0) {
+                self.recorded_terminal_exit_code = Some(1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn poll_active_home_local_only(&mut self) -> RuntimePoll {
+        // Invalid home evidence cannot authorize publication or reconciliation,
+        // but must not strand an already-owned interactive or finite child.
+        self.phase = RuntimePhase::RecoveryRequired;
+        self.mark_active_home_fault();
+        let mut running = false;
+        if let Some(child) = self.child.as_mut().filter(|child| child.is_in_flight()) {
+            self.active_home_fault = true;
+            self.shutdown.request(ShutdownReason::Requested);
+            child.request_shutdown(ShutdownReason::Requested);
+            if let Some(docker) = self.docker.as_mut() {
+                docker.invalidate_pi_attach();
+            }
+            match child.poll() {
+                InteractivePoll::Running => running = true,
+                InteractivePoll::Finished(report) => self.retain_pi_report(report),
+                _ => {}
+            }
+        }
+        if let Some(docker) = self.docker.as_mut() {
+            running |= docker.poll_child() == PreflightChildState::Running;
+            running |= docker.poll_retained_guard_clients();
+        }
+        if running {
+            RuntimePoll::Running
+        } else {
+            RuntimePoll::RecoveryRequired
+        }
+    }
+
     fn poll_cleanup_inner(&mut self, explicit_retry: bool) -> RuntimePoll {
         drop(self.endpoint.take());
         drop(self.web_search.take());
@@ -1188,13 +1462,29 @@ impl BrokerRuntime {
         if self.phase != RuntimePhase::RecoveryRequired {
             self.phase = RuntimePhase::Stopping;
         }
+        // Retain the exact active home association through consumer cleanup.
+        // Do not reopen a missing, poisoned or replaced manifest yet.
+        #[cfg(test)]
+        if self
+            .docker
+            .as_ref()
+            .is_some_and(ManagedDocker::active_worktree_admission)
+            && !matches!(&self.lease, Some(RuntimeLease::Legacy(_)))
+            && !self.active_home_binding_valid()
+        {
+            return self.poll_active_home_local_only();
+        }
 
         // Construction may have failed while opening the manifest, before any
         // credential or Docker mutation. Explicit recovery can retry that same
         // run's private directory once the host has restored it. The same
         // reopen also repairs a poisoned exit-report or settlement write;
         // neither path fabricates an observation or adopts a different run.
+        let can_reopen = true;
+        #[cfg(test)]
+        let can_reopen = can_reopen && !matches!(&self.lease, Some(RuntimeLease::Active(_)));
         if explicit_retry
+            && can_reopen
             && (self.manifest.is_none()
                 || self.pending_pi_report.is_some()
                 || self
@@ -1219,6 +1509,11 @@ impl BrokerRuntime {
             Err(_) => return RuntimePoll::RecoveryRequired,
         }
 
+        #[cfg(test)]
+        if matches!(&self.lease, Some(RuntimeLease::Active(_))) && !self.active_home_binding_valid()
+        {
+            return self.poll_active_home_local_only();
+        }
         let Some(docker) = self.docker.as_mut() else {
             self.phase = RuntimePhase::RecoveryRequired;
             return RuntimePoll::RecoveryRequired;
@@ -1237,13 +1532,34 @@ impl BrokerRuntime {
 
         if explicit_retry {
             self.cleanup_reconcile_attempted = false;
+            #[cfg(test)]
+            {
+                self.active_home_cleanup_confirmed = false;
+            }
         }
         if !self.cleanup_reconcile_attempted {
             self.cleanup_reconcile_attempted = true;
             if self.reconcile().is_err() {
                 self.phase = RuntimePhase::RecoveryRequired;
+                #[cfg(test)]
+                if matches!(&self.lease, Some(RuntimeLease::Active(_)))
+                    && !self.active_home_binding_valid()
+                {
+                    return self.poll_active_home_local_only();
+                }
                 return RuntimePoll::RecoveryRequired;
             }
+            #[cfg(test)]
+            {
+                self.active_home_cleanup_confirmed = true;
+            }
+        }
+        #[cfg(test)]
+        if matches!(&self.lease, Some(RuntimeLease::Active(_)))
+            && !self.active_home_cleanup_confirmed
+        {
+            self.phase = RuntimePhase::RecoveryRequired;
+            return RuntimePoll::RecoveryRequired;
         }
         let settled = self
             .manifest
@@ -1260,6 +1576,11 @@ impl BrokerRuntime {
             return RuntimePoll::RecoveryRequired;
         }
 
+        #[cfg(test)]
+        if matches!(&self.lease, Some(RuntimeLease::Active(_))) && !self.active_home_binding_valid()
+        {
+            return self.poll_active_home_local_only();
+        }
         if let Some(credential) = self.credential.as_mut() {
             if credential.cleanup().is_err() {
                 self.phase = RuntimePhase::RecoveryRequired;
@@ -1329,12 +1650,14 @@ impl BrokerRuntime {
             self.phase = RuntimePhase::RecoveryRequired;
             return RuntimePoll::RecoveryRequired;
         }
-        let Some(lease) = self.lease.take() else {
+        if self.finish_home().is_err() {
             self.phase = RuntimePhase::RecoveryRequired;
-            return RuntimePoll::RecoveryRequired;
-        };
-        if lease.finish().is_err() {
-            self.phase = RuntimePhase::RecoveryRequired;
+            #[cfg(test)]
+            if matches!(&self.lease, Some(RuntimeLease::Active(_)))
+                && !self.active_home_binding_valid()
+            {
+                self.mark_active_home_fault();
+            }
             return RuntimePoll::RecoveryRequired;
         }
         // Decide signal precedence only after durable Pi evidence, daemon
@@ -1353,11 +1676,36 @@ impl BrokerRuntime {
         RuntimePoll::Complete
     }
 
+    fn finish_home(&mut self) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        if let Some(RuntimeLease::Active(home)) = &mut self.lease {
+            let docker = self.docker.as_mut().ok_or(RuntimeError::Cleanup)?;
+            let manifest = self.manifest.as_ref().ok_or(RuntimeError::Cleanup)?;
+            let origin = docker
+                .active_home_cleanup_origin()
+                .map_err(|_| RuntimeError::Cleanup)?;
+            return home
+                .finish_consumers(manifest, docker.active_home_gate(), &origin)
+                .map_err(|_| RuntimeError::Cleanup);
+        }
+        let Some(RuntimeLease::Legacy(lease)) = self.lease.take() else {
+            return Err(RuntimeError::Cleanup);
+        };
+        lease.finish().map_err(|_| RuntimeError::Cleanup)
+    }
+
     fn reconcile(&mut self) -> Result<(), RuntimeError> {
         self.docker
             .as_mut()
             .ok_or(RuntimeError::State)?
-            .reconcile_resources(self.manifest.as_mut().ok_or(RuntimeError::State)?)
+            .reconcile_probes_associated(
+                self.manifest.as_mut().ok_or(RuntimeError::State)?,
+                #[cfg(test)]
+                match &self.lease {
+                    Some(RuntimeLease::Active(home)) => Some(home.as_ref()),
+                    _ => None,
+                },
+            )
             .map_err(|_| RuntimeError::Reconcile)
     }
 

@@ -32,6 +32,14 @@ pub(in crate::docker) trait GuardDocker {
     fn origin(&mut self) -> io::Result<EngineOrigin>;
     fn query(&mut self, args: &[&str]) -> io::Result<Vec<u8>>;
     fn command(&mut self, args: &[OsString]) -> io::Result<Command>;
+    #[cfg(test)]
+    fn verify_associated_startup(&self) -> io::Result<()> {
+        Ok(())
+    }
+    #[cfg(test)]
+    fn verify_associated_cleanup(&self) -> io::Result<()> {
+        self.verify_associated_startup()
+    }
     /// The managed reconciler charges finite removal dispatch to its shared
     /// scheduling budget. Plain owners keep their existing finite limit.
     fn removal_limits(&mut self, base: Limits) -> io::Result<Limits> {
@@ -197,11 +205,15 @@ impl Member {
         if reserved.claim() != claim || !reserved.matches_origin(&origin) {
             return Err(refused());
         }
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         run.advance(kind, PlainPhase::CreateOpen)?;
         reserved.begin_create()?;
         let mut command = docker.command(&self.plan.args(&claim)?)?;
         require_origin(docker, &origin)?;
         reserved.verify_sources()?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         self.create_no_exec = false;
         let result = worker.execute(&mut command);
         if worker.is_in_flight() {
@@ -222,12 +234,16 @@ impl Member {
             .and_then(create_id)
             .ok_or_else(refused)?;
         require_origin(docker, &origin)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         reserved.record_created(&id)?;
         run.advance(kind, PlainPhase::CreatedClosed(id.clone()))?;
         let observation = inspect(docker, &id)?;
         self.plan.inspect_created(&observation, &id, &claim)?;
         let (configured, effective) = self.plan.mounts.observe(&observation, &[])?;
         require_origin(docker, &origin)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         let reserved = self.reserved.take().ok_or_else(refused)?;
         self.pending = Some(reserved.complete_creation(&configured, &effective)?);
         Ok(id)
@@ -256,10 +272,14 @@ impl Member {
         self.plan
             .inspect_created(&inspect(docker, id)?, id, &claim)?;
         pending.verify_sources()?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         run.advance(kind, PlainPhase::AttachOpen(id.into()))?;
         let command = docker.command(&["start".into(), "-ai".into(), id.into()])?;
         require_origin(docker, &origin)?;
         pending.verify_sources()?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         Ok(command)
     }
     fn publish_create_for_cleanup(
@@ -283,6 +303,8 @@ impl Member {
             .and_then(create_id)
             .ok_or_else(refused)?;
         require_origin(docker, &run.spec().origin)?;
+        #[cfg(test)]
+        docker.verify_associated_cleanup()?;
         self.pending
             .as_mut()
             .ok_or_else(refused)?
@@ -332,6 +354,8 @@ fn settle_member(
     pending: &mut Option<PendingUse>,
     removal_attempted: &mut bool,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    docker.verify_associated_cleanup()?;
     run.verify_gate(gate)?;
     run.retry_uncertain()?;
     if kind == MemberKind::Holder && !run.dependencies_closed() {
@@ -371,6 +395,8 @@ fn settle_member(
                 if !matches!(phase, PlainPhase::Removed(_)) || !absent(docker, &id)? {
                     return Err(error);
                 }
+                #[cfg(test)]
+                docker.verify_associated_cleanup()?;
                 AdmissionTxn::open_active(gate)?.confirm_settled_claim(&claim, &id)?;
                 return run.mark_settled(kind);
             }
@@ -395,6 +421,8 @@ fn settle_member(
         let pending = pending.as_ref().ok_or_else(refused)?;
         pending.verify_removal_receipt(&claim, &origin, &id)?;
         inspect_closed(docker, &id, &name, &image, &claim)?;
+        #[cfg(test)]
+        docker.verify_associated_cleanup()?;
         run.advance(kind, PlainPhase::RemovalOpen(id.clone()))?;
         let mut command = docker.command(&["container".into(), "rm".into(), id.clone().into()])?;
         require_origin(docker, &origin)?;
@@ -402,6 +430,8 @@ fn settle_member(
         pending.verify_removal_receipt(&claim, &origin, &id)?;
         let limits = docker.removal_limits(Limits::default())?;
         *control = Supervisor::new(limits, Shutdown::new()).map_err(io::Error::other)?;
+        #[cfg(test)]
+        docker.verify_associated_cleanup()?;
         // A failed budget or supervisor setup has not dispatched removal.
         *removal_attempted = true;
         let result = control.execute(&mut command);
@@ -416,14 +446,23 @@ fn settle_member(
     if !absent(docker, &id)? {
         return Err(refused());
     }
+    #[cfg(test)]
+    docker.verify_associated_cleanup()?;
     if !matches!(phase, PlainPhase::Removed(_)) {
         run.advance(kind, PlainPhase::Removed(id.clone()))?;
     }
     pending
         .as_mut()
         .ok_or_else(refused)?
-        .settle_closed(&origin, |args| docker.query(args))
+        .settle_closed(&origin, |args| {
+            let bytes = docker.query(args)?;
+            #[cfg(test)]
+            docker.verify_associated_cleanup()?;
+            Ok(bytes)
+        })
         .map_err(io::Error::other)?;
+    #[cfg(test)]
+    docker.verify_associated_cleanup()?;
     run.mark_settled(kind)?;
     *pending = None;
     Ok(())
@@ -590,9 +629,13 @@ impl ActiveGuard {
         protected.push(std::env::current_exe()?);
         protected.extend(crate::web_search::dynamic_control_paths()?);
         let txn = AdmissionTxn::open_active(gate)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         txn.recover_released_prepared()?;
         let binds = plan.mounts.host_binds().cloned().collect::<Vec<_>>();
         let reserved = txn.reserve_helper_with_controls(&binds, origin.clone(), &protected)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         let run = GuardRun::prepare(
             gate,
             RecordSpec {
@@ -714,18 +757,25 @@ impl ActiveGuard {
         self.run.is_settled()
     }
     fn poll_holder(&mut self) -> bool {
-        let healthy = match self.holder_client.poll() {
-            Poll::Running => self.holder_client.healthy_held_input(),
+        self.poll_holder_local().0
+    }
+    // Healthy held input is intentional ownership, not finite cleanup progress.
+    fn poll_holder_local(&mut self) -> (bool, bool) {
+        let (healthy, progressing) = match self.holder_client.poll() {
+            Poll::Running => {
+                let healthy = self.holder_client.healthy_held_input();
+                (healthy, !healthy)
+            }
             Poll::Finished(report) => {
                 self.holder.attach_report = Some(report);
-                false
+                (false, false)
             }
-            _ => false,
+            _ => (false, false),
         };
         if !healthy {
             self.invalidate();
         }
-        healthy
+        (healthy, progressing)
     }
     fn live_holder(&mut self, docker: &mut impl GuardDocker) -> io::Result<String> {
         if self.invalidated {
@@ -770,6 +820,8 @@ impl ActiveGuard {
         let id = self.live_holder(docker)?;
         let mut command = docker.command(&exec_args(&id, mode))?;
         require_origin(docker, &self.run.spec().origin)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         let report = match input {
             Some(bytes) => self.worker.execute_with_input(&mut command, bytes),
             None => self.worker.execute(&mut command),
@@ -854,10 +906,14 @@ impl ActiveGuard {
         let plan = GuardPlan::rules(&name, &self.holder.plan.image, &holder, &self.image_volumes)?;
         let origin = self.run.spec().origin.clone();
         let txn = AdmissionTxn::open_active(gate)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         let binds = plan.mounts.host_binds().cloned().collect::<Vec<_>>();
         let reserved = txn.reserve_helper_with_controls(&binds, origin.clone(), &self.protected)?;
         let claim = reserved.claim().to_owned();
         self.rules = Some(Member::new(plan, reserved));
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         if let Err(error) = self.run.associate_rules(claim, name) {
             self.rules.as_mut().unwrap().release_reservation();
             return Err(error);
@@ -880,6 +936,8 @@ impl ActiveGuard {
             .ok_or_else(refused)?
             .verify_sources()?;
         require_origin(docker, &origin)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         rules.attach_no_exec = false;
         let result = self.rules_client.execute_with_input(&mut command, input);
         if self.rules_client.is_in_flight() {
@@ -892,6 +950,8 @@ impl ActiveGuard {
             }
             _ => {}
         }
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         rules.publish_attach_for_cleanup(&mut self.run, MemberKind::Rules)?;
         require_origin(docker, &origin)?;
         let success = rules.attach_report.as_ref().is_some_and(successful)
@@ -963,6 +1023,8 @@ impl ActiveGuard {
         manifest: &crate::broker::resources::ResourceManifest,
     ) -> io::Result<String> {
         let id = self.ready_holder(docker)?;
+        #[cfg(test)]
+        docker.verify_associated_startup()?;
         if let Err(error) = self.run.link_managed(manifest) {
             self.invalidate();
             return Err(error);
@@ -983,6 +1045,11 @@ impl ActiveGuard {
         self.live_holder(docker)?;
         Ok(())
     }
+    #[cfg(test)]
+    pub(in crate::docker) fn fixture_holder_reaped(&self) -> bool {
+        !self.holder_client.is_in_flight() && self.holder.attach_report.is_some()
+    }
+
     pub(in crate::docker) fn observe_managed_closed(
         &mut self,
         manifest: &crate::broker::resources::ResourceManifest,
@@ -990,15 +1057,12 @@ impl ActiveGuard {
         self.run.retry_uncertain()?;
         self.run.observe_managed_closed(manifest)
     }
-    pub(in crate::docker) fn cleanup(
-        &mut self,
-        gate: &TransitionGate,
-        docker: &mut impl GuardDocker,
-    ) -> io::Result<()> {
-        self.invalidate();
-        self.run.verify_gate(gate)?;
-        self.run.retry_uncertain()?;
-        if let Poll::Finished(report) = self.worker.poll() {
+    // Poll local handles without publishing durable closure or sending EOF to
+    // the held namespace. A healthy holder must outlive its consumers.
+    pub(in crate::docker) fn poll_retained_clients(&mut self) -> io::Result<bool> {
+        let worker = self.worker.poll();
+        let mut running = matches!(worker, Poll::Running);
+        if let Poll::Finished(report) = worker {
             match self.create_flight.take() {
                 Some(MemberKind::Holder) => self.holder.create_report = Some(report),
                 Some(MemberKind::Rules) => {
@@ -1007,20 +1071,34 @@ impl ActiveGuard {
                 None => {}
             }
         }
-        if self.worker.is_in_flight() {
-            return Err(refused());
-        }
-        if let Poll::Finished(report) = self.rules_client.poll() {
+        let rules = self.rules_client.poll();
+        running |= matches!(rules, Poll::Running);
+        if let Poll::Finished(report) = rules {
             self.rules.as_mut().ok_or_else(refused)?.attach_report = Some(report);
         }
-        if self.rules_client.is_in_flight() {
-            return Err(refused());
+        running |= matches!(self.control.poll(), Poll::Running);
+        if self.holder_client.is_in_flight() {
+            running |= self.poll_holder_local().1;
         }
-        if self.control.is_in_flight() {
-            let _ = self.control.poll();
-            if self.control.is_in_flight() {
-                return Err(refused());
-            }
+        Ok(running)
+    }
+
+    pub(in crate::docker) fn cleanup(
+        &mut self,
+        gate: &TransitionGate,
+        docker: &mut impl GuardDocker,
+    ) -> io::Result<()> {
+        self.invalidate();
+        self.poll_retained_clients()?;
+        #[cfg(test)]
+        docker.verify_associated_cleanup()?;
+        self.run.verify_gate(gate)?;
+        self.run.retry_uncertain()?;
+        if self.worker.is_in_flight()
+            || self.rules_client.is_in_flight()
+            || self.control.is_in_flight()
+        {
+            return Err(refused());
         }
         if let Some(rules) = self.rules.as_mut() {
             // The association can fail before Store records an uncertain
@@ -1040,6 +1118,8 @@ impl ActiveGuard {
                 self.run.associate_rules(claim, rules.plan.name.clone())?;
             }
             rules.publish_create_for_cleanup(&mut self.run, MemberKind::Rules, docker)?;
+            #[cfg(test)]
+            docker.verify_associated_cleanup()?;
             rules.publish_attach_for_cleanup(&mut self.run, MemberKind::Rules)?;
             rules.settle(
                 gate,
@@ -1054,6 +1134,8 @@ impl ActiveGuard {
         }
         self.holder
             .publish_create_for_cleanup(&mut self.run, MemberKind::Holder, docker)?;
+        #[cfg(test)]
+        docker.verify_associated_cleanup()?;
         if self.holder_client.is_in_flight() {
             let _ = self.holder_client.close_held_input();
             let deadline = Instant::now() + STOP_TIMEOUT + Duration::from_secs(2);
@@ -1065,6 +1147,8 @@ impl ActiveGuard {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        #[cfg(test)]
+        docker.verify_associated_cleanup()?;
         self.holder
             .publish_attach_for_cleanup(&mut self.run, MemberKind::Holder)?;
         self.holder.settle(

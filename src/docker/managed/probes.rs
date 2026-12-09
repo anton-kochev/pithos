@@ -7,6 +7,8 @@
 //! arbitrary Docker commands.
 
 use super::*;
+#[cfg(test)]
+use crate::broker::resources::managed_home::ManagedHome;
 use crate::broker::transport::HostAccess;
 use crate::broker::{
     journal::State,
@@ -815,16 +817,35 @@ fn pi_credential_source(inputs: &PiInputs<'_>) -> Result<String, ProbeError> {
 // One budget shared by every info/list/inspect/rm call in a cleanup attempt.
 // Reserve the additive worst case, including stopping/reaping/drainage, before
 // starting another command. Scheduling and kernel stalls are not hard-bounded.
-struct CleanupBudget {
+struct CleanupBudget<'home> {
     deadline: std::time::Instant,
     calls_left: usize,
+    #[cfg(test)]
+    home: Option<&'home ManagedHome>,
+    #[cfg(not(test))]
+    _home: std::marker::PhantomData<&'home ()>,
 }
-impl CleanupBudget {
+impl<'home> CleanupBudget<'home> {
     fn new() -> Self {
         Self {
             deadline: std::time::Instant::now() + Duration::from_secs(32),
             calls_left: 128,
+            #[cfg(test)]
+            home: None,
+            #[cfg(not(test))]
+            _home: std::marker::PhantomData,
         }
+    }
+    fn verify_association(
+        &self,
+        _resources: &ResourceManifest,
+        _gate: &crate::worktree_trust::transition::TransitionGate,
+    ) -> Result<(), ProbeError> {
+        #[cfg(test)]
+        if let Some(home) = self.home {
+            home.verify_binding(_resources, _gate)?;
+        }
+        Ok(())
     }
     fn account_for_guards<'a>(
         &mut self,
@@ -922,7 +943,15 @@ impl ManagedDocker {
         request: &str,
         inputs: PiInputs<'_>,
     ) -> Result<(), ProbeError> {
-        self.start_pi_with_search_socket(resources, child, request, inputs, None)
+        self.start_pi_with_search_socket(
+            resources,
+            child,
+            request,
+            inputs,
+            None,
+            #[cfg(test)]
+            None,
+        )
     }
 
     pub(crate) fn start_pi_with_search_socket(
@@ -932,6 +961,7 @@ impl ManagedDocker {
         request: &str,
         inputs: PiInputs<'_>,
         web_search_socket: Option<&Path>,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(), ProbeError> {
         if self.has_child()
             || self.active_probe.is_some()
@@ -1139,6 +1169,8 @@ impl ManagedDocker {
                     &holder_options,
                     expected.as_deref(),
                     ports,
+                    #[cfg(test)]
+                    home,
                 )?;
                 (None, id, Some(claim))
             } else {
@@ -1281,6 +1313,19 @@ impl ManagedDocker {
                 .recheck(self)
                 .map_err(|_| PreflightError::Changed)?;
         }
+        #[cfg(test)]
+        let verify_parent =
+            |docker: &Self, resources: &ResourceManifest| -> Result<(), ProbeError> {
+                if let Some(home) = home {
+                    let debt = resources
+                        .guard(GuardParentKind::Pi)
+                        .ok_or(ProbeError::Indeterminate)?;
+                    home.verify_pi_guard_dispatch(resources, &docker.transition, debt)?;
+                }
+                Ok(())
+            };
+        #[cfg(test)]
+        verify_parent(self, resources)?;
         let reserved = match (admission, active_origin) {
             (Some(admission), Some(origin)) => {
                 let reserved = self.reserve_pi_mounts(
@@ -1300,14 +1345,26 @@ impl ManagedDocker {
             (None, None) => None,
             _ => return Err(ProbeError::Indeterminate),
         };
+        #[cfg(test)]
+        verify_parent(self, resources)?;
         resources.begin(r.clone())?;
         if let Some(guard) = guard {
             self.guards.push((r.name.clone(), guard));
         }
         if let Some(reserved) = reserved {
             if r.guard_claim().is_some() {
-                if let Err(error) = self.link_active_pi_guard(resources) {
-                    self.finish_pi_no_spawn(resources, &mut r, reserved)?;
+                if let Err(error) = self.link_active_pi_guard(
+                    resources,
+                    #[cfg(test)]
+                    home.map(|home| (home, &r)),
+                ) {
+                    self.finish_pi_no_spawn(
+                        resources,
+                        &mut r,
+                        reserved,
+                        #[cfg(test)]
+                        home,
+                    )?;
                     return Err(error);
                 }
             }
@@ -1317,10 +1374,19 @@ impl ManagedDocker {
                 &args,
                 reserved,
                 active_mounts.as_ref().ok_or(ProbeError::Admission)?,
+                #[cfg(test)]
+                home,
             )?;
             self.pi_mount_use = Some((r.name.clone(), pending));
         }
-        self.start_pi_child(resources, child, r, args)
+        self.start_pi_child(
+            resources,
+            child,
+            r,
+            args,
+            #[cfg(test)]
+            home,
+        )
     }
 
     fn reserve_pi_mounts(
@@ -1365,6 +1431,7 @@ impl ManagedDocker {
         child: &mut InteractiveChild,
         mut r: Resource,
         mut args: Vec<String>,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(), ProbeError> {
         let split = r.mount_claim().is_some();
         let mut attached_network = None;
@@ -1399,6 +1466,10 @@ impl ManagedDocker {
             }
             // A completed create is not evidence of attach closure. Persist
             // the new local ownership before the exact-ID start can execute.
+            #[cfg(test)]
+            if let Some(home) = home {
+                home.verify_binding(resources, &self.transition)?;
+            }
             r.local_reaped = false;
             if let Err(error) = resources.update(r.clone()) {
                 // Failed barrier: no attach was attempted. Remember this
@@ -1431,11 +1502,26 @@ impl ManagedDocker {
                     .1
                     .verify_sources()
                     .map_err(|_| PreflightError::WorktreeAdmission)?;
+                #[cfg(test)]
+                if let Some(home) = home {
+                    let origin = crate::worktree_trust::admission::EngineOrigin::from_digest(
+                        self.selection_digest(),
+                        self.daemon_id.clone().ok_or(PreflightError::Unavailable)?,
+                    )
+                    .map_err(|_| ProbeError::Indeterminate)?;
+                    home.verify_pi_dispatch(resources, &self.transition, &origin, &r)?;
+                }
                 Ok(())
             })();
             if let Err(error) = final_check {
                 r.local_reaped = true;
-                self.persist_pi_startup(resources, r, None)?;
+                self.persist_pi_startup_associated(
+                    resources,
+                    r,
+                    None,
+                    #[cfg(test)]
+                    home,
+                )?;
                 return Err(error);
             }
             args = vec!["start".into(), "-ai".into(), id];
@@ -1465,7 +1551,13 @@ impl ManagedDocker {
                 if split {
                     // The attach did not execute, but the exact created ID
                     // remains owned until original-engine removal is proved.
-                    self.persist_pi_startup(resources, r, None)?;
+                    self.persist_pi_startup_associated(
+                        resources,
+                        r,
+                        None,
+                        #[cfg(test)]
+                        home,
+                    )?;
                 } else {
                     r.not_spawned = true;
                     r.removed = true;
@@ -1729,18 +1821,36 @@ impl ManagedDocker {
     /// Each call reserves stopping/reaping/drainage time. This cannot bound
     /// kernel/spawn/filesystem stalls or scheduler delays (see Supervisor).
     pub fn reconcile_probes(&mut self, resources: &mut ResourceManifest) -> Result<(), ProbeError> {
+        self.reconcile_probes_associated(
+            resources,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn reconcile_probes_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        #[cfg(test)] home: Option<&ManagedHome>,
+    ) -> Result<(), ProbeError> {
+        let mut budget = CleanupBudget::new();
+        #[cfg(test)]
+        {
+            budget.home = home;
+        }
+        budget.verify_association(resources, &self.transition)?;
         if self.has_child() || self.active_pi.is_some() {
             return Err(PreflightError::ChildPending.into());
         }
         self.release_detached_live_for_cleanup(resources)?;
         self.retry_pi_startup(resources)?;
-        self.reconcile_claimed_probe_reap(resources)?;
+        self.reconcile_claimed_probe_reap_associated(resources, &mut budget)?;
+        budget.verify_association(resources, &self.transition)?;
         if self.transition.state() == crate::worktree_trust::transition::PolicyState::Active {
             crate::worktree_trust::admission::AdmissionTxn::open_active(&self.transition)
                 .and_then(|txn| txn.recover_released_prepared())
                 .map_err(|_| ProbeError::Indeterminate)?;
         }
-        let mut budget = CleanupBudget::new();
         // Close the interactive consumer before the detached sibling so the
         // retained Pi receipt can settle independently. Networks come last.
         let mut ordered = resources.resources().to_vec();
@@ -1757,6 +1867,7 @@ impl ManagedDocker {
             _ => 1,
         });
         for mut r in ordered {
+            budget.verify_association(resources, &self.transition)?;
             if std::time::Instant::now() >= budget.deadline {
                 return Err(ProbeError::Indeterminate);
             }
@@ -1785,6 +1896,7 @@ impl ManagedDocker {
                         .ok_or(ProbeError::Indeterminate)?;
                     self.settle_active_guard_claim(resources, &mut budget, kind, claim)?
                 }
+                budget.verify_association(resources, &self.transition)?;
                 resources.finish(&r.request_id, r.reconciled_state())?;
                 continue;
             }
@@ -1811,6 +1923,7 @@ impl ManagedDocker {
                     .ok_or(ProbeError::Indeterminate)?;
                 self.settle_active_guard_claim(resources, &mut budget, kind, claim)?;
             }
+            budget.verify_association(resources, &self.transition)?;
             resources.finish(&r.request_id, r.reconciled_state())?;
         }
         // A prospective parent association can fail before creating its
@@ -1827,6 +1940,7 @@ impl ManagedDocker {
             &mut budget,
             crate::broker::resources::GuardParentKind::Postgres,
         )?;
+        budget.verify_association(resources, &self.transition)?;
         if resources.is_settled() && self.guard_owners.is_empty() && self.app_mount_use.is_none() {
             Ok(())
         } else {
@@ -1857,6 +1971,26 @@ impl ManagedDocker {
         image: &ImmutableImageId,
         identity: HostIdentity,
     ) -> Result<ProbeObservation, ProbeError> {
+        self.probe_home_associated(
+            resources,
+            request,
+            volume,
+            image,
+            identity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn probe_home_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        request: &str,
+        volume: &VolumeName,
+        image: &ImmutableImageId,
+        identity: HostIdentity,
+        #[cfg(test)] home: Option<&ManagedHome>,
+    ) -> Result<ProbeObservation, ProbeError> {
         let program = vec![
             "-I".into(),
             "-S".into(),
@@ -1883,7 +2017,14 @@ impl ManagedDocker {
         if self.inspect_volume(volume)? != before {
             return Err(PreflightError::Changed.into());
         }
-        self.run_probe(resources, request, spec, program)?;
+        self.run_probe(
+            resources,
+            request,
+            spec,
+            program,
+            #[cfg(test)]
+            home,
+        )?;
         if self.inspect_volume(volume)? != before {
             return Err(PreflightError::Changed.into());
         }
@@ -1907,9 +2048,34 @@ impl ManagedDocker {
         image: &ImmutableImageId,
         identity: HostIdentity,
     ) -> Result<(), ProbeError> {
+        self.provision_home_associated(
+            resources,
+            request,
+            volume,
+            image,
+            identity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn provision_home_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        request: &str,
+        volume: &VolumeName,
+        image: &ImmutableImageId,
+        identity: HostIdentity,
+        #[cfg(test)] home: Option<&ManagedHome>,
+    ) -> Result<(), ProbeError> {
         let bytes = self.query(&["volume", "ls", "--format", "{{json .Name}}"])?;
         let created = !json_lines(&bytes)?.contains(volume.as_str());
         if created {
+            // The active lane has no durable owner for a volume-create
+            // mutation yet. A generic query result cannot settle that debt.
+            if self.active_worktree_admission() {
+                return Err(PreflightError::WorktreeAdmission.into());
+            }
             let label = format!("{HOME_LABEL}={HOME_LABEL_VALUE}");
             self.query(&["volume", "create", "--label", &label, volume.as_str()])?;
         }
@@ -1935,7 +2101,14 @@ impl ManagedDocker {
         if resources.known(request, &spec)? {
             return Err(ProbeError::Existing);
         }
-        self.run_probe(resources, request, spec, program)?;
+        self.run_probe(
+            resources,
+            request,
+            spec,
+            program,
+            #[cfg(test)]
+            home,
+        )?;
         Ok(())
     }
 
@@ -1965,6 +2138,26 @@ impl ManagedDocker {
         credential: &crate::broker::credential::RunCredential,
         image: &ImmutableImageId,
         identity: HostIdentity,
+    ) -> Result<ProbeObservation, ProbeError> {
+        self.probe_credential_associated(
+            resources,
+            request,
+            credential,
+            image,
+            identity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn probe_credential_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        request: &str,
+        credential: &crate::broker::credential::RunCredential,
+        image: &ImmutableImageId,
+        identity: HostIdentity,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<ProbeObservation, ProbeError> {
         let argv = credential
             .probe_argv(identity, image.as_str())
@@ -2003,7 +2196,14 @@ impl ManagedDocker {
         }
         self.probe_image(image, identity)?;
         credential.mount_arg().map_err(|_| ProbeError::Credential)?;
-        self.run_probe(resources, request, spec, program)?;
+        self.run_probe(
+            resources,
+            request,
+            spec,
+            program,
+            #[cfg(test)]
+            home,
+        )?;
         Ok(ProbeObservation {
             image: image.clone(),
             identity,
@@ -2022,6 +2222,24 @@ impl ManagedDocker {
         image: &ImmutableImageId,
         identity: HostIdentity,
     ) -> Result<ProbeObservation, ProbeError> {
+        self.probe_account_associated(
+            resources,
+            request_id,
+            image,
+            identity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn probe_account_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        request_id: &str,
+        image: &ImmutableImageId,
+        identity: HostIdentity,
+        #[cfg(test)] home: Option<&ManagedHome>,
+    ) -> Result<ProbeObservation, ProbeError> {
         let program = vec![
             "-I".into(),
             "-S".into(),
@@ -2035,7 +2253,14 @@ impl ManagedDocker {
             return Err(ProbeError::Existing);
         }
         self.probe_image(image, identity)?;
-        self.run_probe(resources, request_id, spec, program)?;
+        self.run_probe(
+            resources,
+            request_id,
+            spec,
+            program,
+            #[cfg(test)]
+            home,
+        )?;
         Ok(ProbeObservation {
             image: image.clone(),
             identity,
@@ -2105,6 +2330,7 @@ impl ManagedDocker {
         args: &[String],
         mut reserved: crate::worktree_trust::admission::ReservedPi,
         mounts: &MountPlan,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<crate::worktree_trust::admission::PendingUse, ProbeError> {
         if !matches!(&r.spec.operation, ProbeKind::Pi { mount_claim: Some(claim), .. } if claim == reserved.claim())
             || args.first().map(String::as_str) != Some("run")
@@ -2149,8 +2375,21 @@ impl ManagedDocker {
             &volume,
         )
         .map_err(|_| ProbeError::Indeterminate)?;
+        #[cfg(test)]
+        if let Some(home) = home {
+            if let Err(error) = home.verify_pi_dispatch(resources, &self.transition, &origin, r) {
+                self.finish_pi_no_spawn(resources, r, reserved, Some(home))?;
+                return Err(error.into());
+            }
+        }
         if reserved.begin_create().is_err() {
-            self.finish_pi_no_spawn(resources, r, reserved)?;
+            self.finish_pi_no_spawn(
+                resources,
+                r,
+                reserved,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(PreflightError::WorktreeAdmission.into());
         }
         let mut create = args.to_vec();
@@ -2169,10 +2408,20 @@ impl ManagedDocker {
             reserved
                 .verify_sources()
                 .map_err(|_| PreflightError::WorktreeAdmission)?;
+            #[cfg(test)]
+            if let Some(home) = home {
+                home.verify_pi_dispatch(resources, &self.transition, &origin, r)?;
+            }
             Ok(())
         })();
         if let Err(error) = final_check {
-            self.finish_pi_no_spawn(resources, r, reserved)?;
+            self.finish_pi_no_spawn(
+                resources,
+                r,
+                reserved,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(error);
         }
         let report = self.execute_claimed_client(&mut command);
@@ -2190,7 +2439,13 @@ impl ManagedDocker {
                 | crate::lifecycle::Error::Spawn(_)
                 | crate::lifecycle::Error::InvalidLimits)
         ) {
-            self.finish_pi_no_spawn(resources, r, reserved)?;
+            self.finish_pi_no_spawn(
+                resources,
+                r,
+                reserved,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(ProbeError::Failed);
         }
         // No attach has been attempted. Retain positive create-client
@@ -2201,7 +2456,13 @@ impl ManagedDocker {
         r.local_reaped = true;
         let id = report.as_ref().ok().and_then(confirmed_create_id);
         let Some(id) = id else {
-            self.persist_pi_startup(resources, r.clone(), None)?;
+            self.persist_pi_startup_associated(
+                resources,
+                r.clone(),
+                None,
+                #[cfg(test)]
+                home,
+            )?;
             return Err(ProbeError::Indeterminate);
         };
         let mut budget = CleanupBudget::new();
@@ -2214,6 +2475,17 @@ impl ManagedDocker {
             return Err(PreflightError::Changed.into());
         }
         r.observed_id = Some(id.clone());
+        #[cfg(test)]
+        if let Some(home) = home {
+            if let Err(error) = home.verify_binding(resources, &self.transition) {
+                self.pi_startup_evidence = Some(PiStartupEvidence::new(
+                    resources,
+                    r.clone(),
+                    Some(reserved.retain_for_cleanup()),
+                ));
+                return Err(error.into());
+            }
+        }
         if reserved.record_created(&id).is_err() {
             self.pi_startup_evidence = Some(PiStartupEvidence::new(
                 resources,
@@ -2222,7 +2494,13 @@ impl ManagedDocker {
             ));
             return Err(ProbeError::Indeterminate);
         }
-        self.persist_pi_startup(resources, r.clone(), None)?;
+        self.persist_pi_startup_associated(
+            resources,
+            r.clone(),
+            None,
+            #[cfg(test)]
+            home,
+        )?;
         let (inspection, _) = self.inspect_standard_resource(r, &id, &mut budget)?;
         if inspection["state"]["Status"] != "created" {
             return Err(ProbeError::Indeterminate);
@@ -2250,6 +2528,10 @@ impl ManagedDocker {
                 std::slice::from_ref(&after),
             )
             .map_err(|_| ProbeError::Indeterminate)?;
+        #[cfg(test)]
+        if let Some(home) = home {
+            home.verify_binding(resources, &self.transition)?;
+        }
         reserved
             .complete_creation(&configured, &effective)
             .map_err(|_| ProbeError::Indeterminate)
@@ -2260,16 +2542,28 @@ impl ManagedDocker {
         resources: &mut ResourceManifest,
         r: &mut Resource,
         reserved: crate::worktree_trust::admission::ReservedPi,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(), ProbeError> {
         // Persist the positive pre-exec result before deleting its separate
         // admission evidence, so a crash between the two writes can retry.
         r.not_spawned = true;
         r.local_reaped = true;
         r.removed = true;
-        self.persist_pi_startup(resources, r.clone(), None)?;
+        self.persist_pi_startup_associated(
+            resources,
+            r.clone(),
+            None,
+            #[cfg(test)]
+            home,
+        )?;
         let _claim = reserved.abandon();
         self.release_guard(&r.name);
-        self.settle_pi_mount_claim(resources, r, &mut CleanupBudget::new())
+        let mut budget = CleanupBudget::new();
+        #[cfg(test)]
+        {
+            budget.home = home;
+        }
+        self.settle_pi_mount_claim(resources, r, &mut budget)
     }
 
     fn persist_pi_startup(
@@ -2278,10 +2572,30 @@ impl ManagedDocker {
         resource: Resource,
         receipt_owner: Option<crate::worktree_trust::admission::PendingUse>,
     ) -> Result<(), ProbeError> {
+        self.persist_pi_startup_associated(
+            resources,
+            resource,
+            receipt_owner,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn persist_pi_startup_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        resource: Resource,
+        receipt_owner: Option<crate::worktree_trust::admission::PendingUse>,
+        #[cfg(test)] home: Option<&ManagedHome>,
+    ) -> Result<(), ProbeError> {
         if self.pi_startup_evidence.is_some() {
             return Err(ProbeError::Indeterminate);
         }
         self.pi_startup_evidence = Some(PiStartupEvidence::new(resources, resource, receipt_owner));
+        #[cfg(test)]
+        if let Some(home) = home {
+            home.verify_binding(resources, &self.transition)?;
+        }
         self.retry_pi_startup(resources)
     }
 
@@ -2336,6 +2650,13 @@ impl ManagedDocker {
         &mut self,
         resources: &mut ResourceManifest,
     ) -> Result<(), ProbeError> {
+        self.reconcile_claimed_probe_reap_associated(resources, &mut CleanupBudget::new())
+    }
+    fn reconcile_claimed_probe_reap_associated(
+        &mut self,
+        resources: &mut ResourceManifest,
+        budget: &mut CleanupBudget,
+    ) -> Result<(), ProbeError> {
         let Some(flight) = self.claimed_probe_flight.as_ref() else {
             return Ok(());
         };
@@ -2371,11 +2692,12 @@ impl ManagedDocker {
                 r.daemon_id.clone(),
             )
             .map_err(|_| ProbeError::Indeterminate)?;
-            if self.control_mount_origin(&mut CleanupBudget::new())? != origin {
+            if self.control_mount_origin(budget)? != origin {
                 return Err(PreflightError::Changed.into());
             }
             r.observed_id = Some(id);
         }
+        budget.verify_association(resources, &self.transition)?;
         r.local_reaped = true;
         let flight = self
             .claimed_probe_flight
@@ -2464,6 +2786,7 @@ impl ManagedDocker {
         request: &str,
         spec: ProbeSpec,
         program: Vec<String>,
+        #[cfg(test)] home: Option<&ManagedHome>,
     ) -> Result<(), ProbeError> {
         if self.has_child()
             || self.active_probe.is_some()
@@ -2520,7 +2843,14 @@ impl ManagedDocker {
             args.extend(["--label".into(), format!("{key}={value}")]);
         }
         if self.transition.state() == crate::worktree_trust::transition::PolicyState::Active {
-            return self.run_claimed_fixed_probe(resources, r, args, program);
+            return self.run_claimed_fixed_probe(
+                resources,
+                r,
+                args,
+                program,
+                #[cfg(test)]
+                home,
+            );
         }
         if let Some(mount) = mount_arg(&r.spec.operation)? {
             args.extend(["--mount".into(), mount]);
@@ -2649,6 +2979,13 @@ impl ManagedDocker {
         }
         result
     }
+    #[cfg(test)]
+    pub(crate) fn active_home_cleanup_origin(
+        &mut self,
+    ) -> Result<crate::worktree_trust::admission::EngineOrigin, ProbeError> {
+        self.control_mount_origin(&mut CleanupBudget::new())
+    }
+
     fn control_mount_origin(
         &mut self,
         budget: &mut CleanupBudget,
@@ -2813,6 +3150,7 @@ impl ManagedDocker {
                 )
                 .map_err(|_| ProbeError::Indeterminate)?;
                 if txn.prove_prepared_for(&claim, Some(&recorded)).is_ok() {
+                    budget.verify_association(resources, &self.transition)?;
                     // Positive released PREPARED state proves no create. Move
                     // a queued resource into recovery before saving closure.
                     resources.enter_resource_recovery(&r.request_id)?;
@@ -2855,6 +3193,7 @@ impl ManagedDocker {
                         .to_owned(),
                 );
                 r.local_reaped = true;
+                budget.verify_association(resources, &self.transition)?;
                 resources.update(r.clone())?;
                 // The manifest owns the recovery association now. Never
                 // use a recovered handle to start a container.
@@ -2945,6 +3284,7 @@ impl ManagedDocker {
         budget: &mut CleanupBudget,
     ) -> Result<(), ProbeError> {
         use crate::worktree_trust::admission::{AdmissionTxn, EngineOrigin};
+        budget.verify_association(resources, &self.transition)?;
         let Some(claim) = r.mount_claim().map(str::to_owned) else {
             return Ok(());
         };
@@ -2980,6 +3320,7 @@ impl ManagedDocker {
         if origin != recorded {
             return Err(PreflightError::Changed.into());
         }
+        budget.verify_association(resources, &self.transition)?;
         let pending = match self.mount_use_slot_mut(r).take() {
             Some((name, pending)) if name == r.name && pending.claim() == claim => Some(pending),
             Some(other) => {
@@ -2996,6 +3337,9 @@ impl ManagedDocker {
                     |_| std::io::Error::other("original managed Docker observation unavailable");
                 if args == ["info", "--format", "{{.ID}}"] {
                     self.control_daemon(budget).map_err(error)?;
+                    budget
+                        .verify_association(resources, &self.transition)
+                        .map_err(error)?;
                     Ok(format!(
                         "{}\n",
                         self.daemon_id
@@ -3015,7 +3359,11 @@ impl ManagedDocker {
                         "{{.ID}}",
                     ]
                 {
-                    Ok(if self.id_absent(id, budget).map_err(error)? {
+                    let absent = self.id_absent(id, budget).map_err(error)?;
+                    budget
+                        .verify_association(resources, &self.transition)
+                        .map_err(error)?;
+                    Ok(if absent {
                         Vec::new()
                     } else {
                         format!("{id}\n").into_bytes()
@@ -3035,10 +3383,12 @@ impl ManagedDocker {
             if !self.id_absent(id, budget)? {
                 return Err(ProbeError::Indeterminate);
             }
+            budget.verify_association(resources, &self.transition)?;
             AdmissionTxn::open_active(&self.transition)
                 .and_then(|txn| txn.confirm_settled_claim(&claim, id))
                 .map_err(|_| ProbeError::Indeterminate)?;
         }
+        budget.verify_association(resources, &self.transition)?;
         r.mount_settled = true;
         resources.update(r.clone())?;
         Ok(())
@@ -3110,6 +3460,12 @@ mod tests {
         static SPAWN: RefCell<Option<SpawnHook>> = const { RefCell::new(None) };
         static DEFER_CLIENT:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
         static EXPIRE_REMOVE_BUDGET:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+        static EXPIRE_FIXED_STARTUP_BUDGET:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    }
+    pub(super) fn before_fixed_automatic_cleanup(budget: &mut CleanupBudget) {
+        if EXPIRE_FIXED_STARTUP_BUDGET.with(|flag| flag.replace(false)) {
+            budget.deadline = std::time::Instant::now();
+        }
     }
     pub(super) fn before_claimed_removal_dispatch(budget: &mut CleanupBudget) {
         if EXPIRE_REMOVE_BUDGET.with(|flag| flag.replace(false)) {
@@ -3193,6 +3549,851 @@ if args[0]=='run': sys.exit(99)
             docker,
             resources,
         }
+    }
+
+    fn active_runtime_home_setup(root: &std::path::Path) -> crate::broker::runtime::RuntimeSetup {
+        use crate::broker::runtime::RuntimeSetup;
+        for name in [
+            "process-home",
+            "runtime-manifest",
+            "runtime-files",
+            "workspace",
+        ] {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        RuntimeSetup {
+            executable: root.join("docker"),
+            socket: root.join("socket"),
+            config: root.join("config"),
+            run_directory: root.join("runtime-files"),
+            manifest_directory: root.join("runtime-manifest"),
+            lease_root: root.join("process-home/leases"),
+            run_id: "managed-home-fixture".into(),
+            volume: VolumeName::new("pi-home").unwrap(),
+            image: image(),
+            identity: HostIdentity::effective().unwrap(),
+            workspace: root.join("workspace"),
+            command: vec!["pi".into()],
+            interactive_limits: crate::lifecycle::InteractiveLimits::default(),
+            browser: None,
+            stage_root: None,
+            extensions: None,
+            postgres: None,
+            env: None,
+            host_ports: Default::default(),
+        }
+    }
+
+    #[test]
+    fn active_runtime_home_uses_account_interlock_before_credential_creation() {
+        use crate::{
+            broker::{grant::HostGrant, runtime::BrokerRuntime, transport::BrokerEndpoint},
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        for mode in ["shared-live", "shared-released", "free"] {
+            let mut f = fixture_with_script(
+                Shutdown::new(),
+                r#"
+if args[0] != 'info':
+    open(os.path.join(root,'unexpected-home-work'),'a').write(args[0]+'\n')
+    sys.exit(99)
+"#,
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            fs::create_dir(&account).unwrap();
+            f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+            let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+            let setup = active_runtime_home_setup(root);
+            let volume = setup.volume.clone();
+            let shared = if mode == "free" {
+                None
+            } else {
+                Some(
+                    ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"6".repeat(64), false)
+                        .unwrap(),
+                )
+            };
+            let shared = if mode == "shared-released" {
+                drop(shared);
+                None
+            } else {
+                shared
+            };
+            let endpoint =
+                BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                    .unwrap();
+            let result = BrokerRuntime::begin_with_docker(
+                HostGrant::managed_pi_run(),
+                endpoint,
+                setup,
+                f.docker,
+            );
+            let receipt = root.join("runtime-manifest/managed-home-v1.json");
+            let credential = root.join("runtime-files/broker-client.json");
+            if mode == "free" {
+                let runtime = result.unwrap();
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+                assert_eq!(saved["phase"], "held");
+                assert_eq!(saved["marker"]["exclusive"], true);
+                assert_eq!(
+                    saved["marker"]["root"],
+                    gate.active_home_root().unwrap().to_str().unwrap()
+                );
+                assert!(credential.is_file());
+                assert!(
+                    ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false)
+                        .is_err()
+                );
+                drop(runtime);
+                assert!(
+                    ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+                        .is_err()
+                );
+            } else {
+                assert!(result.is_err(), "active runtime admitted despite {mode}");
+                assert!(!credential.exists());
+            }
+            assert!(!root.join("process-home/leases").exists());
+            assert!(!root.join("unexpected-home-work").exists());
+            drop(shared);
+        }
+    }
+
+    #[test]
+    fn active_runtime_home_reaps_retained_query_without_home_association() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture(Shutdown::new());
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let address = endpoint.local_addr();
+        f.docker.fixture_fail_query_setup = true;
+        let failure = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .err()
+        .unwrap();
+        let mut runtime = failure.recovery.unwrap();
+        assert!(runtime.fixture_has_finite_child());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while runtime.fixture_has_finite_child() && std::time::Instant::now() < deadline {
+            assert_ne!(runtime.poll_cleanup(), RuntimePoll::Complete);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !runtime.fixture_has_finite_child(),
+            "invalid home evidence must not prevent actual finite-child reaping"
+        );
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        assert!(
+            std::net::TcpStream::connect(address).is_err(),
+            "failed runtime must close its listener"
+        );
+        assert!(!root.join("runtime-manifest/managed-home-v1.json").exists());
+        assert!(!root.join("runtime-files/broker-client.json").exists());
+    }
+
+    #[test]
+    fn active_runtime_home_refuses_existing_run_without_rewriting_its_history() {
+        use crate::{
+            broker::{grant::HostGrant, runtime::BrokerRuntime, transport::BrokerEndpoint},
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture(Shutdown::new());
+        let root = f._dir.path();
+        f.docker.check_daemon().unwrap();
+        let spec = spec(
+            &image(),
+            HostIdentity::effective().unwrap(),
+            ProbeKind::Account,
+            &["fixture".into()],
+        )
+        .unwrap();
+        let resource = f
+            .docker
+            .new_resource(&f.resources, "prior-account", spec)
+            .unwrap();
+        f.resources.begin(resource).unwrap();
+        assert_eq!(f.resources.records()[0].state(), State::Running);
+        let journal = root.join("run/journal.json");
+        let resources = root.join("run/resources.json");
+        let before = (fs::read(&journal).unwrap(), fs::read(&resources).unwrap());
+        drop(f.resources);
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let mut setup = active_runtime_home_setup(root);
+        setup.manifest_directory = root.join("run");
+        setup.run_id = "run-1".into();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let result = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&journal).unwrap(), before.0);
+        assert_eq!(fs::read(&resources).unwrap(), before.1);
+        assert!(!root.join("run/managed-home-v1.json").exists());
+        assert!(!root.join("runtime-files/broker-client.json").exists());
+    }
+
+    #[test]
+    fn active_runtime_home_invalid_receipt_closes_listener_but_retains_debt() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture(Shutdown::new());
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let address = endpoint.local_addr();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        let receipt = root.join("runtime-manifest/managed-home-v1.json");
+        let original = fs::read(&receipt).unwrap();
+        let credential = root.join("runtime-files/broker-client.json");
+        fs::remove_file(&receipt).unwrap();
+        assert_eq!(
+            runtime.request_shutdown(crate::lifecycle::ShutdownReason::Requested),
+            RuntimePoll::RecoveryRequired
+        );
+        assert!(std::net::TcpStream::connect(address).is_err());
+        assert!(credential.is_file());
+        assert!(!receipt.exists());
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false).is_err()
+        );
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        fs::write(&receipt, original).unwrap();
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+        assert!(!credential.exists());
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
+    #[test]
+    fn active_runtime_home_closes_after_positive_no_dispatch() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            r#"
+if args[0] != 'info':
+    open(os.path.join(root,'unexpected-home-work'),'a').write(args[0]+'\n')
+    sys.exit(99)
+"#,
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        let path = root.join("runtime-manifest/managed-home-v1.json");
+        let held: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(held["phase"], "held");
+        assert_eq!(
+            runtime.request_shutdown(crate::lifecycle::ShutdownReason::Requested),
+            RuntimePoll::Complete
+        );
+        let closed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(closed["phase"], "complete");
+        assert_eq!(closed["claim"], held["claim"]);
+        assert_eq!(closed["marker"], held["marker"]);
+        assert!(!root.join("runtime-files/broker-client.json").exists());
+        assert!(!root.join("unexpected-home-work").exists());
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"a".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(runtime.terminal_exit_code(), None);
+    }
+
+    #[test]
+    fn active_runtime_home_refuses_unqualified_search_and_enters_cleanup() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePhase, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            include_str!("../../../tests/fixtures/managed_active_home.py"),
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        runtime.fixture_configure_web_search();
+        assert!(runtime.admit_and_start_pi().is_err());
+        assert_eq!(runtime.phase(), RuntimePhase::RecoveryRequired);
+        assert!(!root.join("home-fixture-observations").exists());
+        assert_eq!(runtime.poll().unwrap(), RuntimePoll::Complete);
+        assert!(!root.join("runtime-files/broker-client.json").exists());
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
+    #[test]
+    fn active_runtime_home_requires_a_successful_cleanup_reconciliation() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::{admission::AdmissionTxn, transition::TransitionGate},
+        };
+        let mut f = fixture(Shutdown::new());
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        let reservation = AdmissionTxn::open_active(&gate).unwrap();
+        assert_eq!(
+            runtime.request_shutdown(crate::lifecycle::ShutdownReason::Requested),
+            RuntimePoll::RecoveryRequired
+        );
+        drop(reservation);
+        assert_eq!(
+            runtime.poll().unwrap(),
+            RuntimePoll::RecoveryRequired,
+            "a failed cleanup reconciliation is not positive closure"
+        );
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false).is_err()
+        );
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
+    #[test]
+    fn active_runtime_home_rechecks_at_actual_fixed_create_and_start_barriers() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        for mode in ["create", "start"] {
+            let mut f = fixture_with_script(
+                Shutdown::new(),
+                include_str!("../../../tests/fixtures/managed_active_home.py"),
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            fs::create_dir(&account).unwrap();
+            f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+            let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+            let setup = active_runtime_home_setup(root);
+            let volume = setup.volume.clone();
+            let endpoint =
+                BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                    .unwrap();
+            let mut runtime = BrokerRuntime::begin_with_docker(
+                HostGrant::managed_pi_run(),
+                endpoint,
+                setup,
+                f.docker,
+            )
+            .unwrap();
+            let receipt = root.join("runtime-manifest/managed-home-v1.json");
+            let held = fs::read(&receipt).unwrap();
+            fs::write(root.join("saved-home-fixture.json"), &held).unwrap();
+            fs::write(root.join("skip-home-check"), b"").unwrap();
+            if mode == "create" {
+                let receipt = receipt.clone();
+                SPAWN.set(Some(Box::new(move |_| fs::remove_file(&receipt).unwrap())));
+            } else {
+                fs::write(root.join("drop-home-after-start-barrier"), b"").unwrap();
+            }
+            assert!(runtime.admit_and_start_pi().is_err());
+            assert!(!receipt.exists());
+            let calls = fs::read_to_string(root.join("home-fixture-observations")).unwrap();
+            assert_eq!(
+                calls.lines().filter(|call| *call == "create").count(),
+                usize::from(mode == "start"),
+                "{mode} boundary"
+            );
+            assert!(
+                !calls.lines().any(|call| call == "start"),
+                "{mode} boundary"
+            );
+            assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+            assert!(
+                ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false)
+                    .is_err()
+            );
+            fs::write(&receipt, &held).unwrap();
+            fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+            assert!(!root.join("fixed-1.json").exists());
+            assert!(!root.join("fixed-started-1").exists());
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+                .unwrap()
+                .finish()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn active_runtime_home_rechecks_association_before_first_fixed_dispatch() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll, StartStep},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            include_str!("../../../tests/fixtures/managed_active_home.py"),
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        let receipt = root.join("runtime-manifest/managed-home-v1.json");
+        let held = fs::read(&receipt).unwrap();
+        let result = runtime.admit_and_start_pi_with(&mut |step| {
+            assert_eq!(step, StartStep::Home);
+            fs::remove_file(&receipt).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(!root.join("home-fixture-observations").exists());
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false).is_err()
+        );
+        fs::write(&receipt, held).unwrap();
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+        assert!(!root.join("home-fixture-observations").exists());
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
+    #[test]
+    fn active_runtime_home_waits_for_actual_fixed_client_reaping() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        for count in [1, 2] {
+            let mut f = fixture_with_script(
+                Shutdown::new(),
+                include_str!("../../../tests/fixtures/managed_active_home.py"),
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            fs::create_dir(&account).unwrap();
+            f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+            let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+            let setup = active_runtime_home_setup(root);
+            let volume = setup.volume.clone();
+            let endpoint =
+                BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                    .unwrap();
+            let mut runtime = BrokerRuntime::begin_with_docker(
+                HostGrant::managed_pi_run(),
+                endpoint,
+                setup,
+                f.docker,
+            )
+            .unwrap();
+            DEFER_CLIENT.with(|n| n.set(count));
+            assert!(runtime.admit_and_start_pi().is_err());
+            assert!(runtime.fixture_has_finite_child());
+            assert!(
+                ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false)
+                    .is_err()
+            );
+            let receipt = root.join("runtime-manifest/managed-home-v1.json");
+            let held: serde_json::Value =
+                serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+            assert_eq!(held["phase"], "held");
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let result = loop {
+                let result = runtime.poll().unwrap();
+                if result != RuntimePoll::Running || std::time::Instant::now() >= deadline {
+                    break result;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(result, RuntimePoll::Complete, "deferred client {count}");
+            assert!(!runtime.fixture_has_finite_child());
+            assert!(root.join("fixed-removed-1").exists());
+            assert_eq!(root.join("fixed-started-1").exists(), count == 2);
+            assert_eq!(runtime.terminal_exit_code(), None);
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+                .unwrap()
+                .finish()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn active_runtime_home_retains_unknown_fixed_creation_even_after_empty_observation() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            include_str!("../../../tests/fixtures/managed_active_home.py"),
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        fs::write(root.join("fixed-lost-id"), b"").unwrap();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        assert!(runtime.admit_and_start_pi().is_err());
+        let receipt = root.join("runtime-manifest/managed-home-v1.json");
+        let held = fs::read(&receipt).unwrap();
+        assert!(root.join("fixed-1.json").is_file());
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("runtime-manifest/resources.json")).unwrap(),
+        )
+        .unwrap();
+        let rows = manifest["resources"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["observed_id"].is_null());
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        fs::remove_file(root.join("fixed-1.json")).unwrap();
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        assert_eq!(fs::read(&receipt).unwrap(), held);
+        assert!(!root.join("fixed-rm-attempts").exists());
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false).is_err()
+        );
+        drop(runtime);
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false).is_err()
+        );
+    }
+
+    #[test]
+    fn active_runtime_home_retains_debt_after_uncertain_fixed_removal() {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            include_str!("../../../tests/fixtures/managed_active_home.py"),
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        fs::write(root.join("fixed-rm-noeffect"), b"").unwrap();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        assert!(runtime.admit_and_start_pi().is_err());
+        let receipt = root.join("runtime-manifest/managed-home-v1.json");
+        let held = fs::read(&receipt).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("runtime-manifest/resources.json")).unwrap(),
+        )
+        .unwrap();
+        let rows = manifest["resources"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["spec"]["operation"]["kind"], "provision");
+        assert_eq!(rows[0]["observed_id"], "1".repeat(64));
+        assert_eq!(rows[0]["local_reaped"], true);
+        assert_eq!(rows[0]["removal_open"], true);
+        assert_eq!(rows[0]["removed"], false);
+        let claim = rows[0]["helper_mount_claim"].as_str().unwrap();
+        let intent = account
+            .join(".pithos-worktree-admission-v1/registry/uses")
+            .join(claim);
+        assert!(intent.is_file());
+        let attempts = root.join("fixed-rm-attempts");
+        assert_eq!(
+            fs::read_to_string(&attempts).unwrap(),
+            format!("{}\n", "1".repeat(64))
+        );
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+        assert_eq!(fs::read(&receipt).unwrap(), held);
+        assert!(intent.is_file());
+        assert!(root.join("runtime-files/broker-client.json").is_file());
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false).is_err()
+        );
+        assert_eq!(fs::read_to_string(&attempts).unwrap().lines().count(), 1);
+        // Generated original-engine exact-ID absence, not elapsed time or a
+        // restarted owner, is the remaining positive removal evidence.
+        fs::remove_file(root.join("fixed-1.json")).unwrap();
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+        assert!(!intent.exists());
+        assert_eq!(fs::read_to_string(&attempts).unwrap().lines().count(), 1);
+        let complete: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(complete["phase"], "complete");
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
+    #[test]
+    fn active_runtime_home_covers_real_fixed_probe_consumers() {
+        check_active_runtime_home_fixed_consumers(false);
+    }
+
+    #[test]
+    fn active_runtime_home_fixed_cleanup_has_independent_deadline() {
+        check_active_runtime_home_fixed_consumers(true);
+    }
+
+    fn check_active_runtime_home_fixed_consumers(expire_startup: bool) {
+        use crate::{
+            broker::{
+                grant::HostGrant,
+                runtime::{BrokerRuntime, RuntimePoll, StartStep},
+                transport::BrokerEndpoint,
+            },
+            docker::home_lease::ActivePlainHomeUse,
+            worktree_trust::transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            include_str!("../../../tests/fixtures/managed_active_home.py"),
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+        let setup = active_runtime_home_setup(root);
+        let volume = setup.volume.clone();
+        let endpoint =
+            BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut runtime = BrokerRuntime::begin_with_docker(
+            HostGrant::managed_pi_run(),
+            endpoint,
+            setup,
+            f.docker,
+        )
+        .unwrap();
+        let receipt = root.join("runtime-manifest/managed-home-v1.json");
+        let held: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        let mut steps = Vec::new();
+        EXPIRE_FIXED_STARTUP_BUDGET.with(|flag| flag.set(expire_startup));
+        let result = runtime.admit_and_start_pi_with(&mut |step| steps.push(step));
+        assert!(
+            result.is_err(),
+            "this increment still refuses final Pi dispatch"
+        );
+        let resources: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("runtime-manifest/resources.json")).unwrap(),
+        )
+        .unwrap();
+        let rows = resources["resources"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            4,
+            "all actual fixed probes must run before the final Pi refusal: {result:?}"
+        );
+        assert_eq!(steps, vec![StartStep::Home, StartStep::Pi]);
+        assert!(matches!(
+            result,
+            Err(crate::broker::runtime::RuntimeError::Lease)
+        ));
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("runtime-manifest/journal.json")).unwrap())
+                .unwrap();
+        let records = journal["records"].as_array().unwrap();
+        assert_eq!(records.len(), 4);
+        assert!(records.iter().all(|record| record["state"] == "succeeded"));
+        assert!(root.join("runtime-files/pi.env").is_file());
+        for (index, kind) in ["provision", "account", "home", "credential"]
+            .into_iter()
+            .enumerate()
+        {
+            let row = &rows[index];
+            assert_eq!(row["spec"]["operation"]["kind"], kind);
+            assert_eq!(row["observed_id"], (index + 1).to_string().repeat(64));
+            assert_eq!(row["local_reaped"], true);
+            assert_eq!(row["removed"], true);
+            assert_eq!(row["mount_settled"], true);
+            let claim = row["helper_mount_claim"].as_str().unwrap();
+            assert!(super::full_id(claim));
+            let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+            assert!(!uses.join(claim).exists());
+            assert!(!uses.join("receipts").join(claim).exists());
+            assert!(root.join(format!("fixed-started-{}", index + 1)).exists());
+            assert!(root.join(format!("fixed-removed-{}", index + 1)).exists());
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt).unwrap()).unwrap(),
+            held
+        );
+        assert!(
+            ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"a".repeat(64), false).is_err()
+        );
+        assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+        let closed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(closed["phase"], "complete");
+        assert_eq!(closed["marker"], held["marker"]);
+        assert!(!root.join("runtime-files/broker-client.json").exists());
+        assert!(!root.join("runtime-files/pi.env").exists());
+        assert_eq!(runtime.terminal_exit_code(), None);
+        ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"b".repeat(64), false)
+            .unwrap()
+            .finish()
+            .unwrap();
     }
 
     #[test]
@@ -3285,7 +4486,8 @@ if args[0] in ['start','exec']: raise AssertionError('no authority')
                                 &name,
                                 &["--network=bridge".into()],
                                 None,
-                                BTreeSet::new()
+                                BTreeSet::new(),
+                                None,
                             )
                             .is_err()
                     );
@@ -3327,6 +4529,7 @@ if args[0] in ['start','exec']: raise AssertionError('no authority')
                 &["--network=bridge".into()],
                 None,
                 BTreeSet::new(),
+                None,
             );
             assert!(result.is_err(), "{mode}");
             if mode == "invalid-request" {
@@ -4290,6 +5493,831 @@ if args[0] in ['start','exec']: raise AssertionError('no authority')
         credential.cleanup().unwrap();
     }
     #[test]
+    fn local_app_stage_copies_snapshot_without_dispatching_a_client() {
+        use crate::worktree_trust::{
+            admission::{AdmissionTxn, EngineOrigin},
+            mounts::HostBind,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            r#"open(os.path.join(os.path.dirname(sys.argv[0]),'build-client-called'),'a').close()"#,
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        let workspace = root.join("workspace");
+        let stages = root.join("stage");
+        for path in [&account, &workspace, &stages] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = root.join("config/config.json");
+        fs::write(&config, b"{}").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = root.join("aliases");
+        fs::create_dir(&alias).unwrap();
+        for name in ["docker", "socket", "config"] {
+            std::os::unix::fs::symlink(root.join(name), alias.join(name)).unwrap();
+        }
+        f.docker = ManagedDocker::new(
+            &alias.join("docker"),
+            &format!("unix://{}", alias.join("socket").display()),
+            &alias.join("config"),
+            Shutdown::new(),
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("Dockerfile"),
+            b"FROM scratch\nCOPY input /input\n",
+        )
+        .unwrap();
+        fs::write(workspace.join("input"), b"fixture contents").unwrap();
+        fs::write(workspace.join(".dockerignore"), b"ignored\n").unwrap();
+        f.docker.transition =
+            crate::worktree_trust::transition::TransitionGate::active_fixture(&account).unwrap();
+        let calls = root.join("build-client-called");
+        if calls.exists() {
+            fs::remove_file(&calls).unwrap();
+        }
+        let before_account = account.clone();
+        let before_alias = alias.clone();
+        let before_config = root.join("config");
+        super::super::image_build::before_fixture_stage_copy(move || {
+            let gate = crate::worktree_trust::transition::TransitionGate::reopen_active_fixture(
+                &before_account,
+            )
+            .unwrap();
+            let origin = EngineOrigin::new([9; 32], "fixture-other".into()).unwrap();
+            for path in [&before_alias, &before_config] {
+                assert!(
+                    AdmissionTxn::open_active(&gate)
+                        .unwrap()
+                        .reserve_helper(&[HostBind::same_path(path)], origin.clone())
+                        .is_err()
+                );
+            }
+        });
+        let before_stages = stages.clone();
+        let before_uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+        crate::worktree_trust::admission::before_fixture_stage_mkdir(move || {
+            assert!(fs::read_dir(before_stages).unwrap().next().is_none());
+            let markers: Vec<_> = fs::read_dir(&before_uses)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .collect();
+            assert_eq!(markers.len(), 1);
+            let marker = &markers[0];
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+            assert_eq!(record["kind"], "app-stage-v1");
+            assert_eq!(
+                fs::read(
+                    before_uses
+                        .join("receipts")
+                        .join(marker.file_name().unwrap())
+                )
+                .unwrap(),
+                b"app-stage-open-v1\n"
+            );
+        });
+        let mut owner = super::super::image_build::stage_active_app_only(
+            &mut f.docker,
+            crate::docker::AppBuild {
+                workspace: &workspace,
+                run_id: "run-1",
+                app: "api",
+                dockerfile: "Dockerfile",
+                context: ".",
+            },
+            &stages,
+        )
+        .expect("active local-only stage");
+        let child = stages.join(format!("pithos-image-{}", owner.claim()));
+        assert_eq!(
+            fs::read(child.join("context/input")).unwrap(),
+            b"fixture contents"
+        );
+        assert_eq!(
+            fs::read(child.join("context/Dockerfile")).unwrap(),
+            b"FROM scratch\nCOPY input /input\n"
+        );
+        assert_eq!(
+            fs::read(child.join("context/.dockerignore")).unwrap(),
+            b"ignored\n"
+        );
+        assert_eq!(fs::read(child.join("config/config.json")).unwrap(), b"{}");
+        for path in [
+            &child,
+            &child.join("context"),
+            &child.join("config"),
+            &child.join("buildx"),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+        let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+        let marker = uses.join(owner.claim());
+        let receipt = uses.join("receipts").join(owner.claim());
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(
+            record["stage_root"]["named"]["path"],
+            stages.to_str().unwrap()
+        );
+        let saved: BTreeSet<_> = record["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|control| control["named"]["path"].as_str().unwrap())
+            .collect();
+        for path in [
+            root.join("docker"),
+            root.join("socket"),
+            root.join("config"),
+            config.clone(),
+            alias.join("docker"),
+            alias.join("socket"),
+            alias.join("config"),
+            alias.join("config/config.json"),
+            std::env::current_exe().unwrap(),
+        ] {
+            assert!(
+                saved.contains(path.to_str().unwrap()),
+                "missing control {}",
+                path.display()
+            );
+        }
+        assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-open-v1\n");
+        let txn = || AdmissionTxn::open_active(&f.docker.transition).unwrap();
+        let origin = EngineOrigin::new([8; 32], "fixture-other".into()).unwrap();
+        assert!(
+            txn()
+                .reserve_helper(&[HostBind::same_path(&stages)], origin.clone())
+                .is_err()
+        );
+        assert!(
+            txn()
+                .reserve_helper(&[HostBind::same_path(&workspace)], origin.clone())
+                .is_ok()
+        );
+        assert!(!calls.exists() && !f.docker.has_child());
+        owner.finish_staging().unwrap();
+        assert!(fs::read_dir(&stages).unwrap().next().is_none());
+        assert!(!marker.exists() && !receipt.exists());
+        assert!(
+            txn()
+                .reserve_helper(&[HostBind::same_path(&stages)], origin)
+                .is_ok()
+        );
+        assert_eq!(fs::read(config).unwrap(), b"{}");
+        assert!(!calls.exists());
+    }
+
+    #[test]
+    fn local_app_stage_cancel_and_snapshot_errors_close_only_local_attempt() {
+        for mode in [
+            "already-cancelled",
+            "reserved-cancelled",
+            "opened-cancelled",
+            "invalid-recipe",
+            "selection-changed",
+        ] {
+            let shutdown = Shutdown::new();
+            let mut f = fixture_with_script(
+                shutdown.clone(),
+                r#"open(os.path.join(os.path.dirname(sys.argv[0]),'build-client-called'),'a').close()"#,
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            let workspace = root.join("workspace");
+            let stages = root.join("stage");
+            for path in [&account, &workspace, &stages] {
+                fs::create_dir(path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(workspace.join("Dockerfile"), b"FROM scratch\n").unwrap();
+            fs::write(workspace.join("input"), b"fixture input").unwrap();
+            f.docker.transition =
+                crate::worktree_trust::transition::TransitionGate::active_fixture(&account)
+                    .unwrap();
+            let calls = root.join("build-client-called");
+            if calls.exists() {
+                fs::remove_file(&calls).unwrap();
+            }
+            let signal = crate::lifecycle::ShutdownReason::Requested;
+            let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+            match mode {
+                "already-cancelled" => shutdown.request(signal),
+                "reserved-cancelled" => {
+                    let uses = uses.clone();
+                    let shutdown = shutdown.clone();
+                    super::super::image_build::before_fixture_stage_copy(move || {
+                        let markers: Vec<_> = fs::read_dir(&uses)
+                            .unwrap()
+                            .map(|entry| entry.unwrap().path())
+                            .filter(|path| path.is_file())
+                            .collect();
+                        assert_eq!(markers.len(), 1);
+                        assert_eq!(
+                            fs::read(uses.join("receipts").join(markers[0].file_name().unwrap()))
+                                .unwrap(),
+                            b"app-stage-prepared-v1\n"
+                        );
+                        shutdown.request(signal);
+                    });
+                }
+                "opened-cancelled" => {
+                    let shutdown = shutdown.clone();
+                    crate::worktree_trust::admission::before_fixture_stage_mkdir(move || {
+                        shutdown.request(signal)
+                    });
+                }
+                "selection-changed" => {
+                    let config = root.join("config/config.json");
+                    fs::write(&config, b"{}").unwrap();
+                    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                _ => {}
+            }
+            let result = super::super::image_build::stage_active_app_only(
+                &mut f.docker,
+                crate::docker::AppBuild {
+                    workspace: &workspace,
+                    run_id: "run-1",
+                    app: "api",
+                    dockerfile: if mode == "invalid-recipe" {
+                        "absent"
+                    } else {
+                        "Dockerfile"
+                    },
+                    context: ".",
+                },
+                &stages,
+            );
+            let expected = match mode {
+                "invalid-recipe" => PreflightError::InvalidInput,
+                "selection-changed" => PreflightError::Changed,
+                _ => PreflightError::Unavailable,
+            };
+            assert!(
+                matches!(result, Err(failure) if failure.error == expected && failure.retained.is_none()),
+                "{mode}"
+            );
+            assert!(!calls.exists() && !f.docker.has_child());
+            assert!(fs::read_dir(&stages).unwrap().next().is_none());
+            if mode == "already-cancelled" {
+                assert!(!uses.exists());
+            } else {
+                assert_eq!(fs::read_dir(&uses).unwrap().count(), 1);
+                assert!(
+                    fs::read_dir(uses.join("receipts"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_app_stage_contention_retains_same_owner_until_cleanup() {
+        use crate::worktree_trust::{admission::AdmissionTxn, transition::TransitionGate};
+        use std::{cell::RefCell, rc::Rc};
+        for mode in ["reserved", "copied"] {
+            let mut f = fixture_with_script(
+                Shutdown::new(),
+                r#"open(os.path.join(os.path.dirname(sys.argv[0]),'build-client-called'),'a').close()"#,
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            let workspace = root.join("workspace");
+            let stage = root.join("stage");
+            for path in [&account, &workspace, &stage] {
+                fs::create_dir(path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(workspace.join("Dockerfile"), b"FROM scratch\n").unwrap();
+            fs::write(workspace.join("input"), b"fixture").unwrap();
+            f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+            let held = Rc::new(RefCell::new(None));
+            let acquire = {
+                let held = held.clone();
+                let account = account.clone();
+                move || {
+                    let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+                    *held.borrow_mut() = Some(AdmissionTxn::open_active(&gate).unwrap());
+                }
+            };
+            if mode == "reserved" {
+                super::super::image_build::before_fixture_stage_copy(acquire);
+            } else {
+                super::super::image_build::after_fixture_stage_copy(acquire);
+            }
+            let result = super::super::image_build::stage_active_app_only(
+                &mut f.docker,
+                crate::docker::AppBuild {
+                    workspace: &workspace,
+                    run_id: "run-1",
+                    app: "api",
+                    dockerfile: "Dockerfile",
+                    context: ".",
+                },
+                &stage,
+            );
+            let mut failure = match result {
+                Err(failure) => failure,
+                Ok(_) => panic!("busy reservation must refuse staging completion"),
+            };
+            assert_eq!(failure.error, PreflightError::WorktreeAdmission);
+            let mut owner = failure
+                .retained
+                .take()
+                .expect("the live cleanup owner survives temporary contention");
+            let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+            let marker = uses.join(owner.claim());
+            let receipt = uses.join("receipts").join(owner.claim());
+            assert!(marker.exists());
+            let child = stage.join(format!("pithos-image-{}", owner.claim()));
+            if mode == "reserved" {
+                assert!(!child.exists());
+                assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-prepared-v1\n");
+            } else {
+                assert_eq!(fs::read(child.join("context/input")).unwrap(), b"fixture");
+                assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-open-v1\n");
+            }
+            drop(held.borrow_mut().take());
+            assert_eq!(
+                owner.finish_staging().unwrap(),
+                crate::worktree_trust::admission::SettlementOutcome::Settled
+            );
+            assert!(!child.exists() && !marker.exists() && !receipt.exists());
+            assert!(!root.join("build-client-called").exists() && !f.docker.has_child());
+        }
+    }
+
+    #[test]
+    fn local_app_stage_actual_fixture_client_keeps_stage_until_reap_and_cleanup() {
+        use crate::worktree_trust::{
+            admission::{AdmissionTxn, EngineOrigin},
+            mounts::HostBind,
+            transition::TransitionGate,
+        };
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            r#"
+import pathlib, time
+root=pathlib.Path(sys.argv[0]).parent
+with (root/'client-calls').open('a') as stream: stream.write(args[0]+'\n')
+assert args[0]=='build'
+context=pathlib.Path(args[-1]); stage=context.parent; claim=stage.name.removeprefix('pithos-image-')
+uses=root/'account/.pithos-worktree-admission-v1/registry/uses'
+assert (uses/'receipts'/claim).read_bytes()==b'app-stage-client-open-v1\n'
+assert (uses/claim).is_file()
+assert pathlib.Path.cwd()==stage/'config'
+assert sys.argv[4]==str(stage/'config')
+assert os.environ['BUILDX_CONFIG']==str(stage/'buildx')
+assert pathlib.Path(args[args.index('-f')+1])==stage/'recipe/Dockerfile'
+assert (stage/'recipe/Dockerfile').read_bytes()==b'FROM scratch\n'
+assert (stage/'recipe/Dockerfile.dockerignore').read_bytes()==b'ignored\n'
+assert (context/'input').read_bytes()==b'fixture payload'
+assert args[args.index('--iidfile')+1]==str(stage/'image.iid')
+(root/'client-ready').touch()
+deadline=time.monotonic()+8
+while not (root/'release-client').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.02)
+assert (context/'input').read_bytes()==b'fixture payload'
+"#,
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        let workspace = root.join("workspace");
+        let stage = root.join("stage");
+        for path in [&account, &workspace, &stage] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::create_dir(workspace.join("src")).unwrap();
+        fs::create_dir(workspace.join("recipes")).unwrap();
+        fs::write(workspace.join("recipes/Dockerfile"), b"FROM scratch\n").unwrap();
+        fs::write(
+            workspace.join("recipes/Dockerfile.dockerignore"),
+            b"ignored\n",
+        )
+        .unwrap();
+        fs::write(workspace.join("src/input"), b"fixture payload").unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let input = || crate::docker::AppBuild {
+            workspace: &workspace,
+            run_id: "run-1",
+            app: "api",
+            dockerfile: "recipes/Dockerfile",
+            context: "src",
+        };
+        f.docker
+            .start_fixture_app_build(input(), &stage)
+            .expect("start one actual local finite fixture client");
+        let claim = f.docker.fixture_build_claim().unwrap().to_owned();
+        let child = stage.join(format!("pithos-image-{claim}"));
+        let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+        let receipt = uses.join("receipts").join(&claim);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !root.join("client-ready").exists() {
+            assert!(std::time::Instant::now() < deadline && f.docker.has_child());
+            f.docker.poll_child();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-client-open-v1\n");
+        assert!(f.docker.settle_fixture_app_build().is_err());
+        assert!(f.docker.start_fixture_app_build(input(), &stage).is_err());
+        let origin = EngineOrigin::new([8; 32], "fixture-other".into()).unwrap();
+        assert!(
+            AdmissionTxn::open_active(&f.docker.transition)
+                .unwrap()
+                .reserve_helper(&[HostBind::same_path(&stage)], origin.clone())
+                .is_err()
+        );
+        let disjoint = AdmissionTxn::open_active(&f.docker.transition)
+            .unwrap()
+            .reserve_helper(&[HostBind::same_path(&workspace)], origin)
+            .unwrap()
+            .retain_for_cleanup();
+        let disjoint_claim = disjoint.claim().to_owned();
+        let disjoint_marker = uses.join(&disjoint_claim);
+        let before = fs::read(&disjoint_marker).unwrap();
+        fs::write(root.join("release-client"), b"").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while f.docker.has_child() {
+            assert!(std::time::Instant::now() < deadline);
+            f.docker.poll_child();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let report = f
+            .docker
+            .fixture_build_report()
+            .expect("retain actual terminal report after local reap");
+        assert!(
+            matches!(report.outcome, crate::lifecycle::Outcome::Exited(status) if status.success())
+        );
+        assert!(report.stdout.is_complete() && report.stderr.is_complete());
+        assert!(child.is_dir() && uses.join(&claim).is_file());
+        assert!(
+            matches!(
+                f.docker.ensure_postgres_image("16.2", &workspace, &stage),
+                Err(PreflightError::ChildPending)
+            ),
+            "the retained fixture owns the build lane until settlement"
+        );
+        assert!(matches!(
+            f.docker
+                .ensure_browser_image(HostIdentity::effective().unwrap(), &workspace, &stage),
+            Err(PreflightError::ChildPending)
+        ));
+        let yaml = crate::config::load(b"toolchains: {}\n").unwrap();
+        assert!(matches!(
+            f.docker.ensure_identity_image(
+                &yaml,
+                b"toolchains: {}\n",
+                HostIdentity::effective().unwrap(),
+                &workspace,
+                &stage
+            ),
+            Err(PreflightError::ChildPending)
+        ));
+        assert!(
+            matches!(super::super::image_build::stage_active_app_only(&mut f.docker, input(), &stage), Err(failure) if failure.error == PreflightError::ChildPending)
+        );
+        assert_eq!(
+            f.docker.start_fixture_app_build(input(), &stage),
+            Err(PreflightError::ChildPending)
+        );
+        assert_eq!(f.docker.fixture_build_claim(), Some(claim.as_str()));
+        assert!(
+            matches!(f.docker.fixture_build_report().unwrap().outcome, crate::lifecycle::Outcome::Exited(status) if status.success())
+        );
+        let busy = AdmissionTxn::open_active(&f.docker.transition).unwrap();
+        assert!(f.docker.settle_fixture_app_build().is_err());
+        assert_eq!(f.docker.fixture_build_claim(), Some(claim.as_str()));
+        assert!(child.is_dir());
+        drop(busy);
+        crate::worktree_trust::fail_next_publication_sync();
+        assert!(f.docker.settle_fixture_app_build().is_err());
+        assert!(!child.exists() && uses.join(&claim).exists());
+        assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-cleaned-v1\n");
+        assert!(f.docker.fixture_build_report().is_some());
+        assert_eq!(
+            f.docker.settle_fixture_app_build().unwrap(),
+            crate::worktree_trust::admission::SettlementOutcome::Settled
+        );
+        assert!(!child.exists() && !uses.join(&claim).exists() && !receipt.exists());
+        assert!(f.docker.fixture_build_claim().is_none());
+        assert_eq!(fs::read(disjoint_marker).unwrap(), before);
+        assert_eq!(fs::read(root.join("client-calls")).unwrap(), b"build\n");
+        drop(disjoint);
+        AdmissionTxn::open_active(&f.docker.transition)
+            .unwrap()
+            .settle_prepared_claim(&disjoint_claim)
+            .unwrap();
+    }
+
+    #[test]
+    fn local_app_stage_fixture_client_predispatch_failure_keeps_exact_cleanup_owner() {
+        use crate::worktree_trust::{admission::AdmissionTxn, transition::TransitionGate};
+        use std::{cell::RefCell, rc::Rc};
+        for mode in [
+            "before-rename",
+            "after-rename",
+            "cancel",
+            "selection",
+            "stage-policy",
+            "stage-contention",
+            "contention",
+            "no-exec",
+        ] {
+            let shutdown = Shutdown::new();
+            let mut f = fixture_with_script(
+                shutdown.clone(),
+                r#"open(os.path.join(os.path.dirname(sys.argv[0]),'client-called'),'a').close()"#,
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            let workspace = root.join("workspace");
+            let stage = root.join("stage");
+            for path in [&account, &workspace, &stage] {
+                fs::create_dir(path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(workspace.join("Dockerfile"), b"FROM scratch\n").unwrap();
+            if mode == "no-exec" {
+                let exe = root.join("docker");
+                fs::write(&exe, b"#!/no-pithos-fixture-interpreter\n").unwrap();
+                f.docker = ManagedDocker::new(
+                    &exe,
+                    &format!("unix://{}", root.join("socket").display()),
+                    &root.join("config"),
+                    shutdown.clone(),
+                )
+                .unwrap();
+            }
+            f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+            let held = Rc::new(RefCell::new(None));
+            match mode {
+                "before-rename" => super::super::image_build::after_fixture_stage_copy(
+                    crate::worktree_trust::fail_next_replacement,
+                ),
+                "after-rename" => super::super::image_build::after_fixture_stage_copy(
+                    crate::worktree_trust::fail_next_publication_sync,
+                ),
+                "cancel" => {
+                    let shutdown = shutdown.clone();
+                    super::super::image_build::after_fixture_client_barrier(move || {
+                        shutdown.request(crate::lifecycle::ShutdownReason::Requested)
+                    });
+                }
+                "selection" => {
+                    let config = root.join("config/config.json");
+                    super::super::image_build::after_fixture_client_barrier(move || {
+                        fs::write(&config, b"{}").unwrap();
+                        fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+                    });
+                }
+                "stage-policy" => {
+                    let stage = stage.clone();
+                    super::super::image_build::after_fixture_client_barrier(move || {
+                        let child = fs::read_dir(stage).unwrap().next().unwrap().unwrap().path();
+                        fs::set_permissions(child, fs::Permissions::from_mode(0o750)).unwrap();
+                    });
+                }
+                "contention" | "stage-contention" => {
+                    let held = held.clone();
+                    let account = account.clone();
+                    let hold_registry = move || {
+                        let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+                        *held.borrow_mut() = Some(AdmissionTxn::open_active(&gate).unwrap());
+                    };
+                    if mode == "stage-contention" {
+                        super::super::image_build::after_fixture_stage_copy(hold_registry);
+                    } else {
+                        super::super::image_build::after_fixture_client_barrier(hold_registry);
+                    }
+                }
+                _ => {}
+            }
+            let input = || crate::docker::AppBuild {
+                workspace: &workspace,
+                run_id: "run-1",
+                app: "api",
+                dockerfile: "Dockerfile",
+                context: ".",
+            };
+            let expected = match mode {
+                "cancel" | "no-exec" => PreflightError::Unavailable,
+                "selection" => PreflightError::Changed,
+                _ => PreflightError::WorktreeAdmission,
+            };
+            assert_eq!(
+                f.docker.start_fixture_app_build(input(), &stage),
+                Err(expected),
+                "{mode}"
+            );
+            assert!(!f.docker.has_child() && !root.join("client-called").exists());
+            assert!(f.docker.fixture_build_report().is_none());
+            let claim = f.docker.fixture_build_claim().unwrap().to_owned();
+            let child = stage.join(format!("pithos-image-{claim}"));
+            let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+            let receipt = uses.join("receipts").join(&claim);
+            let expected_receipt: &[u8] = if matches!(mode, "before-rename" | "stage-contention") {
+                b"app-stage-open-v1\n"
+            } else {
+                b"app-stage-client-open-v1\n"
+            };
+            assert_eq!(fs::read(&receipt).unwrap(), expected_receipt, "{mode}");
+            assert!(child.is_dir());
+            assert_eq!(
+                f.docker.start_fixture_app_build(input(), &stage),
+                Err(PreflightError::ChildPending)
+            );
+            assert!(matches!(
+                f.docker.ensure_postgres_image("16.2", &workspace, &stage),
+                Err(PreflightError::ChildPending)
+            ));
+            if matches!(mode, "contention" | "stage-contention" | "stage-policy") {
+                assert!(f.docker.settle_fixture_app_build().is_err());
+                assert_eq!(f.docker.fixture_build_claim(), Some(claim.as_str()));
+                drop(held.borrow_mut().take());
+                if mode == "stage-policy" {
+                    fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+            assert_eq!(
+                f.docker.settle_fixture_app_build().unwrap(),
+                crate::worktree_trust::admission::SettlementOutcome::Settled,
+                "{mode}"
+            );
+            assert!(!child.exists() && !uses.join(claim).exists() && !receipt.exists());
+            assert!(f.docker.fixture_build_claim().is_none());
+            assert!(!root.join("client-called").exists());
+        }
+    }
+
+    #[test]
+    fn local_app_stage_fixture_client_failure_still_requires_actual_reap() {
+        use crate::lifecycle::{Limits, Outcome, ShutdownReason, StopReason, Supervisor};
+        use crate::worktree_trust::transition::TransitionGate;
+        use std::time::{Duration, Instant};
+        for mode in ["nonzero", "cancel", "timeout", "setup-fault", "wait-fault"] {
+            let shutdown = Shutdown::new();
+            let mut f = fixture_with_script(
+                shutdown.clone(),
+                r#"
+import pathlib, time
+root=pathlib.Path(sys.argv[0]).parent
+assert args[0]=='build'
+context=pathlib.Path(args[-1]); assert (context/'Dockerfile').is_file()
+(root/'client-ready').touch()
+deadline=time.monotonic()+8
+while not (root/'release-client').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.01)
+assert (context/'Dockerfile').is_file()
+sys.exit(17 if (root/'nonzero').exists() else 0)
+"#,
+            );
+            let root = f._dir.path();
+            let account = root.join("account");
+            let workspace = root.join("workspace");
+            let stage = root.join("stage");
+            for path in [&account, &workspace, &stage] {
+                fs::create_dir(path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(workspace.join("Dockerfile"), b"FROM scratch\n").unwrap();
+            if mode == "nonzero" {
+                fs::write(root.join("nonzero"), b"").unwrap();
+            }
+            f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+            f.docker.build_supervisor = Supervisor::new(
+                Limits {
+                    runtime: if mode == "timeout" {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(5)
+                    },
+                    term_grace: Duration::from_millis(20),
+                    reap_timeout: Duration::from_millis(100),
+                    ..Limits::default()
+                },
+                shutdown.clone(),
+            )
+            .unwrap();
+            if mode == "setup-fault" {
+                super::super::image_build::fail_fixture_client_setup();
+            }
+            let input = || crate::docker::AppBuild {
+                workspace: &workspace,
+                run_id: "run-1",
+                app: "api",
+                dockerfile: "Dockerfile",
+                context: ".",
+            };
+            let start = f.docker.start_fixture_app_build(input(), &stage);
+            if mode == "setup-fault" {
+                assert_eq!(start, Err(PreflightError::Unavailable));
+            } else {
+                start.unwrap();
+            }
+            let claim = f.docker.fixture_build_claim().unwrap().to_owned();
+            let child = stage.join(format!("pithos-image-{claim}"));
+            let uses = account.join(".pithos-worktree-admission-v1/registry/uses");
+            let receipt = uses.join("receipts").join(&claim);
+            assert!(f.docker.has_child() && f.docker.fixture_build_report().is_none());
+            assert!(f.docker.settle_fixture_app_build().is_err());
+            assert!(child.exists());
+            if mode != "setup-fault" {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !root.join("client-ready").exists() {
+                    assert!(Instant::now() < deadline && f.docker.has_child(), "{mode}");
+                    f.docker.poll_child();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            match mode {
+                "nonzero" => fs::write(root.join("release-client"), b"").unwrap(),
+                "cancel" => shutdown.request(ShutdownReason::Requested),
+                "wait-fault" => {
+                    assert_eq!(
+                        f.docker.fixture_build_wait_failure(),
+                        super::super::PreflightChildState::Running
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while f.docker.poll_child() != super::super::PreflightChildState::Unresolved {
+                        assert!(Instant::now() < deadline && f.docker.has_child());
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(f.docker.fixture_build_report().is_none());
+                    assert!(f.docker.settle_fixture_app_build().is_err());
+                    assert!(child.exists() && uses.join(&claim).exists());
+                    assert_eq!(fs::read(&receipt).unwrap(), b"app-stage-client-open-v1\n");
+                    fs::write(root.join("release-client"), b"").unwrap();
+                }
+                _ => {}
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while f.docker.has_child() {
+                assert!(Instant::now() < deadline, "{mode}");
+                f.docker.poll_child();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let report = f.docker.fixture_build_report().unwrap();
+            match mode {
+                "nonzero" => assert!(
+                    matches!(report.outcome, Outcome::Exited(status) if status.code()==Some(17))
+                ),
+                "cancel" => assert!(matches!(
+                    report.outcome,
+                    Outcome::Stopped {
+                        reason: StopReason::Shutdown(ShutdownReason::Requested),
+                        ..
+                    }
+                )),
+                "timeout" => assert!(matches!(
+                    report.outcome,
+                    Outcome::Stopped {
+                        reason: StopReason::RuntimeDeadline,
+                        ..
+                    }
+                )),
+                "setup-fault" => assert!(matches!(
+                    report.outcome,
+                    Outcome::Stopped {
+                        reason: StopReason::SetupFailure,
+                        ..
+                    }
+                )),
+                "wait-fault" => {
+                    assert!(report.wait_error);
+                    assert!(matches!(
+                        report.outcome,
+                        Outcome::Stopped {
+                            reason: StopReason::IoFailure,
+                            ..
+                        }
+                    ));
+                }
+                _ => unreachable!(),
+            }
+            assert!(child.is_dir() && uses.join(&claim).exists());
+            assert_eq!(
+                f.docker.settle_fixture_app_build().unwrap(),
+                crate::worktree_trust::admission::SettlementOutcome::Settled
+            );
+            assert!(!child.exists() && !uses.join(claim).exists() && !receipt.exists());
+        }
+    }
+
+    #[test]
     fn active_unqualified_app_build_refuses_before_staging_or_client_work() {
         let mut f = fixture_with_script(
             Shutdown::new(),
@@ -4670,7 +6698,8 @@ if args[0] in ['start','exec']: raise AssertionError('no authority')
                     &name,
                     &["--network=bridge".into()],
                     Some(&"9".repeat(64)),
-                    BTreeSet::new()
+                    BTreeSet::new(),
+                    None,
                 )
                 .is_err()
         );
@@ -5116,6 +7145,38 @@ if args[:2]==['container','rm']:
         f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
         fs::write(root.join(mode), b"").unwrap();
         f
+    }
+
+    #[test]
+    fn active_home_provision_refuses_unqualified_missing_volume_creation() {
+        use crate::worktree_trust::transition::TransitionGate;
+        let mut f = fixture_with_script(
+            Shutdown::new(),
+            r#"
+if args[:2]==['volume','create']:
+    open(os.path.join(root,'volume-created'),'w').close(); print('pi-home')
+if args[:2]==['volume','inspect']:
+    print(json.dumps({'name':'pi-home','labels':None}))
+"#,
+        );
+        let root = f._dir.path();
+        let account = root.join("account");
+        fs::create_dir(&account).unwrap();
+        f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+        let result = f.docker.provision_home(
+            &mut f.resources,
+            "provision",
+            &VolumeName::new("pi-home").unwrap(),
+            &image(),
+            HostIdentity::effective().unwrap(),
+        );
+        assert!(matches!(
+            result,
+            Err(ProbeError::Docker(PreflightError::WorktreeAdmission))
+        ));
+        assert!(!root.join("volume-created").exists());
+        assert!(f.resources.records().is_empty());
+        assert!(f.resources.resources().is_empty());
     }
 
     #[test]
@@ -5764,7 +7825,7 @@ if args[:2]==['container','rm']:
         }
         let result =
             f.docker
-                .create_reserved_pi(&mut f.resources, &mut r, &args, reserved, &mounts);
+                .create_reserved_pi(&mut f.resources, &mut r, &args, reserved, &mounts, None);
         if mode != "ok" && !registered {
             return (f, r, result);
         }
@@ -5918,7 +7979,7 @@ if args[:2]==['container','rm']:
                 .unwrap();
         assert!(
             f.docker
-                .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()])
+                .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()], None)
                 .is_err()
         );
         let saved = &f.resources.resources()[0];
@@ -5941,7 +8002,7 @@ if args[:2]==['container','rm']:
                 .unwrap();
         assert!(matches!(
             f.docker
-                .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()]),
+                .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()], None),
             Err(ProbeError::Docker(PreflightError::WorktreeAdmission))
         ));
         assert!(
@@ -5991,7 +8052,7 @@ if args[:2]==['container','rm']:
                 f.resources.fail_next_startup_closure();
                 assert!(
                     f.docker
-                        .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()])
+                        .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()], None)
                         .is_err()
                 );
                 assert!(!child.is_in_flight());
@@ -6775,6 +8836,435 @@ if args[:2]==['container','rm']:
         };
         const MODE: &str = "PITHOS_FIXTURE_ACTIVE_PI_PTY";
         if let Ok(mode) = std::env::var(MODE) {
+            if mode.starts_with("managed-home-") {
+                use crate::{
+                    broker::{
+                        grant::HostGrant,
+                        runtime::{BrokerRuntime, RuntimePoll, StartStep},
+                        transport::BrokerEndpoint,
+                    },
+                    docker::home_lease::ActivePlainHomeUse,
+                    worktree_trust::transition::TransitionGate,
+                };
+                let script = format!(
+                    "{}\n{}",
+                    include_str!("../../../tests/fixtures/managed_active_home.py"),
+                    include_str!("../../../tests/fixtures/managed_active_guard.py")
+                );
+                let mut f = fixture_with_script(Shutdown::new(), &script);
+                let root = f._dir.path();
+                let account = root.join("account");
+                fs::create_dir(&account).unwrap();
+                f.docker.transition = TransitionGate::active_fixture(&account).unwrap();
+                let gate = TransitionGate::reopen_active_fixture(&account).unwrap();
+                let setup = active_runtime_home_setup(root);
+                let volume = setup.volume.clone();
+                f.docker.fixture_home_scope =
+                    crate::broker::resources::managed_home::ConsumerScope::FixedAndPi;
+                fs::write(root.join("home-final-pi"), b"").unwrap();
+                fs::write(root.join("slow-pi"), b"").unwrap();
+                let endpoint =
+                    BrokerEndpoint::offline(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                        .unwrap();
+                let mut runtime = BrokerRuntime::begin_with_docker(
+                    HostGrant::managed_pi_run(),
+                    endpoint,
+                    setup,
+                    f.docker,
+                )
+                .unwrap();
+                let receipt = root.join("runtime-manifest/managed-home-v1.json");
+                let held_bytes = fs::read(&receipt).unwrap();
+                let held: serde_json::Value = serde_json::from_slice(&held_bytes).unwrap();
+                assert_eq!(held["scope"], "fixed-and-pi");
+                if matches!(
+                    mode.as_str(),
+                    "managed-home-create-barrier"
+                        | "managed-home-attach-barrier"
+                        | "managed-home-guard-barrier"
+                        | "managed-home-before-guard-attach"
+                        | "managed-home-before-guard-rules"
+                        | "managed-home-before-parent"
+                        | "managed-home-before-link"
+                ) {
+                    fs::write(root.join("skip-home-check"), b"").unwrap();
+                    fs::write(root.join("saved-home-fixture.json"), &held_bytes).unwrap();
+                    if mode == "managed-home-attach-barrier" {
+                        fs::write(root.join("drop-home-after-pi-attach-barrier"), b"").unwrap();
+                    } else if mode == "managed-home-guard-barrier" {
+                        fs::write(root.join("drop-home-after-guard-create-barrier"), b"").unwrap();
+                    } else if mode == "managed-home-before-guard-attach" {
+                        fs::write(root.join("drop-home-before-guard-attach"), b"").unwrap();
+                    } else if mode == "managed-home-before-guard-rules" {
+                        fs::write(root.join("drop-home-before-guard-rules"), b"").unwrap();
+                    } else if mode == "managed-home-before-parent" {
+                        fs::write(root.join("drop-home-before-pi-parent"), b"").unwrap();
+                    } else if mode == "managed-home-before-link" {
+                        fs::write(root.join("drop-home-before-pi-link"), b"").unwrap();
+                    }
+                    let result = runtime.admit_and_start_pi_with(&mut |step| {
+                        if step == StartStep::Pi && mode == "managed-home-create-barrier" {
+                            let receipt = receipt.clone();
+                            SPAWN.set(Some(Box::new(move |_| fs::remove_file(&receipt).unwrap())));
+                        }
+                    });
+                    assert!(result.is_err(), "final Pi barrier must refuse");
+                    assert!(!receipt.exists());
+                    if mode == "managed-home-guard-barrier" {
+                        assert!(
+                            !root.join("container-a.json").exists(),
+                            "guard holder create must not dispatch with invalid home association"
+                        );
+                    }
+                    assert_eq!(
+                        root.join("home-final-pi-create-dispatched").exists(),
+                        mode == "managed-home-attach-barrier"
+                    );
+                    assert!(!root.join("home-final-pi-attach-dispatched").exists());
+                    let path = root.join("runtime-manifest/resources.json");
+                    let retained = fs::read(&path).unwrap();
+                    let state: serde_json::Value = serde_json::from_slice(&retained).unwrap();
+                    if matches!(
+                        mode.as_str(),
+                        "managed-home-guard-barrier"
+                            | "managed-home-before-parent"
+                            | "managed-home-before-guard-attach"
+                            | "managed-home-before-guard-rules"
+                    ) {
+                        assert_eq!(state["resources"].as_array().unwrap().len(), 4);
+                    } else {
+                        let row = state["resources"].as_array().unwrap().last().unwrap();
+                        assert_eq!(row["local_reaped"], false);
+                        assert_eq!(row["removed"], false);
+                        assert_ne!(row["mount_settled"], true);
+                        let claim = row["spec"]["operation"]["mount_claim"].as_str().unwrap();
+                        assert!(
+                            account
+                                .join(".pithos-worktree-admission-v1/registry/uses/receipts")
+                                .join(claim)
+                                .is_file()
+                        );
+                    }
+                    if matches!(
+                        mode.as_str(),
+                        "managed-home-before-parent"
+                            | "managed-home-before-link"
+                            | "managed-home-before-guard-attach"
+                            | "managed-home-before-guard-rules"
+                    ) {
+                        let claim = state["pi_guard"]["holder_claim"].as_str().unwrap();
+                        let record: serde_json::Value = serde_json::from_slice(
+                            &fs::read(
+                                account
+                                    .join(".pithos-worktree-admission-v1/guards")
+                                    .join(claim)
+                                    .join("state"),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                        assert!(record["consumer"].is_null());
+                        if mode == "managed-home-before-guard-attach" {
+                            assert_eq!(record["holder"]["phase"]["phase"], "created_closed");
+                        }
+                        if mode == "managed-home-before-guard-rules" {
+                            assert!(record["rules"].is_null());
+                        }
+                    }
+                    assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+                    assert_eq!(fs::read(&path).unwrap(), retained);
+                    assert!(
+                        ActivePlainHomeUse::acquire_in_account(
+                            &gate,
+                            &volume,
+                            &"7".repeat(64),
+                            false
+                        )
+                        .is_err()
+                    );
+                    fs::write(&receipt, &held_bytes).unwrap();
+                    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+                    assert_eq!(runtime.poll_cleanup(), RuntimePoll::Complete);
+                    assert_eq!(
+                        root.join("holder-eof").exists(),
+                        !matches!(
+                            mode.as_str(),
+                            "managed-home-guard-barrier" | "managed-home-before-guard-attach"
+                        )
+                    );
+                    assert!(
+                        !root.join("container-a.json").exists()
+                            && !root.join("container-d.json").exists()
+                    );
+                    assert_eq!(runtime.terminal_exit_code(), None);
+                    ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+                        .unwrap()
+                        .finish()
+                        .unwrap();
+                    return;
+                }
+                runtime.admit_and_start_pi().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !root.join("pi-started").exists() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let path = root.join("runtime-manifest/resources.json");
+                let live: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let rows = live["resources"].as_array().unwrap();
+                assert_eq!(rows.len(), 5);
+                assert!(rows[..4].iter().all(|row| row["mount_settled"] == true
+                    && row["local_reaped"] == true
+                    && row["removed"] == true));
+                let pi = &rows[4];
+                assert_eq!(pi["spec"]["operation"]["kind"], "pi");
+                assert_eq!(pi["observed_id"], "d".repeat(64));
+                assert_eq!(pi["local_reaped"], false);
+                assert_ne!(pi["spec"]["operation"]["mount_claim"], held["claim"]);
+                assert_ne!(live["pi_guard"]["holder_claim"], held["claim"]);
+                assert_eq!(live["pi_guard"]["settled"], false);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt).unwrap())
+                        .unwrap(),
+                    held
+                );
+                assert!(
+                    ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"7".repeat(64), false)
+                        .is_err()
+                );
+                let mut result = if matches!(
+                    mode.as_str(),
+                    "managed-home-loss" | "managed-home-local-guard-reap"
+                ) {
+                    fs::remove_file(&receipt).unwrap();
+                    if mode == "managed-home-local-guard-reap" {
+                        fs::write(root.join("holder-delayed-drain"), b"").unwrap();
+                        fs::write(root.join("holder-early-exit"), b"").unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !root.join("holder-lost").exists() {
+                            assert!(Instant::now() < deadline);
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    runtime.poll().unwrap()
+                } else if mode == "managed-home-guard-loss" {
+                    fs::write(root.join("holder-early-exit"), b"").unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !root.join("holder-lost").exists() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    runtime.poll().unwrap()
+                } else {
+                    if mode == "managed-home-rm-noeffect" {
+                        fs::write(root.join("home-pi-rm-noeffect"), b"").unwrap();
+                    } else if mode == "managed-home-report-barrier" {
+                        let receipt = receipt.clone();
+                        runtime.fixture_before_pi_report(move || fs::remove_file(receipt).unwrap());
+                    } else if matches!(
+                        mode.as_str(),
+                        "managed-home-cleanup-barrier"
+                            | "managed-home-cleanup-observed"
+                            | "managed-home-guard-removal-open"
+                    ) {
+                        fs::write(root.join("skip-home-check"), b"").unwrap();
+                        fs::write(root.join("saved-home-fixture.json"), &held_bytes).unwrap();
+                        let flag = match mode.as_str() {
+                            "managed-home-cleanup-barrier" => "drop-home-after-pi-removal-barrier",
+                            "managed-home-guard-removal-open" => {
+                                "drop-home-before-holder-removal-open"
+                            }
+                            _ => "drop-home-after-pi-removal",
+                        };
+                        fs::write(root.join(flag), b"").unwrap();
+                    }
+                    runtime.request_shutdown(crate::lifecycle::ShutdownReason::Requested)
+                };
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while result == RuntimePoll::Running {
+                    assert!(Instant::now() < deadline);
+                    assert!(runtime.terminal_exit_code().is_none());
+                    std::thread::sleep(Duration::from_millis(5));
+                    result = runtime.poll().unwrap();
+                }
+                if matches!(
+                    mode.as_str(),
+                    "managed-home-loss"
+                        | "managed-home-report-barrier"
+                        | "managed-home-local-guard-reap"
+                ) {
+                    assert_eq!(result, RuntimePoll::RecoveryRequired);
+                    if mode == "managed-home-local-guard-reap" {
+                        assert!(
+                            runtime.fixture_guard_holder_reaped(),
+                            "ordinary polling must collect the holder after finite drain before reporting recovery"
+                        );
+                    }
+                    assert!(
+                        runtime.fixture_pending_pi_report(),
+                        "retain actual local Finished report separately from durable closure"
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap())
+                            .unwrap(),
+                        live
+                    );
+                    assert!(!root.join("holder-eof").exists() && !root.join("removed-d").exists());
+                    assert!(root.join("runtime-files/broker-client.json").is_file());
+                    assert!(runtime.terminal_exit_code().is_none());
+                    assert!(
+                        ActivePlainHomeUse::acquire_in_account(
+                            &gate,
+                            &volume,
+                            &"9".repeat(64),
+                            false
+                        )
+                        .is_err()
+                    );
+                    fs::write(&receipt, &held_bytes).unwrap();
+                    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+                    result = runtime.poll_cleanup();
+                }
+                if matches!(
+                    mode.as_str(),
+                    "managed-home-cleanup-barrier" | "managed-home-cleanup-observed"
+                ) {
+                    assert_eq!(result, RuntimePoll::RecoveryRequired);
+                    assert!(!receipt.exists());
+                    let current: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    let pi = current["resources"].as_array().unwrap().last().unwrap();
+                    assert_eq!(pi["local_reaped"], true);
+                    assert_eq!(pi["removal_open"], true);
+                    assert_eq!(pi["removed"], false);
+                    assert_ne!(pi["mount_settled"], true);
+                    assert_eq!(
+                        root.join("container-d.json").exists(),
+                        mode == "managed-home-cleanup-barrier"
+                    );
+                    assert_eq!(
+                        root.join("home-pi-rm-attempts").exists(),
+                        mode == "managed-home-cleanup-observed"
+                    );
+                    assert!(!root.join("holder-eof").exists());
+                    assert!(root.join("runtime-files/broker-client.json").is_file());
+                    assert!(runtime.terminal_exit_code().is_none());
+                    assert!(
+                        ActivePlainHomeUse::acquire_in_account(
+                            &gate,
+                            &volume,
+                            &"9".repeat(64),
+                            false
+                        )
+                        .is_err()
+                    );
+                    fs::write(&receipt, &held_bytes).unwrap();
+                    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+                    result = runtime.poll_cleanup();
+                    assert_eq!(
+                        fs::read_to_string(root.join("home-pi-rm-attempts"))
+                            .unwrap()
+                            .lines()
+                            .count(),
+                        1
+                    );
+                }
+                if mode == "managed-home-guard-removal-open" {
+                    assert_eq!(result, RuntimePoll::RecoveryRequired);
+                    assert!(!receipt.exists());
+                    assert!(root.join("container-a.json").is_file());
+                    assert!(root.join("holder-eof").is_file());
+                    let claim = live["pi_guard"]["holder_claim"].as_str().unwrap();
+                    let record: serde_json::Value = serde_json::from_slice(
+                        &fs::read(
+                            account
+                                .join(".pithos-worktree-admission-v1/guards")
+                                .join(claim)
+                                .join("state"),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(record["holder"]["phase"]["phase"], "closed");
+                    assert!(root.join("runtime-files/broker-client.json").is_file());
+                    assert!(runtime.terminal_exit_code().is_none());
+                    fs::write(&receipt, &held_bytes).unwrap();
+                    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+                    result = runtime.poll_cleanup();
+                }
+                if mode == "managed-home-rm-noeffect" {
+                    assert_eq!(result, RuntimePoll::RecoveryRequired);
+                    assert!(
+                        root.join("container-d.json").is_file()
+                            && !root.join("holder-eof").exists()
+                    );
+                    assert_eq!(fs::read(&receipt).unwrap(), held_bytes);
+                    assert!(runtime.terminal_exit_code().is_none());
+                    assert!(
+                        ActivePlainHomeUse::acquire_in_account(
+                            &gate,
+                            &volume,
+                            &"9".repeat(64),
+                            false
+                        )
+                        .is_err()
+                    );
+                    let attempts = root.join("home-pi-rm-attempts");
+                    assert_eq!(fs::read_to_string(&attempts).unwrap().lines().count(), 1);
+                    assert_eq!(runtime.poll_cleanup(), RuntimePoll::RecoveryRequired);
+                    assert_eq!(fs::read_to_string(&attempts).unwrap().lines().count(), 1);
+                    fs::remove_file(root.join("container-d.json")).unwrap();
+                    result = runtime.poll_cleanup();
+                    assert_eq!(fs::read_to_string(&attempts).unwrap().lines().count(), 1);
+                }
+                assert_eq!(result, RuntimePoll::Complete);
+                assert_eq!(
+                    runtime.terminal_exit_code(),
+                    Some(u8::from(matches!(
+                        mode.as_str(),
+                        "managed-home-loss"
+                            | "managed-home-guard-loss"
+                            | "managed-home-report-barrier"
+                            | "managed-home-local-guard-reap"
+                            | "managed-home-cleanup-barrier"
+                            | "managed-home-cleanup-observed"
+                            | "managed-home-guard-removal-open"
+                    )))
+                );
+                let closed: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+                assert_eq!(closed["phase"], "complete");
+                assert_eq!(closed["marker"], held["marker"]);
+                let settled: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(settled["pi_guard"]["settled"], true);
+                assert!(settled["resources"].as_array().unwrap().iter().all(
+                    |row| row["local_reaped"] == true
+                        && row["removed"] == true
+                        && row["mount_settled"] == true
+                ));
+                for name in ["removed-a", "removed-b"] {
+                    assert!(root.join(name).exists(), "{name}");
+                }
+                assert!(root.join("removed-d").exists() || mode == "managed-home-rm-noeffect");
+                assert!(
+                    root.join("holder-eof").exists()
+                        || (matches!(
+                            mode.as_str(),
+                            "managed-home-guard-loss" | "managed-home-local-guard-reap"
+                        ) && root.join("holder-lost").exists())
+                );
+                assert!(
+                    !root.join("runtime-files/broker-client.json").exists()
+                        && !root.join("runtime-files/pi.env").exists()
+                );
+                ActivePlainHomeUse::acquire_in_account(&gate, &volume, &"8".repeat(64), false)
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                return;
+            }
             if matches!(
                 mode.as_str(),
                 "three-services-app"
@@ -7854,7 +10344,7 @@ if args[:2]==['container','rm']:
             let mut child =
                 InteractiveChild::new(InteractiveLimits::default(), Shutdown::new()).unwrap();
             f.docker
-                .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()])
+                .start_pi_child(&mut f.resources, &mut child, r, vec!["run".into()], None)
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             let report = loop {
@@ -7917,6 +10407,22 @@ if args[:2]==['container','rm']:
             "app-pi-wait-fault",
             "app-pi-local-finished",
             "app-pi-finite-client",
+            "managed-home-final",
+            "managed-home-create-barrier",
+            "managed-home-attach-barrier",
+            "managed-home-guard-barrier",
+            "managed-home-before-guard-attach",
+            "managed-home-before-guard-rules",
+            "managed-home-before-parent",
+            "managed-home-before-link",
+            "managed-home-guard-removal-open",
+            "managed-home-report-barrier",
+            "managed-home-local-guard-reap",
+            "managed-home-cleanup-barrier",
+            "managed-home-cleanup-observed",
+            "managed-home-loss",
+            "managed-home-guard-loss",
+            "managed-home-rm-noeffect",
         ] {
             let (mut master, mut slave) = (-1, -1);
             // SAFETY: valid descriptor output slots, no optional output storage.
@@ -7960,7 +10466,10 @@ if args[:2]==['container','rm']:
             let deadline = Instant::now()
                 + Duration::from_secs(if mode.starts_with("three-services") {
                     65
-                } else if mode.contains("-pair") || mode.starts_with("app-pi") {
+                } else if mode.contains("-pair")
+                    || mode.starts_with("app-pi")
+                    || mode.starts_with("managed-home-")
+                {
                     40
                 } else {
                     15

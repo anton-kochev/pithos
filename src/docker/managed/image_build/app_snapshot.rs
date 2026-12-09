@@ -1,7 +1,7 @@
 //! Broker app inputs are mutable. Look them up through pinned directories and
 //! hand Docker only the copies in the host-private stage.
 
-use super::{AppBuild, PreflightError, Stage};
+use super::{AppBuild, PreflightError};
 use crate::lifecycle::Shutdown;
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -33,7 +33,8 @@ const MAX_CONTROL_BYTES: u64 = 1 << 20;
 
 pub(super) fn stage(
     inputs: &AppBuild<'_>,
-    stage: &Stage,
+    stage_dir: &Path,
+    stage_context: &Path,
     shutdown: &Shutdown,
 ) -> Result<PathBuf, PreflightError> {
     let dockerfile = relative_path(inputs.dockerfile, false)?;
@@ -59,21 +60,21 @@ pub(super) fn stage(
     let (staged, recipe_ignore) = match dockerfile.strip_prefix(context) {
         Ok(relative) => {
             let recipe = Recipe::find(source.try_clone().map_err(|_| UNAVAILABLE)?, relative)?;
-            (stage.context.join(relative), recipe.ignore_status.is_some())
+            (stage_context.join(relative), recipe.ignore_status.is_some())
         }
         Err(_) => {
             let recipe = Recipe::find(workspace, dockerfile)?;
-            let staged = recipe.copy_to(&stage.dir.path().join("recipe"), &mut budget)?;
+            let staged = recipe.copy_to(&stage_dir.join("recipe"), &mut budget)?;
             (staged, recipe.ignore_status.is_some())
         }
     };
-    copy_tree(source, &stage.context, &mut budget, 0)?;
+    copy_tree(source, stage_context, &mut budget, 0)?;
 
     // Docker opens these paths rather than just archiving entries. Check the
     // actual staged lookups, even if the stage and source fold case differently.
-    let context = open_dir(&stage.context).map_err(|_| UNAVAILABLE)?;
-    let root = open_dir(stage.dir.path()).map_err(|_| UNAVAILABLE)?;
-    let relative = staged.strip_prefix(stage.dir.path()).map_err(|_| INVALID)?;
+    let context = open_dir(stage_context).map_err(|_| UNAVAILABLE)?;
+    let root = open_dir(stage_dir).map_err(|_| UNAVAILABLE)?;
+    let relative = staged.strip_prefix(stage_dir).map_err(|_| INVALID)?;
     let recipe = Recipe::find(root, relative)?;
     if root_ignore != control_at(context.as_raw_fd(), c".dockerignore")?.is_some()
         || recipe_ignore != recipe.ignore_status.is_some()

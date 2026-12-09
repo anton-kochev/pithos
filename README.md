@@ -468,6 +468,26 @@ with the new Pithos build. Old and new workflow owners are not supported
 together. The new workflow is bundled in the project image; allow Pithos to
 rebuild it rather than using `--no-build` on an older image.
 
+### Linked-worktree trust (preparation only)
+
+From the primary checkout, in an interactive host terminal:
+
+```sh
+pithos worktree trust    # review and record repository-wide permission
+pithos worktree untrust  # revoke saved permission
+```
+
+Trust is off by default. Ordinary launches neither record permission nor prompt
+for it. The trust prompt identifies the primary repository and its shared Git
+directory. The planned permission covers writable Git access for normal Pi
+sessions in current and future registered worktrees. Processes in those
+sessions could change shared branches, hooks and configuration outside `/commit`.
+
+**Recording permission does not enable linked-worktree commits in this build.**
+Neither production launcher uses it yet. Revoking permission removes the saved
+record; it does not remove mounts from an already-created container. Activation
+will require a separate qualified upgrade and fresh enrollment.
+
 ### Pi preferences
 
 Pithos sets UI defaults only when it creates the Pi settings file in the
@@ -558,7 +578,7 @@ toolchains:
 pi:
   version: "1.6.0"
   extensions:
-    "@pithos-kit/atlas": "npm:0.11.1"
+    "@pithos-kit/atlas": "npm:0.11.2"
     "@pithos-kit/squiggle": "npm:0.7.0"
     "@pithos-kit/telos": "npm:0.7.0"
 ```

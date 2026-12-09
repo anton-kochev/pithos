@@ -1,8 +1,11 @@
 # ADR 0014: Protect the Git directory's location in a trusted primary checkout
 
 - Date: 2026-12-07
-- Status: Accepted (restart and mount policy; implementation and qualification pending)
+- Status: Superseded by [ADR 0018](0018-stable-path-worktree-contract.md)
 - Extends: [ADR 0012](0012-repository-wide-shared-git-approval.md) and [ADR 0013](0013-opt-in-worktree-trust-commands.md)
+
+ADR 0018 replaces the enforced path-stability guarantee with an explicit usage
+condition. The original decision and reasoning below are retained as history.
 
 ## Context
 
