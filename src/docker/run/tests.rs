@@ -664,3 +664,51 @@ fn assemble_run_args_omits_extensions_manifest_when_file_missing() {
         "extensions-manifest bind should be absent when file does not exist: {args:?}"
     );
 }
+
+fn render_with_shared_git(shared_git: Option<&str>) -> Vec<OsString> {
+    render_run_args(
+        "pithos:demo",
+        "demo",
+        Path::new("/src/api-a"),
+        1,
+        &[],
+        RunEnvironment::default(),
+        &[],
+        None,
+        shared_git,
+    )
+}
+
+#[test]
+fn render_run_args_mounts_shared_git_right_after_the_workspace() {
+    let args = render_with_shared_git(Some("/src/api/.git"));
+    let at = args
+        .iter()
+        .position(|a| *a == super::super::workspace::mount("/src/api-a"))
+        .expect("workspace mount");
+    assert_eq!(
+        args[at + 1..at + 3],
+        [
+            OsString::from("--mount"),
+            super::super::workspace::mount("/src/api/.git")
+        ]
+    );
+    assert!(
+        args.windows(2).any(|w| w[0] == "-e"
+            && w[1] == r#"PITHOS_LINKED_GIT_LAYOUT=["/src/api-a","/src/api/.git"]"#),
+        "missing layout env in {args:?}"
+    );
+}
+
+#[test]
+fn render_run_args_without_shared_git_adds_nothing() {
+    let args = render_with_shared_git(None);
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("/src/api/.git")
+                || a.to_string_lossy().contains("PITHOS_LINKED_GIT_LAYOUT")),
+        "{args:?}"
+    );
+    assert_eq!(args.iter().filter(|a| *a == "--mount").count(), 1);
+}

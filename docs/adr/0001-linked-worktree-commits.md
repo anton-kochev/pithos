@@ -2,8 +2,8 @@
 
 - Date: 2026-12-03
 - Status: Superseded by [ADR 0002](0002-pithos-owned-commit-workflow.md)
-  (workflow ownership changed; the local-branch outcome and permission
-  boundary are retained).
+  (workflow ownership) and [ADR 0004](0004-opt-in-shared-git-for-linked-worktrees.md)
+  (permission boundary and mechanism). The local-branch outcome is retained.
 - Decision basis: the user requested direct commits to linked worktree branches
   and endorsed the workflow and isolation direction in the discussion captured
   by published linked-worktree plan revision 12. The implementation contract

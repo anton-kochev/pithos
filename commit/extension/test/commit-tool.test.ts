@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -718,6 +718,84 @@ describe("controlled commit tool", () => {
 			assert.deepEqual(readFileSync(indexPath), index);
 			assert.equal(readFileSync(join(linked, "approved.txt"), "utf8"), "linked change\n");
 		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("uses the existing confirmation and actual Git branch for a matching linked launch layout", async () => {
+		const cwd = createTemporaryRepository();
+		const saved = process.env.PITHOS_LINKED_GIT_LAYOUT;
+		try {
+			git(cwd, ["worktree", "add", "--quiet", "-b", "linked", join(cwd, "linked")]);
+			const linked = realpathSync(join(cwd, "linked"));
+			writeFileSync(join(cwd, "approved.txt"), "primary staged\n");
+			git(cwd, ["add", "approved.txt"]);
+			writeFileSync(join(linked, "approved.txt"), "linked staged\n");
+			git(linked, ["add", "approved.txt"]);
+			writeFileSync(join(linked, "approved.txt"), "linked unstaged\n");
+			const tree = git(linked, ["write-tree"]).trim();
+			const primary = git(cwd, ["rev-parse", "HEAD"]).trim();
+			const primaryIndex = git(cwd, ["ls-files", "--stage"]);
+			const common = git(linked, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+			for (const hint of ["invalid", JSON.stringify([linked, join(common, "other")]), JSON.stringify([cwd, common])]) {
+				process.env.PITHOS_LINKED_GIT_LAYOUT = hint;
+				const denied = createHarness({cwd: linked, confirm: async () => true, exec: repositoryExec});
+				const result = await denied.tools.get(CREATE_COMMIT_TOOL_NAME).execute("wrong-layout", {message: "fix: linked staged hunk"}, undefined, undefined, denied.ctx);
+				assert.equal(result.details.reason, "linked-worktree-unavailable");
+				assert.equal(denied.confirmations.length, 0);
+			}
+			process.env.PITHOS_LINKED_GIT_LAYOUT = JSON.stringify([linked, common]);
+			for (const approved of [false, true]) {
+				const harness = createHarness({ cwd: linked, confirm: async () => approved, exec: repositoryExec });
+				await harness.commands.get("commit").handler("", harness.ctx);
+				assert.equal(harness.messages.length, 1);
+				const response = await harness.tools.get(CREATE_COMMIT_TOOL_NAME).execute("linked", { message: "fix: linked staged hunk" }, undefined, undefined, harness.ctx);
+				assert.equal(response.details.committed, approved);
+				assert.equal(harness.confirmations.length, 1);
+				assert.match(harness.confirmations[0].message, /approved\.txt/);
+				assert.match(harness.confirmations[0].message, /refs\/heads\/linked/);
+				assert.equal(git(cwd, ["rev-parse", "HEAD"]).trim(), primary);
+				assert.equal(git(cwd, ["ls-files", "--stage"]), primaryIndex);
+				assert.equal(readFileSync(join(linked, "approved.txt"), "utf8"), "linked unstaged\n");
+				if (approved) {
+					assert.equal(git(linked, ["rev-parse", "HEAD^{tree}"]).trim(), tree);
+					assert.equal(git(linked, ["rev-parse", "HEAD^"]).trim(), primary);
+				} else {
+					assert.equal(response.details.reason, "cancelled");
+					assert.equal(git(linked, ["rev-parse", "HEAD"]).trim(), primary);
+				}
+			}
+		} finally {
+			if (saved === undefined) delete process.env.PITHOS_LINKED_GIT_LAYOUT;
+			else process.env.PITHOS_LINKED_GIT_LAYOUT = saved;
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses detached linked HEAD before confirmation or changing its staged tree", async () => {
+		const cwd = createTemporaryRepository();
+		const saved = process.env.PITHOS_LINKED_GIT_LAYOUT;
+		try {
+			git(cwd, ["worktree", "add", "--detach", "--quiet", join(cwd, "linked")]);
+			const linked = realpathSync(join(cwd, "linked"));
+			const common = git(linked, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+			process.env.PITHOS_LINKED_GIT_LAYOUT = JSON.stringify([linked, common]);
+			writeFileSync(join(linked, "approved.txt"), "linked staged\n");
+			git(linked, ["add", "approved.txt"]);
+			const before = git(linked, ["rev-parse", "HEAD"]);
+			const index = git(linked, ["ls-files", "--stage"]);
+			const harness = createHarness({ cwd: linked, confirm: async () => true, exec: repositoryExec });
+			await harness.commands.get("commit").handler("", harness.ctx);
+			assert.equal(harness.messages.length, 0);
+			const response = await harness.tools.get(CREATE_COMMIT_TOOL_NAME).execute("detached-linked", { message: "fix: staged linked hunk" }, undefined, undefined, harness.ctx);
+			assert.equal(response.details.committed, false);
+			assert.match(response.content[0].text, /named local branch/i);
+			assert.equal(harness.confirmations.length, 0);
+			assert.equal(git(linked, ["rev-parse", "HEAD"]), before);
+			assert.equal(git(linked, ["ls-files", "--stage"]), index);
+		} finally {
+			if (saved === undefined) delete process.env.PITHOS_LINKED_GIT_LAYOUT;
+			else process.env.PITHOS_LINKED_GIT_LAYOUT = saved;
 			rmSync(cwd, { recursive: true, force: true });
 		}
 	});

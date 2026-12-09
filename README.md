@@ -447,9 +447,23 @@ complete message and staged file list for one approval before committing.
 Declining leaves the staged changes intact. The ordinary Git workflow keeps
 partial staging, unrelated edits and normal hooks.
 
-This currently supports ordinary local repositories only. Linked worktrees
-with external Git metadata are not supported for commits yet. Pithos does
-not add host Git permission to the broker grant.
+This works in ordinary repositories out of the box. Linked worktrees keep
+their Git metadata in the primary checkout's `.git`, outside the mounted
+workspace, so they need a one-time opt-in from the primary checkout:
+
+```sh
+pithos worktree trust    # allow shared Git for this repository's worktrees
+pithos worktree untrust  # revoke it for future launches
+```
+
+After that, `pithos` launched from any registered linked worktree mounts the
+primary's `.git` read-write, and `/commit` commits straight to that worktree's
+branch. This applies to the plain Pi launcher only, not to raw commands or
+`--broker`. Pi sessions in those worktrees can change any branch, hook or
+config in the shared `.git`, not only through `/commit`. Keep the repository,
+its `.git` and the worktree paths in place while sessions run: Pithos checks
+them before launch but does not guard against them moving later. See
+[ADR 0004](docs/adr/0004-opt-in-shared-git-for-linked-worktrees.md).
 
 The workflow uses Pi's normal extension, skill and tool selection. To read
 its usage without starting a commit, run `/commit --help` or

@@ -49,7 +49,7 @@ enum RunTarget {
 }
 
 // Short usage line for fail-fast reject paths. `pithos help` prints the full usage.
-const USAGE: &str = "usage: pithos [run | build | info | sessions | clean | rebuild-base | help | version] [options]";
+const USAGE: &str = "usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]";
 
 // Never reflect a broker flag's untrusted value in host usage diagnostics.
 const BROKER_USAGE: &str =
@@ -81,6 +81,9 @@ enum Subcommand {
         all: bool,
     },
     RebuildBase,
+    WorktreeTrust {
+        trust: bool,
+    },
     Help,
     Version,
     Reject {
@@ -181,6 +184,14 @@ impl Subcommand {
                 }
                 Self::Clean { all }
             }
+            Some("worktree") => match &args[2..] {
+                [one] if one == "trust" => Self::WorktreeTrust { trust: true },
+                [one] if one == "untrust" => Self::WorktreeTrust { trust: false },
+                _ => Self::Reject {
+                    kind: RejectKind::Usage,
+                    value: "usage: pithos worktree trust | untrust".into(),
+                },
+            },
             Some("rebuild-base") => match args.get(2) {
                 None => Self::RebuildBase,
                 Some(extra) => Self::Reject {
@@ -538,6 +549,11 @@ fn launch(subcommand: Subcommand) -> ExitCode {
         _ => {}
     }
 
+    // Host-only: no daemon, no `.pithos`, no Dockerfile.
+    if let Subcommand::WorktreeTrust { trust } = subcommand {
+        return run_worktree_trust(trust, style);
+    }
+
     // Clean needs the daemon but neither cwd resolution nor Dockerfile emit —
     // short-circuiting here keeps the prelude single-purpose for build/run/info.
     if let Subcommand::Clean { all } = &subcommand {
@@ -652,7 +668,7 @@ fn launch(subcommand: Subcommand) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Subcommand::Clean { .. } | Subcommand::RebuildBase => {
+        Subcommand::Clean { .. } | Subcommand::RebuildBase | Subcommand::WorktreeTrust { .. } => {
             unreachable!("handled by short-circuit above")
         }
         Subcommand::Help | Subcommand::Version => {
@@ -909,6 +925,7 @@ fn help_text() -> String {
            build          Build the image without launching\n  \
            info           Print project config, fingerprint, and image status\n  \
            sessions migrate [--merge]  Copy legacy volume sessions to the project\n  \
+           worktree trust | untrust    Allow or revoke shared Git for linked worktrees (run in the primary checkout)\n  \
            clean          Remove dangling pithos images (or all with --all)\n  \
            rebuild-base   Build Dockerfile.base into local :base for dev iteration\n  \
            help           Print this help\n  \
@@ -1689,6 +1706,63 @@ fn run_info(
     );
     print!("{rendered}");
     ExitCode::SUCCESS
+}
+
+/// `pithos worktree trust | untrust`, run in the primary checkout.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_worktree_trust(trust: bool, style: Style) -> ExitCode {
+    use std::io::IsTerminal;
+    let result = (|| -> io::Result<ExitCode> {
+        let cwd = env::current_dir()?;
+        if !trust {
+            let message = if pithos::worktree_trust::untrust(&cwd)? {
+                "Shared Git access revoked for future launches. Running containers keep their mounts until removed."
+            } else {
+                "This repository was not trusted."
+            };
+            narrate(style, "» worktree:", message);
+            return Ok(ExitCode::SUCCESS);
+        }
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Err(io::Error::other(
+                "worktree trust needs an interactive terminal",
+            ));
+        }
+        let primary = pithos::worktree_trust::Primary::at(&cwd)?;
+        for line in [
+            format!("Repository: {}", primary.path().display()),
+            format!("Shared Git directory: {}", primary.common().display()),
+            "Pi sessions in this repository's linked worktrees will get read-write access to the shared Git directory. They can change any branch, hook or config there, not only through /commit.".into(),
+            "Keep the repository, its .git and the worktree paths in place while sessions run. Pithos checks them before launch but cannot stop them moving later.".into(),
+        ] {
+            narrate(style, "» worktree:", &line);
+        }
+        if !prompt_confirm("Trust this repository? [y/N]:", style) {
+            narrate(style, "» worktree:", "Cancelled; nothing was saved.");
+            return Ok(ExitCode::from(1));
+        }
+        pithos::worktree_trust::trust(&primary)?;
+        narrate(
+            style,
+            "» worktree:",
+            "Trusted. New Pi launches from its linked worktrees get shared Git access.",
+        );
+        Ok(ExitCode::SUCCESS)
+    })();
+    result.unwrap_or_else(|e| {
+        narrate(style, "» ERROR:", &format!("worktree: {e}"));
+        ExitCode::from(1)
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn run_worktree_trust(_trust: bool, style: Style) -> ExitCode {
+    narrate(
+        style,
+        "» ERROR:",
+        "worktree: shared Git is supported only on Linux and macOS",
+    );
+    ExitCode::from(2)
 }
 
 /// Pure: lowercase, trim, accept `y` or `yes` only. Treats CRLF and trailing
@@ -3129,6 +3203,32 @@ mod tests {
                 value: "extra".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn from_args_worktree_trust_and_untrust() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "worktree", "trust"])),
+            Subcommand::WorktreeTrust { trust: true }
+        );
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "worktree", "untrust"])),
+            Subcommand::WorktreeTrust { trust: false }
+        );
+        let usage = Subcommand::Reject {
+            kind: RejectKind::Usage,
+            value: "usage: pithos worktree trust | untrust".into(),
+        };
+        for rejected in [
+            &["pithos", "worktree"][..],
+            &["pithos", "worktree", "approve"],
+            &["pithos", "worktree", "trust", "--yes"],
+        ] {
+            assert_eq!(Subcommand::from_args(&args(rejected)), usage);
+        }
+        let worktree = Subcommand::WorktreeTrust { trust: true };
+        assert!(!worktree.requires_daemon());
+        assert!(!worktree.writes_dockerfile());
     }
 
     #[test]

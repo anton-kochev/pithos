@@ -2,7 +2,7 @@
 
 [ADR 0002](../docs/adr/0002-pithos-owned-commit-workflow.md) moves the confirmed commit workflow into Pithos. [ADR 0003](../docs/adr/0003-coordinated-commit-workflow-cutover.md) accepts a one-time breaking cutover instead of supporting legacy owners.
 
-The Pithos source and image integration are implemented. The current installed launcher and Guild have not been replaced; the companion removal and actual host launch checks still need to happen before release. Linked-worktree commits are not enabled.
+The Pithos source and image integration are implemented. The current installed launcher and Guild have not been replaced; the companion removal and actual host launch checks still need to happen before release. Linked-worktree commits need `pithos worktree trust`; see [ADR 0004](../docs/adr/0004-opt-in-shared-git-for-linked-worktrees.md).
 
 ## Local workflow
 
@@ -41,5 +41,3 @@ Obtain the local patch from the handoff author if it is not available. Apply thi
 3. Check that there is one confirmed commit workflow. Older Pithos with migrated Guild lacks the workflow; newer Pithos with legacy owners is unsupported. Do not launch a mixed pair during the update.
 
 No automatic legacy-owner selection, extra loader patch or compatibility shim is needed. Do not publish either half of the migration in isolation. The development checkout's old Guild pin stays in place until the companion update is available.
-
-See the [feasibility evidence](../docs/linked-worktree-commit-feasibility.md) for verification results and outstanding real-host checks.

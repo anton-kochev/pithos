@@ -13,3 +13,5 @@ pub mod project;
 pub mod sessions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod web_search;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod worktree_trust;

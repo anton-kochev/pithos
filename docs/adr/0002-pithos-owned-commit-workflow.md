@@ -1,7 +1,8 @@
 # ADR 0002: Pithos owns the confirmed commit workflow
 
 - Date: 2026-12-04
-- Status: Accepted (product ownership and scope)
+- Status: Accepted (product ownership and scope); the linked-worktree
+  mechanism is superseded by [ADR 0004](0004-opt-in-shared-git-for-linked-worktrees.md)
 - Supersedes: [ADR 0001](0001-linked-worktree-commits.md), changing the owner
   of the commit workflow. Its local-branch outcome and permission boundary
   remain in force.
@@ -79,7 +80,7 @@ working changes. Do not expose writable shared Git metadata, general host
 commands, implicit Git permission from `--broker=workspace`, or execution
 of repository-supplied code on the host.
 
-The [feasibility work](../linked-worktree-commit-feasibility.md) must still
+The feasibility work (kept under the `archive/worktree-admission` tag) must still
 prove stable private staging, independent host approval, and safe recovery
 when publication and index settlement are interrupted. No host write
 capability may be enabled before these gates pass for both plain Pi and

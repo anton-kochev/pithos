@@ -70,6 +70,7 @@ pub struct RunRequest<'a> {
 /// ```text
 /// docker run --rm -it --name ... --hostname ... --user 501:20
 ///            --mount type=bind,source=<PWD>,target=<PWD>
+///            [--mount <primary .git> at its host path -e PITHOS_LINKED_GIT_LAYOUT, Pi in a trusted linked worktree]
 ///            -v pithos-home-<project>:/home/pi
 ///            [-e PI_CODING_AGENT_SESSION_DIR=<session_root>/<encoded-cwd>]
 ///            [--mount ... per Layer 3 item, if exists]
@@ -185,18 +186,49 @@ fn run_inner(
             }
         }
     }
+    // Only Pi launches from a trusted linked worktree share the primary's Git.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let shared_git = match pi_args {
+        Some(_) => crate::worktree_trust::shared_git_for(&workspace)?,
+        None => None,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let shared_git: Option<std::path::PathBuf> = None;
+    // Reserved container paths are refused just like for the workspace.
+    let shared_git_target = shared_git
+        .as_deref()
+        .map(super::workspace::target)
+        .transpose()?;
+    if let Some(common) = &shared_git {
+        let mut overlaps = super::workspace::covers(&workspace, common)?
+            || super::workspace::covers(common, &workspace)?;
+        for bind in &mounts {
+            overlaps = overlaps
+                || super::workspace::covers(&bind.source, common)?
+                || super::workspace::covers(common, &bind.source)?;
+        }
+        if overlaps {
+            return Err(std::io::Error::other(
+                "shared Git directory must not overlap the workspace or other binds",
+            )
+            .into());
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let web_config = {
         crate::web_search::guard_mounts(
-            std::iter::once(workspace.as_path()).chain(
-                mounts
-                    .iter()
-                    .filter(|bind| !bind.read_only)
-                    .map(|bind| bind.source.as_path()),
-            ),
+            std::iter::once(workspace.as_path())
+                .chain(shared_git.as_deref())
+                .chain(
+                    mounts
+                        .iter()
+                        .filter(|bind| !bind.read_only)
+                        .map(|bind| bind.source.as_path()),
+                ),
         )?;
         crate::web_search::WebConfig::load(
             std::iter::once(workspace.as_path())
+                .chain(shared_git.as_deref())
                 .chain(mounts.iter().map(|bind| bind.source.as_path())),
         )?
     };
@@ -212,6 +244,7 @@ fn run_inner(
         request.environment,
         request.command,
         holder.as_deref(),
+        shared_git_target,
     );
     if let Some(root) = request.session_root {
         if !root.starts_with(&workspace) {
@@ -809,6 +842,7 @@ fn assemble_run_args(
         GUARDED
             .then(|| holder_name(project, std::process::id()))
             .as_deref(),
+        None,
     )
 }
 
@@ -889,6 +923,7 @@ fn render_run_args(
     environment: RunEnvironment<'_>,
     cmd: &[String],
     holder: Option<&str>,
+    shared_git: Option<&str>,
 ) -> Vec<OsString> {
     let container_name = format!("pithos-{project}-{pid}");
     let volume = format!("pithos-home-{project}");
@@ -913,9 +948,20 @@ fn render_run_args(
         "501:20".into(),
         "--mount".into(),
         super::workspace::mount(&workdir),
-        "-v".into(),
-        home_bind.into(),
     ]);
+    if let Some(common) = shared_git {
+        // Same-path, read-write: the worktree's `.git` pointer names this path.
+        args.extend(["--mount".into(), super::workspace::mount(common)]);
+        args.extend([
+            "-e".into(),
+            format!(
+                "PITHOS_LINKED_GIT_LAYOUT={}",
+                serde_json::json!([workdir, common])
+            )
+            .into(),
+        ]);
+    }
+    args.extend(["-v".into(), home_bind.into()]);
 
     args.extend_from_slice(optional_mounts);
     args.push("-e".into());

@@ -19,6 +19,7 @@ const CONTROL_DIRS: &[&str] = &[
     crate::browser::HOST_STATE_DIR,
     ".pithos-home-leases",
     ".docker",
+    crate::worktree_trust::CONTROL_DIR,
 ];
 const PROVIDER: &str = "PITHOS_WEB_SEARCH_PROVIDER";
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;

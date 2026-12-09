@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/commit` works in linked worktrees after a one-time `pithos worktree trust`
+  in the primary checkout. Plain Pi launches from its registered worktrees then
+  mount the primary's `.git` read-write. `pithos worktree untrust` revokes it.
+
 ### Changed
 
 - Updated the base image's Bun runtime to 1.4.5. Rebuild the base image to use it locally.
