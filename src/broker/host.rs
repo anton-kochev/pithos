@@ -306,9 +306,11 @@ impl ValidatedHostInputs {
     pub fn pi_command(&self) -> Vec<String> {
         let mut command: Vec<String> = PI_LAUNCH_ARGV.iter().map(|arg| (*arg).into()).collect();
         if self.sessions == SessionStorage::Project {
-            // The workspace is mounted at its host path, so this is the same
-            // `<workspace>/.pi/sessions` folder legacy runs use.
-            let sessions = self.input.workspace.join(".pi/sessions");
+            let workspace = &self.input.workspace;
+            let sessions = crate::sessions::directory_for_cwd(
+                &workspace.join(".pi/sessions"),
+                workspace.to_str().expect("validated UTF-8 workspace"),
+            );
             command.extend([
                 "--session-dir".into(),
                 sessions.to_string_lossy().into_owned(),

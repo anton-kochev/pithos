@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Conventional Commit subjects describe the problem for fixes and the value
   added for other changes, so generated changelog entries read naturally.
 
+### Fixed
+
+- `/resume` finds the same default project sessions in plain and broker launches.
+  Older broker sessions stored directly in `.pi/sessions/` are kept in place;
+  open them with `pithos --session-dir .pi/sessions --resume`.
+
 ## [0.35.2] - 2026-12-02
 
 ### Changed

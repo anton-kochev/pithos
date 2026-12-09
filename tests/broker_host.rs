@@ -103,8 +103,8 @@ fn host_inputs_validation_child_fixture() {
         "validation must not provision private roots"
     );
     private(&stage);
-    // Default (project) session storage: Pi writes sessions into the mounted
-    // workspace, exactly where legacy runs keep them.
+    // Project storage must find the same cwd-specific sessions as a plain run.
+    let encoded = workspace.to_str().unwrap()[1..].replace(['/', '\\', ':'], "-");
     let launch: Vec<String> = pithos::dockerfile::PI_LAUNCH_ARGV
         .iter()
         .map(|arg| (*arg).to_string())
@@ -113,7 +113,7 @@ fn host_inputs_validation_child_fixture() {
         launch.clone(),
         vec![
             "--session-dir".into(),
-            format!("{}/.pi/sessions", workspace.display()),
+            format!("{}/.pi/sessions/--{encoded}--", workspace.display()),
         ],
     ]
     .concat();

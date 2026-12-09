@@ -9,6 +9,14 @@ use std::{
 
 const IGNORE: &str = "*\n!.gitignore\n";
 
+/// Pi lists files directly in an explicit session directory, so both launchers
+/// must use the same encoded cwd leaf as Pi's default session layout.
+pub(crate) fn directory_for_cwd(root: &Path, cwd: &str) -> PathBuf {
+    let cwd = cwd.strip_prefix(['/', '\\']).unwrap_or(cwd);
+    let encoded = cwd.replace(['/', '\\', ':'], "-");
+    root.join(format!("--{encoded}--"))
+}
+
 fn directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
