@@ -17,12 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Updated the base image's Bun runtime to 1.4.5. Rebuild the base image to use it locally.
 - **BREAKING:** Pithos now includes `/commit`, `create_commit` and the
-  Conventional Commit skill instead of Guild. Upgrade to a Guild release
-  that has removed those resources, or remove Guild. Upgrade or disable
-  any older Atlas commit resources too. Update `.pithos` pins and restart
-  with a rebuilt project image; do not mix the old and new workflow owners.
-  Ordinary clone commits still require interactive approval. Linked-worktree
-  commits are not enabled yet.
+  Conventional Commit skill instead of Guild. Upgrade to Guild 0.17.0 or
+  newer, or remove Guild. Upgrade or disable any older Atlas commit
+  resources too. Update `.pithos` pins and restart with a rebuilt project
+  image; do not mix the old and new workflow owners. Commits still require
+  interactive approval.
 - Conventional Commit subjects describe the problem for fixes and the value
   added for other changes, so generated changelog entries read naturally.
 

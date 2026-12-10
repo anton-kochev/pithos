@@ -44,7 +44,10 @@ function fixture(t: TestContext) {
 	return { root, home, agent, bundle, runtime, extensionLink, skillLink, settings, savedSettings, launch };
 }
 
-test("the shared launcher exposes the image-owned workflow in both runtime routes without changing settings or arguments", (t) => {
+// The launcher only runs in the Linux image and relies on GNU `ln -T`; BSD ln (macOS) has no -T.
+const gnuLn = spawnSync("ln", ["--version"], { encoding: "utf8" }).stdout?.includes("GNU") ?? false;
+
+test("the shared launcher exposes the image-owned workflow in both runtime routes without changing settings or arguments", { skip: gnuLn ? false : "needs GNU ln -T (Linux image only)" }, (t) => {
 	const f = fixture(t);
 	const args = ["--no-skills", "--tools", "read", "--", "literal --extension x"];
 	for (const route of ["bun", "node"]) {
