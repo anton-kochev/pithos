@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-10
+
 ### Added
 
 - `/commit` works in linked worktrees after a one-time `pithos worktree trust`
@@ -103,7 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Linux is not verified yet for the host guard; `--browser=host` is
   macOS only.
 
-[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.35.2...HEAD
+[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.36.0...HEAD
+[0.36.0]: https://github.com/anton-kochev/pithos/compare/v0.35.2...v0.36.0
 [0.35.2]: https://github.com/anton-kochev/pithos/compare/v0.35.1...v0.35.2
 [0.35.1]: https://github.com/anton-kochev/pithos/compare/v0.35.0...v0.35.1
 [0.35.0]: https://github.com/anton-kochev/pithos/compare/v0.34.0...v0.35.0
