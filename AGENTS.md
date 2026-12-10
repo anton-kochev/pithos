@@ -1,5 +1,12 @@
 # Pithos
 
+## Scope
+
+- Pithos is meant to stay a small launcher around Docker and Pi. Prefer the
+  smallest change that works end to end, and delete before you add.
+- Before starting a feature, estimate its size in lines and files. If the
+  work grows past twice that, stop and ask before continuing.
+
 ## Product decisions
 
 - Read the relevant Architecture Decision Records (ADRs) before proposing a
@@ -10,6 +17,10 @@
 - Record the date, status, context, what we chose and why, alternatives we
   considered, and the main trade-off. Mark it `Accepted` only after explicit
   agreement. Until then, keep it in the plan or mark it `Proposed`.
+  Publishing a plan is not agreement to the ADRs in it, and an ADR records
+  only what the user actually decided, not constraints the agent proposed.
+- If one task needs more than three new ADRs, stop and ask whether the scope
+  is still right.
 - If we change our minds, write a new ADR, mark the old one `Superseded`,
   and link the two. Preserve the original reasoning.
 

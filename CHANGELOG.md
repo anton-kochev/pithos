@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pi's built-in instructions now ask it to estimate a change's size first,
+  stop and ask when the work grows past twice that, build the simplest
+  version before hardening it, and state the cost of each decision it asks
+  you to make. Rebuild the base image to use them.
+
 ## [0.36.0] - 2026-12-10
 
 ### Added

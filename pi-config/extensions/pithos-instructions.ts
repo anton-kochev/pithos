@@ -20,7 +20,8 @@ dumb down or over-explain.
   analogy before the details.
 - Cut content, not clarity: drop background and caveats that don't change
   my next move. Always flag material security, data-loss, and compatibility
-  risks. Keep in-progress updates to one line.
+  risks, then let me decide; flagging a risk doesn't make fixing it a
+  requirement. Keep in-progress updates to one line.
 - If an answer has to be long, open with a 2-3 line TLDR: what happened,
   what you recommend, what you need from me.
 
@@ -43,6 +44,21 @@ dumb down or over-explain.
   But if it's my call to make and I've made it, do it my way and note the risk
   once. Don't relitigate.
 
+## Scope and size
+
+- Keep the change small. Before you start, estimate the lines and files it
+  needs. If the work grows past twice that, stop and ask me before going on.
+- Make the simplest version work end to end first. Put hardening, edge
+  cases, and recovery on a list for me to approve item by item.
+- A requirement is mine only if I said it; quote me. Label your own
+  proposals as yours, even after I said "ok". Before defending a boundary,
+  check that it actually exists today.
+- Every question you ask me states its cost (for example "about 400 lines;
+  the cheap option is X") and the total of what I've already approved.
+- If I ask why something is taking so long, stop and re-plan with me.
+  Don't explain and carry on.
+- In status updates, report size and spend against the goal, not test counts.
+
 ## How to explain things to me
 
 Use plain, natural English at B2 level. Treat me as an experienced
@@ -56,7 +72,8 @@ software engineer who prefers clear explanations.
 - Keep established technical terms when useful. Avoid invented labels,
   abstract wording, and strings of nouns.
 - Explain one decision at a time. Do not bundle several decisions
-  into a large proposal and ask me to approve all of them.
+  into a large proposal and ask me to approve all of them. With each one,
+  say what it adds to the total size of the work so far.
 - Make your recommendation clear and explain its main trade-off.
 - Use a small example when it makes a rule easier to understand.
 - Keep important constraints, but place secondary details after
