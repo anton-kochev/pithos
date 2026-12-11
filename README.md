@@ -260,8 +260,8 @@ browser. Quitting the window is fine: the next browser command opens it again.
 Exiting Pithos closes it. It works with `--broker` too.
 
 **Migration:** interactive mode and its loopback viewer were removed;
-`--browser=interactive` is refused. Use `--browser=host` to watch Pi work, or
-`--browser` for headless. Remove any top-level `browser:` entry from `.pithos`, even if it
+`--browser=interactive` is no longer accepted. Use `--browser=host` to watch Pi
+work, or `--browser` for headless. Remove any top-level `browser:` entry from `.pithos`, even if it
 says `enabled: false`. It is now rejected with migration guidance. Put the browser
 flag before `--pi` or a container command; duplicate selections and invalid
 modes are errors. Flags after `--pi`, `--`, or a container command are not Pithos

@@ -15,7 +15,7 @@ pub(super) const VALID_PI: &[&str] = &["version", "extensions"];
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error(
-        ".pithos: remove `browser` from .pithos; opt in per invocation with `pithos [run] --browser`, `--browser=interactive` or `--browser=headless` (also supported by `pithos build`)"
+        ".pithos: remove `browser` from .pithos; opt in per invocation with `pithos [run] --browser` (headless) or `--browser=host` (also supported by `pithos build`)"
     )]
     RemovedBrowser,
     #[error(".pithos sessions: {0}")]
