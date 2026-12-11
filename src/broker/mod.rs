@@ -7,10 +7,8 @@
 pub mod api;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod app;
-pub mod bootstrap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod browser;
-pub mod compose;
 pub mod credential;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod extension;
@@ -30,5 +28,3 @@ pub mod state;
 pub mod status;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod transport;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod volumes;
