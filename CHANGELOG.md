@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-11
+
 ### Added
 
 - Pithos mounts `~/.config/pithos/AGENTS.md` from the host, if present, as Pi's
@@ -18,7 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pi's built-in instructions are now neutral working rules for any user.
   Personal tone and writing preferences moved out of the image; put yours in
   `~/.config/pithos/AGENTS.md`.
-
 - Pi's built-in instructions now ask it to estimate a change's size first,
   stop and ask when the work grows past twice that, build the simplest
   version before hardening it, and state the cost of each decision it asks
@@ -122,7 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Linux is not verified yet for the host guard; `--browser=host` is
   macOS only.
 
-[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.36.0...HEAD
+[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.37.0...HEAD
+[0.37.0]: https://github.com/anton-kochev/pithos/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/anton-kochev/pithos/compare/v0.35.2...v0.36.0
 [0.35.2]: https://github.com/anton-kochev/pithos/compare/v0.35.1...v0.35.2
 [0.35.1]: https://github.com/anton-kochev/pithos/compare/v0.35.0...v0.35.1
