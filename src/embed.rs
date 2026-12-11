@@ -79,9 +79,6 @@ fn files_fingerprint(files: &[(&str, &[u8])]) -> String {
         .collect()
 }
 
-/// Fixed build-only identity helper. Never invoke against a host or existing home.
-pub const IDENTITY_IMAGE_PY: &[u8] = include_bytes!("docker/identity_image.py");
-
 /// Materialize the docker build context into `dest`. Resulting tree:
 ///
 /// ```text
@@ -129,20 +126,6 @@ pub fn extract_to(dest: &Path) -> io::Result<()> {
         fs::create_dir_all(dest.join("pi-config").join(sub))?;
     }
     Ok(())
-}
-
-/// Extract only the fixed identity helper into a caller-owned build context.
-/// This never executes it and must not be used as a runtime home repair.
-pub fn extract_identity_to(dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest)?;
-    fs::write(dest.join("identity_image.py"), IDENTITY_IMAGE_PY)
-}
-
-/// Opt-in Pi build context; the legacy [`extract_to`] bundle is unchanged.
-/// As with [`extract_to`], `dest` must be a caller-owned build staging directory.
-pub fn extract_with_identity_to(dest: &Path) -> io::Result<()> {
-    extract_to(dest)?;
-    extract_identity_to(dest)
 }
 
 /// Installer content for the named toolchain, used by [`crate::fingerprint::compute`].
@@ -266,39 +249,37 @@ mod tests {
             "src/plan-state.ts",
         ];
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("commit/extension");
-        for extract in [extract_to, extract_with_identity_to] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            extract(dir.path()).expect("extract build context");
-            let bundle = dir.path().join("pithos-commit");
-            for relative in expected {
-                assert_eq!(
-                    fs::read(bundle.join(relative))
-                        .unwrap_or_else(|e| panic!("missing {relative}: {e}")),
-                    fs::read(source.join(relative)).expect("source asset"),
-                    "{relative}"
-                );
-            }
-            fn relative_files(root: &Path, dir: &Path, files: &mut Vec<String>) {
-                for entry in fs::read_dir(dir).expect("asset directory") {
-                    let path = entry.expect("asset entry").path();
-                    if path.is_dir() {
-                        relative_files(root, &path, files);
-                    } else {
-                        files.push(
-                            path.strip_prefix(root)
-                                .unwrap()
-                                .to_str()
-                                .unwrap()
-                                .replace('\\', "/"),
-                        );
-                    }
+        let dir = tempfile::tempdir().expect("tempdir");
+        extract_to(dir.path()).expect("extract build context");
+        let bundle = dir.path().join("pithos-commit");
+        for relative in expected {
+            assert_eq!(
+                fs::read(bundle.join(relative))
+                    .unwrap_or_else(|e| panic!("missing {relative}: {e}")),
+                fs::read(source.join(relative)).expect("source asset"),
+                "{relative}"
+            );
+        }
+        fn relative_files(root: &Path, dir: &Path, files: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).expect("asset directory") {
+                let path = entry.expect("asset entry").path();
+                if path.is_dir() {
+                    relative_files(root, &path, files);
+                } else {
+                    files.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .replace('\\', "/"),
+                    );
                 }
             }
-            let mut files = Vec::new();
-            relative_files(&bundle, &bundle, &mut files);
-            files.sort();
-            assert_eq!(files, expected);
         }
+        let mut files = Vec::new();
+        relative_files(&bundle, &bundle, &mut files);
+        files.sort();
+        assert_eq!(files, expected);
     }
 
     #[test]

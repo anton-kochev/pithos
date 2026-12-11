@@ -346,16 +346,6 @@ fn narrate_host_access(style: Style, access: &pithos::config::HostAccess) {
     );
 }
 
-fn removed_broker_key(yaml: &YamlOwned) -> Option<&'static str> {
-    if matches!(pithos::config::postgres_config(yaml), Ok(Some(_))) {
-        Some("postgres")
-    } else if matches!(pithos::config::env_config(yaml), Ok(Some(_))) {
-        Some("env")
-    } else {
-        None
-    }
-}
-
 fn launch(subcommand: Subcommand) -> ExitCode {
     let style = Style::detect();
 
@@ -441,7 +431,7 @@ fn launch(subcommand: Subcommand) -> ExitCode {
     };
     // Both keys only ever worked in the removed broker mode.
     if matches!(subcommand, Subcommand::Run { .. }) {
-        if let Some(key) = removed_broker_key(&yaml) {
+        if let Some(key) = pithos::config::removed_broker_key(&yaml) {
             narrate(
                 style,
                 "» ERROR:",

@@ -55,23 +55,6 @@ pub enum GuardError {
     Reachable(String),
 }
 
-impl GuardError {
-    /// The cause without addresses or OS detail, for callers that report
-    /// only fixed text.
-    pub fn summary(&self) -> &'static str {
-        match self {
-            Self::Io(_) => "cannot run Docker for the host guard",
-            Self::MissingIptables => {
-                "the project image has no iptables: its base image predates the Pithos host guard; refresh the base and rebuild"
-            }
-            Self::Failed(reason) => reason,
-            Self::Reachable(_) => {
-                "a container could still reach the host; refusing to start unguarded"
-            }
-        }
-    }
-}
-
 /// What to guard: the holder's name, image and network-scoped options.
 #[derive(Debug, Clone)]
 pub struct GuardSpec {
@@ -145,15 +128,6 @@ impl HostGuard {
     /// The guarded container's `--network` value, as Docker records it.
     pub fn network(&self) -> String {
         format!("container:{}", self.id)
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The holder's full container ID.
-    pub fn id(&self) -> &str {
-        &self.id
     }
 
     fn wait_running(&mut self) -> Result<(), GuardError> {

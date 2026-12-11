@@ -181,29 +181,6 @@ pub fn emit_with_browser(yaml: &YamlOwned, client: BrowserClientLayer) -> String
     out
 }
 
-/// Opt-in image-build overlay applied after all toolchain and Pi installation.
-/// Same validated-config precondition as [`emit`]. Pair with
-/// [`crate::embed::extract_with_identity_to`]. The legacy launch path remains unwired.
-/// Browser clients are absent; use [`emit_with_identity_and_browser`] to include them.
-pub fn emit_with_identity(yaml: &YamlOwned, identity: crate::docker::HostIdentity) -> String {
-    emit_with_identity_and_browser(yaml, identity, BrowserClientLayer::Absent)
-}
-
-/// Identity overlay plus the explicitly selected browser client layer.
-/// Same validated-config precondition as [`emit`].
-pub fn emit_with_identity_and_browser(
-    yaml: &YamlOwned,
-    identity: crate::docker::HostIdentity,
-    client: BrowserClientLayer,
-) -> String {
-    let mut out = emit_with_browser(yaml, client);
-    out.push_str(&crate::docker::identity_overlay(
-        identity,
-        crate::docker::ImageRole::Pi,
-    ));
-    out
-}
-
 fn sorted_toolchains(yaml: &YamlOwned) -> BTreeMap<String, String> {
     // BTreeMap yields sort-by-key for free — determinism is structural.
     // All .expect() calls document the validation contract.
@@ -598,7 +575,6 @@ mod tests {
 
     #[test]
     fn commit_bundle_is_fingerprinted_in_all_project_images() {
-        let identity = crate::docker::HostIdentity::new(1001, 1002).unwrap();
         for raw in [
             "toolchains: {}\n",
             "toolchains: {}\npi:\n  version: '1.6.0'\n",
@@ -607,12 +583,6 @@ mod tests {
             for output in [
                 emit(&yaml),
                 super::emit_with_browser(&yaml, crate::browser::BrowserClientLayer::Included),
-                super::emit_with_identity(&yaml, identity),
-                super::emit_with_identity_and_browser(
-                    &yaml,
-                    identity,
-                    crate::browser::BrowserClientLayer::Included,
-                ),
             ] {
                 let digest = format!(
                     "# Pithos commit workflow: {}",

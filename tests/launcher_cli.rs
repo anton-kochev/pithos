@@ -1,4 +1,4 @@
-//! Real launcher boundary tests; no Docker daemon or broker service is started.
+//! Real launcher boundary tests; no Docker daemon is started.
 #![cfg(unix)]
 
 use assert_cmd::Command;

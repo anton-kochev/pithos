@@ -7,7 +7,7 @@ use std::path::Path;
 fn command_extension_is_embedded_without_run_metadata() {
     let files = pithos::browser::assets::FILES;
     assert!(files.iter().any(|(name, bytes)| {
-        *name == command::EXTENSION_ASSET
+        *name == "skills/browser-command.mjs"
             && *bytes == include_bytes!("../browser/skills/browser-command.mjs")
     }));
     assert!(

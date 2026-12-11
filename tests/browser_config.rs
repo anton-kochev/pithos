@@ -61,21 +61,4 @@ fn explicit_client_layer_changes_emission_and_legacy_key_without_mode_splitting(
         );
         assert_eq!(hash(&selected), hash(&included));
     }
-    let identity = pithos::docker::HostIdentity::new(501, 20).unwrap();
-    assert_eq!(
-        pithos::dockerfile::emit_with_identity(&yaml, identity),
-        pithos::dockerfile::emit_with_identity_and_browser(
-            &yaml,
-            identity,
-            BrowserClientLayer::Absent
-        )
-    );
-    assert!(
-        pithos::dockerfile::emit_with_identity_and_browser(
-            &yaml,
-            identity,
-            BrowserClientLayer::Included
-        )
-        .contains(&included)
-    );
 }

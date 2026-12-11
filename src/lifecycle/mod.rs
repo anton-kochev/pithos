@@ -2,10 +2,7 @@
 //!
 //! [`Shutdown`] is portable, cloneable, first-wins cooperative cancellation. It
 //! does not register or receive OS signals, and is not an async-signal-safe API.
-//! An embedding owner may translate its own events into requests. Linux/macOS
-//! broker runtimes may use [`SignalGuard`] for one-shot process signal ownership
-//! and [`InteractiveChild`] for inherited foreground-TTY commands; these are
-//! separate from the noninteractive supervisor below.
+//! An embedding owner may translate its own events into requests.
 //!
 //! On Linux/macOS, [`Supervisor`] owns one noninteractive local command. There
 //! are no reader threads, blocking pipe reads, `Child::wait`, or joins. The
@@ -38,17 +35,6 @@
 mod process;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use process::{CapturedOutput, Error, Limits, Outcome, Poll, Report, StopReason, Supervisor};
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod interactive;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use interactive::{
-    InteractiveChild, InteractiveError, InteractiveLimits, InteractivePoll, InteractiveReport,
-};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod signals;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use signals::{SignalError, SignalGuard};
 
 use std::sync::{Arc, OnceLock};
 

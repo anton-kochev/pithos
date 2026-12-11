@@ -486,8 +486,8 @@ mod home_completion {
         time::Duration,
     };
 
-    // This is a conservative legacy selection check, NOT ManagedDocker's frozen
-    // executable/socket/config capability. A named context (Docker Desktop's
+    // This is a conservative selection check, not a frozen executable/socket/
+    // config capability. A named context (Docker Desktop's
     // default) authorizes settlement only when its metadata resolves and is
     // fingerprinted like the config, so a context edit between observations
     // retains debt. Trusted stable CLI/config parents are required; fingerprints
