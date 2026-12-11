@@ -1,4 +1,3 @@
-pub mod broker;
 pub mod browser;
 pub mod clipboard_bridge;
 pub mod config;

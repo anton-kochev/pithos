@@ -2,10 +2,8 @@
 use super::BrowserMode;
 use std::{io, path::Path};
 
-pub const EXTENSION_ASSET: &str = "skills/browser-command.mjs";
 pub const METADATA_FILE: &str = "browser.json";
 pub const LEGACY_EXTENSION: &str = "/home/pi/.agents/skills/pithos-browser/browser-command.mjs";
-pub const BROKER_EXTENSION: &str = "/run/pithos-browser/skills/browser-command.mjs";
 
 /// Serialize display metadata only. Host runs show the dedicated profile path,
 /// which is informational: the profile is never mounted into a container.

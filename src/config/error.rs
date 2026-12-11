@@ -18,10 +18,6 @@ pub enum ConfigError {
         ".pithos: remove `browser` from .pithos; opt in per invocation with `pithos [run] --browser`, `--browser=interactive` or `--browser=headless` (also supported by `pithos build`)"
     )]
     RemovedBrowser,
-    #[error(".pithos postgres: {0}")]
-    Postgres(String),
-    #[error(".pithos env: {0}")]
-    Env(String),
     #[error(".pithos sessions: {0}")]
     Sessions(String),
     #[error(".pithos host_access: {0}")]

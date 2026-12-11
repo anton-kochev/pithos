@@ -54,13 +54,6 @@ impl WebSession {
         }
     }
 
-    pub(crate) fn env_section(&self) -> String {
-        self.environment()
-            .into_iter()
-            .map(|(name, value)| format!("{name}={value}\n"))
-            .collect()
-    }
-
     /// The search broker's host TCP port, when Pi reaches it over TCP.
     pub(crate) fn host_port(&self) -> Option<u16> {
         #[cfg(target_os = "macos")]

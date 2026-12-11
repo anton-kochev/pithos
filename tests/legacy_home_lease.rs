@@ -202,11 +202,20 @@ fn observation(home: &Path) -> String {
     fs::read_to_string(home.join("observations")).unwrap()
 }
 
-fn broker(home: &Path) -> std::io::Result<pithos::docker::HomeLease> {
-    pithos::docker::HomeLease::broker(
-        &home.join(".pithos-home-leases"),
-        &pithos::docker::VolumeName::new("pithos-home-project").unwrap(),
-    )
+/// No outstanding marker and no live holder's lock under any lease key.
+fn settled(home: &Path) -> bool {
+    let Ok(keys) = fs::read_dir(home.join(".pithos-home-leases")) else {
+        return true;
+    };
+    keys.map(|key| key.unwrap().path()).all(|key| {
+        let no_markers = match fs::read_dir(key.join("uses")) {
+            Ok(mut uses) => uses.next().is_none(),
+            Err(_) => true,
+        };
+        let unheld = fs::File::open(key.join("lease"))
+            .is_ok_and(|lock| fs2::FileExt::try_lock_exclusive(&lock).is_ok());
+        no_markers && unheld
+    })
 }
 
 fn outstanding(home: &Path) -> Vec<std::path::PathBuf> {
@@ -265,10 +274,7 @@ fn assert_present_debt(scenario: &str, state: &str) {
         fs::read(&markers[0]).unwrap(),
         b"pithos-home-use-v1\noutstanding\n"
     );
-    assert!(
-        broker(home.path()).is_err(),
-        "broker admitted detached home consumer"
-    );
+    assert!(!settled(home.path()), "detached home consumer left no debt");
     let name = fs::read_to_string(home.path().join("launched-name")).unwrap();
     assert_eq!(name.starts_with("pithos-browser-"), scenario == "nested");
     if state == "foreign" {
@@ -331,7 +337,7 @@ fn assert_query_debt(mode: &str) {
         1,
         "lost debt on {mode} query"
     );
-    assert!(broker(home.path()).is_err());
+    assert!(!settled(home.path()));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("untrusted engine warning"));
     assert!(
         !calls(home.path())
@@ -355,7 +361,7 @@ fn review_query_failure_preserves_nonzero_interactive_status() {
         "Ok(17)"
     );
     assert_eq!(outstanding(home.path()).len(), 1);
-    assert!(broker(home.path()).is_err());
+    assert!(!settled(home.path()));
 }
 
 #[test]
@@ -378,7 +384,7 @@ fn review_absence_clears_debt_and_preserves_interactive_exit_status() {
                 .any(|args| args.starts_with(&["container".into(), "ls".into()]))
         );
         assert!(outstanding(home.path()).is_empty());
-        broker(home.path()).unwrap().finish().unwrap();
+        assert!(settled(home.path()));
     }
 }
 
@@ -425,7 +431,7 @@ fn assert_context_debt(mode: &str) {
         1,
         "cleared unproven {mode} selection"
     );
-    assert!(broker(home.path()).is_err());
+    assert!(!settled(home.path()));
 }
 
 /// Docker Desktop stores its endpoint in a named context. Writes that context's
@@ -473,7 +479,7 @@ fn review_resolved_named_context_clears_debt() {
             "kept debt for resolved context (env: {via_env}): {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        broker(home.path()).unwrap().finish().unwrap();
+        assert!(settled(home.path()));
     }
 }
 
@@ -492,7 +498,7 @@ fn review_named_context_changed_during_run_retains_debt() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(outstanding(home.path()).len(), 1);
-    assert!(broker(home.path()).is_err());
+    assert!(!settled(home.path()));
 }
 
 #[test]
@@ -531,29 +537,7 @@ fn review_finish_validation_error_preserves_status_and_foreign_marker() {
     let paths = outstanding(home.path());
     assert_eq!(paths.len(), 1);
     assert_eq!(fs::read(&paths[0]).unwrap(), b"foreign marker must survive");
-    assert!(broker(home.path()).is_err());
-}
-
-#[test]
-fn all_entrypoints_refuse_broker_before_any_home_call() {
-    for scenario in ["request", "browser", "migrate"] {
-        let home = fixture();
-        let held = broker(home.path()).unwrap();
-        let output = child(home.path(), scenario).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            fs::read_to_string(home.path().join("result"))
-                .unwrap()
-                .starts_with("Err(")
-        );
-        assert!(!home.path().join("observations").exists());
-        held.finish().unwrap();
-        broker(home.path()).unwrap().finish().unwrap();
-    }
+    assert!(!settled(home.path()));
 }
 
 #[test]
@@ -576,7 +560,7 @@ fn normal_completion_clears_only_own_evidence_including_nested_browser_use() {
             "Ok(0)"
         );
         assert_eq!(observation(home.path()), expected);
-        broker(home.path()).unwrap().finish().unwrap();
+        assert!(settled(home.path()));
     }
 }
 
@@ -594,7 +578,7 @@ fn spawn_error_retains_evidence_and_unsafe_root_never_falls_back() {
             .starts_with("Err(")
     );
     assert!(!home.path().join("observations").exists());
-    assert!(broker(home.path()).is_err());
+    assert!(!settled(home.path()));
 
     let home = fixture();
     let root = home.path().join(".pithos-home-leases");
@@ -634,15 +618,15 @@ fn helper_errors_and_unknown_docker_exits_preserve_debt() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(observation(home.path()).contains(&format!("{stage}:")));
-            let admission = broker(home.path());
+            let settled_now = settled(home.path());
             if stage == "dev" && code == 17 {
                 assert_eq!(
                     fs::read_to_string(home.path().join("result")).unwrap(),
                     "Ok(17)"
                 );
-                admission.unwrap().finish().unwrap();
+                assert!(settled_now);
             } else {
-                assert!(admission.is_err(), "lost {scenario}/{stage}/{code} debt");
+                assert!(!settled_now, "lost {scenario}/{stage}/{code} debt");
                 // Unlock is not completion: legacy may proceed, but cannot clear prior debt.
                 pithos::docker::LegacyHomeUse::acquire(
                     &home.path().join(".pithos-home-leases"),
@@ -651,7 +635,7 @@ fn helper_errors_and_unknown_docker_exits_preserve_debt() {
                 .unwrap()
                 .finish()
                 .unwrap();
-                assert!(broker(home.path()).is_err());
+                assert!(!settled(home.path()));
             }
         }
     }
@@ -678,7 +662,7 @@ fn real_signal_during_home_calls_leaves_markers_visible_before_exit() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(observation(home.path()).contains(&format!("{stage}:1\n")));
-        assert!(broker(home.path()).is_err());
+        assert!(!settled(home.path()));
     }
 }
 

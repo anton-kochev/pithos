@@ -8,50 +8,6 @@
 
 use std::{io, path::Path};
 
-/// Exclusive broker use plus durable outstanding-use evidence.
-/// Drop releases the OS lock but deliberately preserves the marker.
-#[must_use = "hold through all home consumers; explicitly finish only after settlement"]
-pub struct HomeLease(imp::Use);
-
-impl HomeLease {
-    /// Acquire once, before broker preflight, at an explicit private host root.
-    /// Refuses live holders and *any* outstanding marker, including crash debt.
-    /// The host must supply the same stable root used by its legacy invocations;
-    /// neither HOME nor Docker environment variables are read by this API.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn broker(root: &Path, volume: &super::VolumeName) -> io::Result<Self> {
-        imp::Use::acquire(root, volume.as_str(), true, None).map(|(lease, _)| Self(lease))
-    }
-
-    /// Like [`Self::broker`], but clears debt left by dead holders. Holding the
-    /// exclusive flock proves no pithos process uses the home, so every marker
-    /// is from a dead process; they are removed only when `mounted` positively
-    /// reports that no container mounts the volume. Returns the cleared count.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn broker_recovering(
-        root: &Path,
-        volume: &super::VolumeName,
-        mounted: impl FnOnce() -> io::Result<bool>,
-    ) -> io::Result<(Self, usize)> {
-        let mut mounted = Some(mounted);
-        let mut check = || mounted.take().map_or(Ok(true), |check| check());
-        imp::Use::acquire(root, volume.as_str(), true, Some(&mut check))
-            .map(|(lease, cleared)| (Self(lease), cleared))
-    }
-
-    /// Remove only this holder's marker and release its lock.
-    ///
-    /// The caller must positively establish completion of **all** home consumers
-    /// (normal engine acknowledgement/reconciled owned resources). Local child
-    /// death, timeout, cancellation or an uncertain daemon outcome is not proof.
-    /// Validation errors preserve evidence; Drop never calls this method. A
-    /// directory-sync error after the completed use's unlink can leave that
-    /// marker's deletion non-durable (it may reappear after a host crash).
-    pub fn finish(self) -> io::Result<()> {
-        self.0.finish()
-    }
-}
-
 /// Shared legacy use; other legacy callers remain concurrent, including nesting.
 /// Existing valid markers do not block legacy use and are never cleared by it.
 #[must_use = "hold through the home consumer; errors and Drop retain crash evidence"]
@@ -64,14 +20,13 @@ impl LegacyHomeUse {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| io::Error::other("HOME is required for private home leases"))?;
         // A symlinked HOME ancestor must not lock users out of legacy runs.
-        // The broker requires a canonical HOME, so both lanes share one root.
         let home = std::fs::canonicalize(home)?;
         Self::acquire(&home.join(".pithos-home-leases"), volume)
     }
 
     /// Acquire at an explicit host lease root (also useful for isolated callers).
     pub fn acquire(root: &Path, volume: &str) -> io::Result<Self> {
-        imp::Use::acquire(root, volume, false, None).map(|(lease, _)| Self(lease))
+        imp::Use::acquire(root, volume).map(Self)
     }
 
     /// Explicit positive completion; removes only this holder's marker.
@@ -141,16 +96,10 @@ mod imp {
         Ok(())
     }
 
-    /// Validate markers; `refuse` rejects any. Returns the valid marker paths.
-    fn check_markers(path: &Path, refuse: bool) -> io::Result<Vec<PathBuf>> {
-        let mut found = Vec::new();
+    /// Validate markers left by other holders; they never block shared use.
+    fn check_markers(path: &Path) -> io::Result<()> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            if refuse {
-                return Err(io::Error::other(
-                    "outstanding home use; explicit host recovery required",
-                ));
-            }
             // A concurrent shared holder may finish its own marker. It may also
             // still be writing, so never infer completion from content/length.
             let meta = match fs::symlink_metadata(entry.path()) {
@@ -167,9 +116,8 @@ mod imp {
             }) {
                 return Err(invalid());
             }
-            found.push(entry.path());
         }
-        Ok(found)
+        Ok(())
     }
 
     struct Directory {
@@ -216,14 +164,7 @@ mod imp {
         marker_path: PathBuf,
     }
     impl Use {
-        /// `recover` (exclusive only) answers whether a container still mounts
-        /// the volume; it is asked only when dead holders left markers.
-        pub(super) fn acquire(
-            root: &Path,
-            volume: &str,
-            exclusive: bool,
-            mut recover: Option<&mut dyn FnMut() -> io::Result<bool>>,
-        ) -> io::Result<(Self, usize)> {
+        pub(super) fn acquire(root: &Path, volume: &str) -> io::Result<Self> {
             if !(2..=255).contains(&volume.len())
                 || !volume.as_bytes()[0].is_ascii_alphanumeric()
                 || !volume
@@ -268,7 +209,7 @@ mod imp {
                     }
                 } else if name == "uses" {
                     private(&fs::symlink_metadata(entry.path())?, true)?;
-                    check_markers(&entry.path(), exclusive && recover.is_none())?;
+                    check_markers(&entry.path())?;
                 } else {
                     return Err(invalid());
                 }
@@ -283,36 +224,8 @@ mod imp {
             if lock.metadata()?.len() != 0 {
                 return Err(invalid());
             }
-            if exclusive {
-                FileExt::try_lock_exclusive(&lock)?;
-            } else {
-                FileExt::try_lock_shared(&lock)?;
-            }
-            // Under the exclusive flock no live pithos holds this home, so any
-            // marker is a dead holder's. Clear only on a positive "not mounted".
-            let mut cleared = 0;
-            match recover.as_mut().filter(|_| exclusive) {
-                None => {
-                    check_markers(&uses.path, exclusive)?;
-                }
-                Some(mounted) => {
-                    let stale = check_markers(&uses.path, false)?;
-                    if !stale.is_empty() {
-                        if mounted()? {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ResourceBusy,
-                                "home volume is still mounted by a container",
-                            ));
-                        }
-                        for marker in &stale {
-                            private(&fs::symlink_metadata(marker)?, false)?;
-                            fs::remove_file(marker)?;
-                        }
-                        uses.file.sync_all()?;
-                        cleared = stale.len();
-                    }
-                }
-            }
+            FileExt::try_lock_shared(&lock)?;
+            check_markers(&uses.path)?;
             let mut random = [0_u8; 32];
             getrandom::fill(&mut random).map_err(io::Error::other)?;
             let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -334,7 +247,7 @@ mod imp {
                 marker_path,
             };
             value.check()?;
-            Ok((value, cleared))
+            Ok(value)
         }
 
         fn check(&self) -> io::Result<()> {
@@ -359,12 +272,7 @@ mod imp {
     use std::{io, path::Path};
     pub(super) struct Use;
     impl Use {
-        pub(super) fn acquire(
-            _: &Path,
-            _: &str,
-            _: bool,
-            _: Option<&mut dyn FnMut() -> io::Result<bool>>,
-        ) -> io::Result<(Self, usize)> {
+        pub(super) fn acquire(_: &Path, _: &str) -> io::Result<Self> {
             Err(io::Error::other("private home leases require Unix"))
         }
         pub(super) fn finish(self) -> io::Result<()> {

@@ -1,12 +1,8 @@
-mod env;
-pub use env::{EnvConfig, PostgresField, env_config};
 mod error;
 mod extras;
 mod host_access;
 pub use host_access::{HostAccess, host_access};
 mod pi;
-mod postgres;
-pub use postgres::{PostgresConfig, postgres_config};
 mod sessions;
 pub use sessions::{SessionStorage, session_storage};
 mod toolchains;
@@ -16,6 +12,18 @@ use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 
 pub use error::ConfigError;
 use error::VALID_TOP_LEVEL;
+
+/// Keys that only ever worked in the removed broker mode. [`load`] still
+/// accepts them, so `build` and `info` are unaffected; `run` refuses them.
+const REMOVED_BROKER_KEYS: [&str; 2] = ["postgres", "env"];
+
+/// The first removed broker-mode key present at the top level, if any.
+pub fn removed_broker_key(doc: &YamlOwned) -> Option<&'static str> {
+    let mapping = doc.as_mapping()?;
+    REMOVED_BROKER_KEYS
+        .into_iter()
+        .find(|name| mapping.iter().any(|(key, _)| key.as_str() == Some(name)))
+}
 
 fn first_or_empty(docs: Vec<YamlOwned>) -> YamlOwned {
     docs.into_iter()
@@ -86,8 +94,6 @@ pub fn load(bytes: &[u8]) -> Result<YamlOwned, ConfigError> {
         pi::validate(pi)?;
     }
     session_storage(&doc)?;
-    postgres_config(&doc)?;
-    env_config(&doc)?;
     host_access(&doc)?;
     Ok(doc)
 }
