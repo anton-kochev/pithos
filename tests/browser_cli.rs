@@ -217,6 +217,8 @@ fn obsolete_browser_presence_is_rejected_with_and_without_flags_in_both_paths() 
             vec![],
             vec!["--browser"],
             vec!["build", "--browser=headless"],
+            vec!["--broker=status"],
+            vec!["--broker=workspace", "--browser=headless"],
         ] {
             let dir = tempdir().unwrap();
             let raw = format!("toolchains: {{}}\nbrowser: {value}\n");

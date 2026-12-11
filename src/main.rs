@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use saphyr::YamlOwned;
 
+use pithos::broker::grant::{Action, HostGrant};
 use pithos::browser::{BrowserMode, BrowserSelection};
 use pithos::output::{Style, narrate};
 
@@ -51,7 +52,9 @@ enum RunTarget {
 const USAGE: &str = "usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]";
 
 // Never reflect a broker flag's untrusted value in host usage diagnostics.
-const BROKER_REMOVED: &str = "--broker was removed; run pithos without it";
+const BROKER_USAGE: &str =
+    "--broker requires exactly one --broker=status or --broker=workspace in the run option prefix";
+const BROKER_ONLY: &str = "--broker launches only managed Pi; it cannot be combined with --tmux, --rebuild, --no-build, Pi arguments or a container command";
 
 // Content written when the user accepts the prompt to create a missing `.pithos`.
 // Mirrors the example in the prompt narration; validates cleanly through `pithos::config::load`.
@@ -68,6 +71,7 @@ enum Subcommand {
         mode: RunMode,
         target: RunTarget,
         tmux: bool,
+        grant: Option<HostGrant>,
     },
     Info,
     SessionsMigrate {
@@ -216,6 +220,7 @@ impl Subcommand {
         let mut mode = RunMode::Default;
         let mut target = RunTarget::Pi(Vec::new());
         let mut tmux = false;
+        let mut grant = None;
         let mut i = 0;
         while i < rest.len() {
             match rest[i].as_str() {
@@ -229,11 +234,13 @@ impl Subcommand {
                     }
                     break;
                 }
-                // Removed mode: refuse it rather than pass it to Pi as an argument.
+                // Status alone cannot launch Pi: approve one managed Pi run.
+                "--broker=status" if grant.is_none() => grant = Some(HostGrant::managed_pi_run()),
+                "--broker=workspace" if grant.is_none() => grant = Some(HostGrant::workspace()),
                 s if s == "--broker" || s.starts_with("--broker=") => {
                     return Self::Reject {
                         kind: RejectKind::Usage,
-                        value: BROKER_REMOVED.into(),
+                        value: BROKER_USAGE.into(),
                     };
                 }
                 s if s == "--browser" || s.starts_with("--browser=") => {
@@ -277,11 +284,19 @@ impl Subcommand {
             }
             i += 1;
         }
+        let bare_pi = matches!(&target, RunTarget::Pi(tail) if tail.is_empty());
+        if grant.is_some() && (tmux || mode != RunMode::Default || !bare_pi) {
+            return Self::Reject {
+                kind: RejectKind::Usage,
+                value: BROKER_ONLY.into(),
+            };
+        }
         Self::Run {
             browser,
             mode,
             target,
             tmux,
+            grant,
         }
     }
 
@@ -327,6 +342,16 @@ fn select_browser(flag: &str, current: BrowserSelection) -> Result<BrowserSelect
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let subcommand = Subcommand::from_args(&args);
+    // Broker runs own their signals and resources; they never enter the
+    // legacy launch path, its signal handlers or its Dockerfile emission.
+    let subcommand = match subcommand {
+        Subcommand::Run {
+            grant: Some(grant),
+            browser,
+            ..
+        } => return run_broker(grant, browser, Style::detect()),
+        other => other,
+    };
     if pithos::browser::install_signal_handlers().is_err() {
         eprintln!("pithos: cannot install signal cleanup handlers");
         return ExitCode::from(1);
@@ -337,6 +362,22 @@ fn main() -> ExitCode {
         .unwrap_or(result)
 }
 
+fn postgres_requested(yaml: &YamlOwned) -> bool {
+    matches!(pithos::config::postgres_config(yaml), Ok(Some(_)))
+}
+
+fn refuse_postgres(style: Style) -> ExitCode {
+    narrate(
+        style,
+        "» ERROR:",
+        ".pithos postgres: needs `pithos --broker=workspace`",
+    );
+    ExitCode::from(2)
+}
+
+/// One managed Pi run under an explicit host grant. The coordinator owns
+/// Docker selection, images, the broker and cleanup; this only reports.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Say which host ports the project opens past the host guard, if any.
 fn narrate_host_access(style: Style, access: &pithos::config::HostAccess) {
     if access.ports.is_empty() {
@@ -353,13 +394,125 @@ fn narrate_host_access(style: Style, access: &pithos::config::HostAccess) {
     );
 }
 
-fn removed_broker_key(yaml: &YamlOwned) -> Option<&'static str> {
-    if matches!(pithos::config::postgres_config(yaml), Ok(Some(_))) {
-        Some("postgres")
-    } else if matches!(pithos::config::env_config(yaml), Ok(Some(_))) {
-        Some("env")
+fn run_broker(grant: HostGrant, browser: BrowserSelection, style: Style) -> ExitCode {
+    use pithos::broker::{
+        host::HostInputs,
+        runtime::{RuntimePoll, StartStep},
+    };
+    use std::time::Duration;
+
+    let cwd = match env::current_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            narrate(style, "» ERROR:", &format!("cannot read cwd: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    // No prompt: a broker run never writes project files on the host's behalf.
+    let pithos_bytes = match read_project_file(&cwd.join(".pithos")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            narrate(
+                style,
+                "» ERROR:",
+                ".pithos not found; --broker needs an existing project config",
+            );
+            return ExitCode::from(2);
+        }
+        Err(e) => {
+            narrate(style, "» ERROR:", &format!("cannot read .pithos: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    match pithos::config::load(&pithos_bytes) {
+        Err(e) => {
+            narrate(style, "» ERROR:", &format!("{e}"));
+            return ExitCode::from(2);
+        }
+        // Only the workspace grant may start service containers.
+        Ok(yaml) if postgres_requested(&yaml) && !grant.permits(Action::Build) => {
+            return refuse_postgres(style);
+        }
+        Ok(yaml) => {
+            narrate_host_access(
+                style,
+                &pithos::config::host_access(&yaml).unwrap_or_default(),
+            );
+        }
+    }
+    let fail = |error: &dyn std::fmt::Display| {
+        narrate(style, "» ERROR:", &format!("broker: {error}"));
+        ExitCode::from(1)
+    };
+    // Preparation and start each consume one approval; reissue the same one.
+    let reissued = if grant.permits(Action::Build) {
+        HostGrant::workspace()
     } else {
-        None
+        HostGrant::managed_pi_run()
+    };
+    let inputs = match HostInputs::prepare(reissued, cwd, pithos_bytes) {
+        Ok(inputs) => inputs,
+        Err(e) => return fail(&e),
+    };
+    // Announce each step: an image build or home checks can take a while.
+    let inputs = inputs.with_browser(browser).with_progress(move |step| {
+        let message = match step {
+            StartStep::PiImage => {
+                "preparing the Pi image (the first run after a config change can take minutes) ..."
+            }
+            StartStep::BrowserImage => "preparing the browser image ...",
+            StartStep::PostgresImage => "preparing the Postgres image (pulled if missing) ...",
+            StartStep::ClearedHomeLock => {
+                "cleared a leftover home lock from an earlier run (nothing was using the volume)"
+            }
+            StartStep::Home => "checking the Pi home volume ...",
+            StartStep::Network => "creating the run network ...",
+            StartStep::Postgres => "starting Postgres ...",
+            StartStep::Browser => "starting the browser ...",
+            StartStep::Pi => "starting Pi ...",
+        };
+        narrate(style, "» broker:", message);
+    });
+    let mut coordinator = match inputs.start(grant) {
+        Ok(coordinator) => coordinator,
+        Err(mut failure) => {
+            let code = fail(&failure.error);
+            let settled = loop {
+                match failure.poll_cleanup() {
+                    RuntimePoll::Running => std::thread::sleep(Duration::from_millis(20)),
+                    other => break other,
+                }
+            };
+            if settled != RuntimePoll::Complete {
+                narrate(
+                    style,
+                    "» ERROR:",
+                    "broker: cleanup did not complete; managed resources may need recovery",
+                );
+            }
+            return code;
+        }
+    };
+    if let Some(mode) = browser.mode() {
+        narrate(style, "» browser:", &browser_ready_message(mode));
+        narrate(
+            style,
+            "» browser:",
+            "in Pi, use /browser to see which browser this run gives Pi",
+        );
+    }
+    let settled = coordinator.run_until_terminal(Duration::from_millis(20));
+    let _ = coordinator.close_signals();
+    match coordinator.terminal_exit_code() {
+        Some(code) => ExitCode::from(code),
+        None => {
+            narrate(
+                style,
+                "» ERROR:",
+                &format!("broker: run ended as {settled:?}; managed resources may need recovery"),
+            );
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -446,16 +599,20 @@ fn launch(subcommand: Subcommand) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Both keys only ever worked in the removed broker mode.
-    if matches!(subcommand, Subcommand::Run { .. }) {
-        if let Some(key) = removed_broker_key(&yaml) {
-            narrate(
-                style,
-                "» ERROR:",
-                &format!(".pithos {key}: was removed with broker mode; delete the block"),
-            );
-            return ExitCode::from(2);
-        }
+    // The database is a broker-owned container; legacy runs never start one.
+    if matches!(subcommand, Subcommand::Run { .. }) && postgres_requested(&yaml) {
+        return refuse_postgres(style);
+    }
+    // Only a broker run has a private env file to carry these.
+    if matches!(subcommand, Subcommand::Run { .. })
+        && matches!(pithos::config::env_config(&yaml), Ok(Some(_)))
+    {
+        narrate(
+            style,
+            "» ERROR:",
+            ".pithos env: needs `pithos --broker=status` or `--broker=workspace`",
+        );
+        return ExitCode::from(2);
     }
     // The project is mounted at its own path; refuse one the container owns.
     if matches!(subcommand, Subcommand::Run { .. }) {
@@ -776,6 +933,9 @@ fn help_text() -> String {
          \n\
          Options:\n  \
            run:    --rebuild, --no-build, --tmux, --browser[=headless|host], --pi <args...>, -- <cmd...>\n  \
+                   --broker=status     Managed Pi with a read-only broker status endpoint\n    \
+                   --broker=workspace  Managed Pi that can also build, run and stop project apps\n    \
+                     Both launch only Pi: no --tmux, --rebuild, --no-build or arguments.\n  \
            build:  --rebuild, --browser[=headless|host]\n  \
                    Browser is invocation-scoped and default-disabled. --browser selects headless\n  \
                    (sandboxed Chromium); --browser=host drives a dedicated Chrome on this Mac.\n  \
@@ -1889,7 +2049,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_cli_respects_opaque_boundaries_and_defaults() {
+    fn browser_cli_respects_opaque_boundaries_defaults_and_broker_restrictions() {
         for prefix in [
             vec!["pithos"],
             vec!["pithos", "run"],
@@ -1932,6 +2092,28 @@ mod tests {
         assert!(
             matches!(Subcommand::parse_run(&args(&["--browser", "--pi", "--browser=headless"])), Subcommand::Run { browser: BrowserSelection::Enabled(BrowserMode::Headless), target: RunTarget::Pi(tail), .. } if tail == args(&["--browser=headless"]))
         );
+        for grant in ["--broker=status", "--broker=workspace"] {
+            for argv in [
+                args(&[grant, "--browser=headless"]),
+                args(&["--browser=headless", grant]),
+            ] {
+                assert!(matches!(
+                    Subcommand::parse_run(&argv),
+                    Subcommand::Run {
+                        browser: BrowserSelection::Enabled(BrowserMode::Headless),
+                        grant: Some(_),
+                        ..
+                    }
+                ));
+                for forbidden in ["--tmux", "--rebuild", "--no-build", "bash", "--session"] {
+                    let mut invalid = argv.clone();
+                    invalid.push(forbidden.into());
+                    assert!(
+                        matches!(Subcommand::parse_run(&invalid), Subcommand::Reject { kind: RejectKind::Usage, value } if value == BROKER_ONLY)
+                    );
+                }
+            }
+        }
         assert!(matches!(
             Subcommand::from_args(&args(&[
                 "pithos",
@@ -2151,19 +2333,68 @@ mod tests {
     }
 
     #[test]
-    fn removed_broker_flag_is_refused_without_echoing_its_value() {
+    fn broker_prefix_rejects_malformed_flags_without_echoing_values() {
+        for flag in [
+            "--broker",
+            "--broker=",
+            "--broker=unsupported-secret-canary",
+            "--broker=STATUS",
+            "--broker=status,exec",
+            "--broker=status\nsecret-canary",
+            "--broker=WORKSPACE",
+            "--broker=workspace,exec",
+            "--broker=workspace\nsecret-canary",
+        ] {
+            assert_eq!(
+                Subcommand::from_args(&args(&["pithos", "run", flag])),
+                Subcommand::Reject {
+                    kind: RejectKind::Usage,
+                    value: BROKER_USAGE.into(),
+                },
+                "malformed flag must not be forwarded"
+            );
+        }
+    }
+
+    #[test]
+    fn broker_prefix_rejects_duplicate_flags() {
+        for rest in [
+            vec!["--broker=status", "--broker=status"],
+            vec!["--broker=status", "--tmux", "--broker=status"],
+            vec!["--broker=status", "--broker=secret-canary"],
+            vec!["--broker=status", "--broker"],
+            vec!["--broker=workspace", "--broker=workspace"],
+            vec!["--broker=workspace", "--tmux", "--broker=status"],
+            vec!["--broker=status", "--broker=workspace"],
+            vec!["--broker=workspace", "--broker=secret-canary"],
+            vec!["--broker=workspace", "--broker"],
+        ] {
+            assert_eq!(
+                Subcommand::parse_run(&args(&rest)),
+                Subcommand::Reject {
+                    kind: RejectKind::Usage,
+                    value: BROKER_USAGE.into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn broker_prefix_rejects_options_managed_pi_cannot_honor() {
         for argv in [
-            vec!["pithos", "--broker"],
-            vec!["pithos", "--broker=status"],
-            vec!["pithos", "run", "--broker=workspace"],
-            vec!["pithos", "run", "--tmux", "--broker=secret-canary"],
-            vec!["pithos", "--broker=status\nsecret-canary"],
+            vec!["pithos", "--broker=status", "--tmux"],
+            vec!["pithos", "run", "--no-build", "--broker=status"],
+            vec!["pithos", "run", "--broker=workspace", "--rebuild"],
+            vec!["pithos", "--broker=workspace", "--pi", "--session", "x"],
+            vec!["pithos", "--broker=workspace", "--session", "secret-canary"],
+            vec!["pithos", "run", "--broker=status", "--", "bash"],
+            vec!["pithos", "run", "--broker=workspace", "bash"],
         ] {
             assert_eq!(
                 Subcommand::from_args(&args(&argv)),
                 Subcommand::Reject {
                     kind: RejectKind::Usage,
-                    value: BROKER_REMOVED.into(),
+                    value: BROKER_ONLY.into(),
                 },
                 "{argv:?}"
             );
@@ -2171,9 +2402,12 @@ mod tests {
     }
 
     #[test]
-    fn broker_flags_in_opaque_tails_are_forwarded() {
+    fn broker_flags_in_opaque_tails_never_grant_or_reject() {
         let tail = args(&[
             "--broker=workspace",
+            "--broker=status",
+            "--broker=status",
+            "--broker=unsupported",
             "--broker",
             "--tmux",
             "space and newline\ncanary",
@@ -2203,8 +2437,83 @@ mod tests {
                         RunTarget::Command(expected)
                     },
                     tmux: false,
+                    grant: None,
                 },
                 "host parsing crossed {boundary}"
+            );
+        }
+    }
+
+    #[test]
+    fn broker_grant_is_absent_by_default() {
+        for argv in [
+            vec!["pithos"],
+            vec!["pithos", "run"],
+            vec!["pithos", "--tmux", "--rebuild"],
+        ] {
+            assert!(matches!(
+                Subcommand::from_args(&args(&argv)),
+                Subcommand::Run { grant: None, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn broker_flag_remains_rejected_by_other_subcommands() {
+        for command in [
+            vec!["build"],
+            vec!["help"],
+            vec!["version"],
+            vec!["info"],
+            vec!["clean"],
+            vec!["rebuild-base"],
+            vec!["sessions", "migrate"],
+        ] {
+            let mut argv = args(&["pithos"]);
+            argv.extend(args(&command));
+            argv.push("--broker=status".into());
+            assert_eq!(
+                Subcommand::from_args(&argv),
+                Subcommand::Reject {
+                    kind: RejectKind::Flag,
+                    value: "--broker=status".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn broker_prefix_grants_status_with_a_managed_pi_run() {
+        // Status alone cannot launch Pi; the flag approves one managed Pi run
+        // plus read-only status, and never the workspace app actions.
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "run", "--broker=status"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Pi(vec![]),
+                tmux: false,
+                grant: Some(HostGrant::managed_pi_run()),
+            }
+        );
+    }
+
+    #[test]
+    fn broker_prefix_grants_workspace_with_implicit_or_explicit_run() {
+        for argv in [
+            vec!["pithos", "--broker=workspace"],
+            vec!["pithos", "run", "--broker=workspace"],
+            vec!["pithos", "run", "--broker=workspace", "--pi"],
+        ] {
+            assert_eq!(
+                Subcommand::from_args(&args(&argv)),
+                Subcommand::Run {
+                    browser: BrowserSelection::Disabled,
+                    mode: RunMode::Default,
+                    target: RunTarget::Pi(vec![]),
+                    tmux: false,
+                    grant: Some(HostGrant::workspace()),
+                }
             );
         }
     }
@@ -2249,6 +2558,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
+                grant: None,
                 target: RunTarget::Pi(vec![]),
                 tmux: false,
             }
@@ -2273,6 +2583,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Rebuild,
+                grant: None,
                 target: RunTarget::Pi(vec![]),
                 tmux: true,
             }
@@ -2307,6 +2618,7 @@ mod tests {
                     "01a0335e".to_string(),
                     "Continue from here".to_string(),
                 ]),
+                grant: None,
                 tmux: false,
             }
         );
@@ -2337,6 +2649,7 @@ mod tests {
                     "-p".to_string(),
                     "Review this".to_string(),
                 ]),
+                grant: None,
                 tmux: false,
             }
         );
@@ -2349,6 +2662,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
+                grant: None,
                 target: RunTarget::Pi(vec!["--plan".to_string(), "carefully".to_string()]),
                 tmux: false,
             }
@@ -2368,6 +2682,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::NoBuild,
+                grant: None,
                 target: RunTarget::Pi(vec!["--session".to_string(), "01a0335e".to_string(),]),
                 tmux: true,
             }
@@ -2393,6 +2708,7 @@ mod tests {
                     "--rebuild".to_string(),
                     "--tmux".to_string(),
                 ]),
+                grant: None,
                 tmux: false,
             }
         );
@@ -2405,6 +2721,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
+                grant: None,
                 target: RunTarget::Pi(vec!["Review this repository".to_string()]),
                 tmux: false,
             }
@@ -2418,6 +2735,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
+                grant: None,
                 target: RunTarget::Pi(vec!["--".to_string(), "- bullet point".to_string()]),
                 tmux: false,
             }
@@ -2431,6 +2749,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
+                grant: None,
                 target: RunTarget::Pi(vec!["--tmux".to_string(), "--rebuild".to_string(),]),
                 tmux: false,
             }
@@ -2449,6 +2768,7 @@ mod tests {
                     "-lc".to_string(),
                     "echo hi".to_string(),
                 ]),
+                grant: None,
                 tmux: false,
             }
         );
@@ -2461,6 +2781,7 @@ mod tests {
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
+                grant: None,
                 target: RunTarget::Command(vec!["bash".to_string()]),
                 tmux: true,
             }
@@ -2479,6 +2800,7 @@ mod tests {
                     "--".to_string(),
                     "- bullet point".to_string(),
                 ]),
+                grant: None,
                 tmux: false,
             }
         );
@@ -2631,10 +2953,18 @@ mod tests {
     }
 
     #[test]
-    fn help_text_no_longer_mentions_broker() {
+    fn help_text_documents_broker_launches() {
         let text = help_text();
-        assert!(!text.contains("--broker"), "{text}");
-        assert!(!text.contains("broker"), "{text}");
+        assert!(
+            text.contains("--broker=status     Managed Pi with a read-only broker status endpoint")
+        );
+        assert!(text.contains(
+            "--broker=workspace  Managed Pi that can also build, run and stop project apps"
+        ));
+        assert!(
+            text.contains("Both launch only Pi: no --tmux, --rebuild, --no-build or arguments.")
+        );
+        assert!(!text.contains("unavailable"));
     }
 
     #[test]
