@@ -166,6 +166,7 @@ fn run_inner(
         request.extensions_manifest,
         request.environment.clipboard_shim,
     );
+    mounts.extend(personal_instructions(std::env::var_os("HOME").as_deref().map(Path::new)));
     for bind in &mut mounts {
         let source = bind.source.canonicalize()?;
         if super::workspace::covers(&workspace, &source)?
@@ -896,6 +897,20 @@ fn optional_mounts(
         }
     }
     mounts
+}
+
+/// Host file with the user's own rules for Pi (tone, writing style). Pi loads
+/// `~/.pi/agent/AGENTS.md` as global context in every project, so these stay
+/// out of the image and apply to every Pithos project without a rebuild.
+pub(crate) const PERSONAL_INSTRUCTIONS: &str = ".config/pithos/AGENTS.md";
+
+fn personal_instructions(home: Option<&Path>) -> Option<Bind> {
+    let source = home.filter(|home| home.is_absolute())?.join(PERSONAL_INSTRUCTIONS);
+    source.is_file().then_some(Bind {
+        source,
+        target: "/home/pi/.pi/agent/AGENTS.md",
+        read_only: true,
+    })
 }
 
 fn render_mounts(mounts: &[Bind]) -> std::io::Result<Vec<OsString>> {

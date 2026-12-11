@@ -712,3 +712,19 @@ fn render_run_args_without_shared_git_adds_nothing() {
     );
     assert_eq!(args.iter().filter(|a| *a == "--mount").count(), 1);
 }
+
+#[test]
+fn personal_instructions_mount_read_only_as_global_agents_file_only_when_present() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(personal_instructions(Some(home.path())).is_none());
+    assert!(personal_instructions(None).is_none());
+    assert!(personal_instructions(Some(Path::new("relative"))).is_none());
+
+    let file = home.path().join(PERSONAL_INSTRUCTIONS);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# My rules\n").unwrap();
+    let bind = personal_instructions(Some(home.path())).unwrap();
+    assert_eq!(bind.source, file);
+    assert_eq!(bind.target, "/home/pi/.pi/agent/AGENTS.md");
+    assert!(bind.read_only);
+}

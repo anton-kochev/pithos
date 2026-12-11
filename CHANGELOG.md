@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pithos mounts `~/.config/pithos/AGENTS.md` from the host, if present, as Pi's
+  global `AGENTS.md` in every project. Use it for your own tone and writing
+  rules; edits apply on the next launch without a rebuild.
+
 ### Changed
+
+- Pi's built-in instructions are now neutral working rules for any user.
+  Personal tone and writing preferences moved out of the image; put yours in
+  `~/.config/pithos/AGENTS.md`.
 
 - Pi's built-in instructions now ask it to estimate a change's size first,
   stop and ask when the work grows past twice that, build the simplest

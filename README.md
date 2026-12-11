@@ -487,6 +487,13 @@ restarts and image rebuilds, and Pithos won’t restore a UI preference you clea
 You don’t need a `.pi/settings.json` in your repo to save these choices. If your
 trusted project already sets a preference there, it takes precedence.
 
+### Your own rules for Pi
+
+Put your personal instructions for Pi, such as tone and writing style, in
+`~/.config/pithos/AGENTS.md` on the host. Pithos mounts it read-only as Pi's
+global `AGENTS.md` in every project, so edits apply on the next launch without
+a rebuild. Without the file, Pi gets only the image's neutral working rules.
+
 ### Session storage and migration
 
 Only the default session root is host-backed. Credentials, settings, installed

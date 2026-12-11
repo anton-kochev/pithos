@@ -13,11 +13,12 @@ test("adds Pithos instructions without replacing existing prompt sections", () =
   assert.equal(handler(event), undefined);
   assert.equal(sections.preamble, "Pi defaults");
   assert.equal(sections.project, "Project instructions");
-  assert.match(sections.pithos, /# Communication Style/);
-  assert.match(sections.pithos, /# Writing style/);
-  assert.match(sections.pithos, /# How to work with me/);
+  assert.match(sections.pithos, /# How to work with the user/);
+  assert.match(sections.pithos, /## Scope and size/);
   assert.match(sections.pithos, /\[Guessing\]/);
-  assert.match(sections.pithos, /Always flag material security, data-loss, and compatibility/);
+  assert.match(sections.pithos, /Flag material security, data-loss, and compatibility risks, then let the user/);
+  // Personal tone and writing style live in the host's ~/.config/pithos/AGENTS.md, not the image.
+  assert.doesNotMatch(sections.pithos, /Communication Style|Writing style|B2 level|\bme\b/i);
 
   const first = sections.pithos;
   handler(event);
