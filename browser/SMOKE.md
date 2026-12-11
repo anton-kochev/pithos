@@ -113,7 +113,7 @@ than merely having no open viewer. Do not claim this from config alone.
   browser modes. Browserless workspace runs must retain app/Postgres networking;
   browserless status runs must not create browser services. Broker skill argv is
   intentionally separate from the following legacy native-discovery opt-out test.
-- Test `pithos --browser --no-skills` and native Pi resource disabling. No injected `--skill` may
+- Test `pithos --browser --pi --no-skills` and native Pi resource disabling. No injected `--skill` may
   override them. Test existing `PITHOS_REPO/pi-config/skills` customizations and
   collisions/symlinks at `~/.agents/skills/pithos-browser` without overwriting data.
 - Test `pithos --browser --no-build` with cached images, then a deliberately missing browser

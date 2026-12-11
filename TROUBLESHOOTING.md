@@ -144,9 +144,9 @@ Add the isolation flags from the relevant test below when needed. JSON mode does
 - Older broker runs may have saved sessions directly in `.pi/sessions/` instead
   of its working-directory subdirectory. Those files are not deleted or moved.
   Stop other writers to the session and run
-  `pithos --session-dir .pi/sessions --resume` without `--broker` to list them.
+  `pithos --pi --session-dir .pi/sessions --resume` to list them.
   Switch the picker to All if the recorded cwd differs, or open the original
-  file with `pithos --session`.
+  file with `pithos --pi --session`.
 - Check `pithos info` for the configured default storage. Volume history is not
   automatically copied: build the project image, stop writers, then run
   `pithos sessions migrate` (or `--merge` to skip existing destination files).

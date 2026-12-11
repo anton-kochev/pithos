@@ -263,7 +263,7 @@ fn pi_offline_argument_never_grants_a_capability() {
     let fixture = Fixture::new();
     fixture.configure("PITHOS_WEB_SEARCH_PROVIDER=keenable\nKEENABLE_API_KEY=fixture\n");
     for options in [
-        &["--offline"][..],
+        &["--pi", "--offline"][..],
         &["--tmux", "--pi", "--offline"][..],
         &["--pi", "--", "--offline"][..],
     ] {

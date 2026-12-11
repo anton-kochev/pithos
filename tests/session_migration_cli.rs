@@ -52,7 +52,7 @@ fn launch_modes_and_info_use_policy_without_rewriting_pi_options() {
             .env("HOME", fixture.temp.path())
             .env("PATH", fixture.temp.path().join("bin"))
             .env("DOCKER_LOG", fixture.temp.path().join("docker.log"))
-            .args(["run", "--no-build", "--session-dir", "/explicit"])
+            .args(["run", "--no-build", "--pi", "--session-dir", "/explicit"])
             .assert()
             .success();
         let log = fixture.log();

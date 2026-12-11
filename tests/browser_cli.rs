@@ -13,7 +13,7 @@ fn enabled_launch_and_build_emit_client_but_fail_before_services_without_docker(
             vec!["--no-build"],
             vec!["build"],
             vec!["build", "--rebuild"],
-            vec!["--no-skills"],
+            vec!["--pi", "--no-skills"],
         ] {
             let dir = tempdir().unwrap();
             fs::write(dir.path().join(".pithos"), "toolchains: {}\n").unwrap();
