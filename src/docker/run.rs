@@ -166,7 +166,9 @@ fn run_inner(
         request.extensions_manifest,
         request.environment.clipboard_shim,
     );
-    mounts.extend(personal_instructions(std::env::var_os("HOME").as_deref().map(Path::new)));
+    mounts.extend(personal_instructions(
+        std::env::var_os("HOME").as_deref().map(Path::new),
+    ));
     for bind in &mut mounts {
         let source = bind.source.canonicalize()?;
         if super::workspace::covers(&workspace, &source)?
@@ -905,7 +907,9 @@ fn optional_mounts(
 pub(crate) const PERSONAL_INSTRUCTIONS: &str = ".config/pithos/AGENTS.md";
 
 fn personal_instructions(home: Option<&Path>) -> Option<Bind> {
-    let source = home.filter(|home| home.is_absolute())?.join(PERSONAL_INSTRUCTIONS);
+    let source = home
+        .filter(|home| home.is_absolute())?
+        .join(PERSONAL_INSTRUCTIONS);
     source.is_file().then_some(Bind {
         source,
         target: "/home/pi/.pi/agent/AGENTS.md",
