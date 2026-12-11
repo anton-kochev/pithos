@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pithos now mounts your personal rules from Pi's own global
+  `~/.pi/agent/AGENTS.md` on the host instead of `~/.config/pithos/AGENTS.md`,
+  so plain Pi and Pithos use the same file. Move the file if you created it
+  for 0.37.0.
+
 ## [0.37.0] - 2026-12-11
 
 ### Added

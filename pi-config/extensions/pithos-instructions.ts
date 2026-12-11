@@ -1,8 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 // Neutral working rules shipped to every Pithos user. Personal tone and
-// writing preferences belong in ~/.config/pithos/AGENTS.md on the host, which
-// Pithos mounts as Pi's global AGENTS.md.
+// writing preferences belong in the host's global Pi ~/.pi/agent/AGENTS.md,
+// which Pithos mounts into the container.
 const instructions = `# How to work with the user
 
 - Lead with the most useful thing. No warm-up paragraphs.

@@ -17,7 +17,7 @@ test("adds Pithos instructions without replacing existing prompt sections", () =
   assert.match(sections.pithos, /## Scope and size/);
   assert.match(sections.pithos, /\[Guessing\]/);
   assert.match(sections.pithos, /Flag material security, data-loss, and compatibility risks, then let the user/);
-  // Personal tone and writing style live in the host's ~/.config/pithos/AGENTS.md, not the image.
+  // Personal tone and writing style live in the host's global ~/.pi/agent/AGENTS.md, not the image.
   assert.doesNotMatch(sections.pithos, /Communication Style|Writing style|B2 level|\bme\b/i);
 
   const first = sections.pithos;

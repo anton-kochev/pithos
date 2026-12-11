@@ -489,10 +489,10 @@ trusted project already sets a preference there, it takes precedence.
 
 ### Your own rules for Pi
 
-Put your personal instructions for Pi, such as tone and writing style, in
-`~/.config/pithos/AGENTS.md` on the host. Pithos mounts it read-only as Pi's
-global `AGENTS.md` in every project, so edits apply on the next launch without
-a rebuild. Without the file, Pi gets only the image's neutral working rules.
+Put your personal instructions for Pi, such as tone and writing style, in Pi's
+global `~/.pi/agent/AGENTS.md` on the host. Pithos mounts that same file
+read-only into every project, so plain Pi and Pithos follow the same rules and
+edits apply on the next launch without a rebuild. Without the file, Pi gets only the image's neutral working rules.
 
 ### Session storage and migration
 

@@ -901,10 +901,10 @@ fn optional_mounts(
     mounts
 }
 
-/// Host file with the user's own rules for Pi (tone, writing style). Pi loads
-/// `~/.pi/agent/AGENTS.md` as global context in every project, so these stay
-/// out of the image and apply to every Pithos project without a rebuild.
-pub(crate) const PERSONAL_INSTRUCTIONS: &str = ".config/pithos/AGENTS.md";
+/// The host's global Pi `AGENTS.md` (the user's own rules, such as tone).
+/// Mounting the same file Pi uses on the host makes Pithos and plain Pi
+/// behave alike, with no rebuild when it changes.
+pub(crate) const PERSONAL_INSTRUCTIONS: &str = ".pi/agent/AGENTS.md";
 
 fn personal_instructions(home: Option<&Path>) -> Option<Bind> {
     let source = home
