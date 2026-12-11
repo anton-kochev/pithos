@@ -123,19 +123,29 @@ fn fake_docker_records_invocations_even_without_home() {
 
 const USAGE_LINE: &str = "» usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]\n";
 
-/// `--broker` was removed: any form in the run option prefix is a usage
-/// error that never echoes the flag's value or touches host state.
+/// Any option pithos does not own in the run prefix (including the removed
+/// `--broker` and Pi options without `--pi`) is an unknown flag: exit 2
+/// before config is read, Docker is called, or host state is touched.
 #[test]
-fn removed_broker_flag_exits_two_without_leaking_or_side_effects() {
-    for args in [
-        vec!["--broker"],
-        vec!["run", "--broker"],
-        vec!["--broker="],
-        vec!["--broker=status"],
-        vec!["run", "--broker=workspace"],
-        vec!["run", "--broker=unsupported-secret-canary\ncanary"],
-        vec!["--broker=status", "--tmux", "--broker=secret-canary"],
-        vec!["run", "--tmux", "--broker=workspace"],
+fn unknown_run_prefix_flag_exits_two_without_side_effects() {
+    for (args, flag) in [
+        (vec!["--broker"], "--broker"),
+        (vec!["run", "--broker"], "--broker"),
+        (vec!["--broker="], "--broker="),
+        (vec!["--broker=status"], "--broker=status"),
+        (vec!["run", "--broker=workspace"], "--broker=workspace"),
+        (
+            vec!["--broker=status", "--tmux", "--broker=secret-canary"],
+            "--broker=status",
+        ),
+        (
+            vec!["run", "--tmux", "--broker=workspace"],
+            "--broker=workspace",
+        ),
+        (vec!["--unknown", "--broker=status"], "--unknown"),
+        (vec!["--continue"], "--continue"),
+        (vec!["--rebiuld"], "--rebiuld"),
+        (vec!["run", "--tmux", "--model", "x"], "--model"),
     ] {
         let fixture = Fixture::new(Some("malformed: [config-secret-canary\n"));
         let before = fixture.snapshot();
@@ -143,7 +153,7 @@ fn removed_broker_flag_exits_two_without_leaking_or_side_effects() {
         assert!(result.get_output().stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&result.get_output().stderr),
-            format!("» ERROR: --broker was removed; run pithos without it\n{USAGE_LINE}"),
+            format!("» ERROR: unknown flag: {flag}\n{USAGE_LINE}"),
             "{args:?}"
         );
         assert!(!fixture.home.join("docker-calls").exists());
@@ -183,11 +193,9 @@ fn ungranted_opaque_tails_preserve_the_legacy_config_path() {
         vec!["run"],
         vec!["--pi", "--broker=status", "--broker=secret-canary"],
         vec!["run", "--", "--broker=status", "--broker"],
-        vec!["--unknown", "--broker=status", "--broker=status"],
         vec!["run", "bash", "--broker=status"],
         vec!["--pi", "--broker=workspace"],
         vec!["run", "--", "--broker=workspace"],
-        vec!["--unknown", "--broker=workspace"],
         vec!["run", "bash", "--broker=workspace"],
     ] {
         let result = fixture

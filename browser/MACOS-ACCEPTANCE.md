@@ -793,7 +793,7 @@ These are two different controls.
 With browser support still enabled, exit the current run and launch:
 
 ```bash
-"$PITHOS" --browser=headless --no-skills
+"$PITHOS" --browser=headless --pi --no-skills
 ```
 
 Expected:

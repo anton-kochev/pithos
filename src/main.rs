@@ -50,9 +50,6 @@ enum RunTarget {
 // Short usage line for fail-fast reject paths. `pithos help` prints the full usage.
 const USAGE: &str = "usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]";
 
-// Never reflect a broker flag's untrusted value in host usage diagnostics.
-const BROKER_REMOVED: &str = "--broker was removed; run pithos without it";
-
 // Content written when the user accepts the prompt to create a missing `.pithos`.
 // Mirrors the example in the prompt narration; validates cleanly through `pithos::config::load`.
 const MINIMAL_PITHOS: &str = "toolchains: {}\n";
@@ -95,7 +92,7 @@ impl Subcommand {
             None => Self::parse_run(&[]),
             Some("run") => Self::parse_run(&args[2..]),
             // A leading flag implies `run` too. Pithos consumes its own option
-            // prefix; the first other option starts the opaque Pi argument tail.
+            // prefix; Pi options must come after `--pi`.
             Some(s) if s.starts_with('-') => Self::parse_run(&args[1..]),
             Some("build") => {
                 let mut rebuild = false;
@@ -206,11 +203,10 @@ impl Subcommand {
     /// `pithos run`, or after `pithos` itself when a leading flag implies the
     /// subcommand.
     ///
-    /// Pithos options form a prefix. The first option pithos does not own starts
-    /// an opaque Pi argument tail, which is forwarded verbatim. `--pi` can be
-    /// used to start that tail explicitly (including with positional arguments).
-    /// A positional or `--` before a Pi tail retains the existing explicit
-    /// container-command behavior.
+    /// Pithos options form a prefix and only Pithos flags are accepted there;
+    /// any other option is rejected as an unknown flag. `--pi` starts an opaque
+    /// Pi argument tail that is forwarded verbatim (even Pithos flag names).
+    /// A positional or `--` before `--pi` starts an explicit container command.
     fn parse_run(rest: &[String]) -> Self {
         let mut browser = BrowserSelection::Disabled;
         let mut mode = RunMode::Default;
@@ -228,13 +224,6 @@ impl Subcommand {
                         target = RunTarget::Command(rest[i + 1..].to_vec());
                     }
                     break;
-                }
-                // Removed mode: refuse it rather than pass it to Pi as an argument.
-                s if s == "--broker" || s.starts_with("--broker=") => {
-                    return Self::Reject {
-                        kind: RejectKind::Usage,
-                        value: BROKER_REMOVED.into(),
-                    };
                 }
                 s if s == "--browser" || s.starts_with("--browser=") => {
                     match select_browser(s, browser) {
@@ -266,9 +255,13 @@ impl Subcommand {
                     }
                     RunMode::Default | RunMode::NoBuild => mode = RunMode::NoBuild,
                 },
+                // Pi options must follow `--pi`; anything else is a typo or a
+                // misplaced Pi option, so refuse it instead of guessing.
                 s if s.starts_with('-') => {
-                    target = RunTarget::Pi(rest[i..].to_vec());
-                    break;
+                    return Self::Reject {
+                        kind: RejectKind::Flag,
+                        value: s.to_string(),
+                    };
                 }
                 _ => {
                     target = RunTarget::Command(rest[i..].to_vec());
@@ -760,7 +753,7 @@ fn help_text() -> String {
     format!(
         "pithos {} — declarative Docker development containers\n\
          \n\
-         usage: pithos [run] [PITHOS_OPTIONS] [PI_OPTIONS...]\n\
+         usage: pithos [run] [PITHOS_OPTIONS] [--pi PI_ARGS...]\n\
                 pithos run [PITHOS_OPTIONS] [--] <cmd...>\n\
          \n\
          Commands:\n  \
@@ -783,12 +776,13 @@ fn help_text() -> String {
                    info assesses the browser-disabled image; it accepts no browser flags.\n\
          \n\
          Pi arguments:\n  \
-           Any other leading option starts an opaque argument tail that is forwarded\n  \
-           verbatim to Pi. Put pithos options first. Use --pi to forward a tail\n  \
-           beginning with a positional, --, or a pithos option name. Examples:\n    \
-             pithos --session 01a0335e\n    \
-             pithos --fork 01a0335e\n    \
-             pithos --provider openai --model gpt-4o -p \"Review this\"\n    \
+           Pi options must come after --pi. Pithos options go first; everything after\n  \
+           --pi is forwarded verbatim to Pi, even pithos option names. Any other option\n  \
+           before --pi is rejected as an unknown flag. Examples:\n    \
+             pithos --pi --continue\n    \
+             pithos --pi --session 01a0335e\n    \
+             pithos --tmux --pi --fork 01a0335e\n    \
+             pithos --pi --provider openai --model gpt-4o -p \"Review this\"\n    \
              pithos --pi \"Start with this prompt\"\n\
          \n\
          Config (.pithos):\n  \
@@ -1906,24 +1900,22 @@ mod tests {
             ("--pi", RunTarget::Pi(args(&["--browser=headless"]))),
             ("--", RunTarget::Command(args(&["--browser=headless"]))),
             (
-                "--session",
-                RunTarget::Pi(args(&["--session", "--browser=headless"])),
-            ),
-            (
                 "bash",
                 RunTarget::Command(args(&["bash", "--browser=headless"])),
-            ),
-            (
-                "--browserish",
-                RunTarget::Pi(args(&["--browserish", "--browser=headless"])),
-            ),
-            (
-                "--no-browser",
-                RunTarget::Pi(args(&["--no-browser", "--browser=headless"])),
             ),
         ] {
             assert!(
                 matches!(Subcommand::parse_run(&args(&[boundary, "--browser=headless"])), Subcommand::Run { browser: BrowserSelection::Disabled, target: actual, .. } if actual == target)
+            );
+        }
+        // Lookalike flags are not browser flags and are not forwarded to Pi.
+        for lookalike in ["--session", "--browserish", "--no-browser"] {
+            assert_eq!(
+                Subcommand::parse_run(&args(&[lookalike, "--browser=headless"])),
+                Subcommand::Reject {
+                    kind: RejectKind::Flag,
+                    value: lookalike.to_string(),
+                }
             );
         }
         assert!(
@@ -2151,23 +2143,48 @@ mod tests {
     }
 
     #[test]
-    fn removed_broker_flag_is_refused_without_echoing_its_value() {
-        for argv in [
-            vec!["pithos", "--broker"],
-            vec!["pithos", "--broker=status"],
-            vec!["pithos", "run", "--broker=workspace"],
-            vec!["pithos", "run", "--tmux", "--broker=secret-canary"],
-            vec!["pithos", "--broker=status\nsecret-canary"],
+    fn unknown_flag_in_run_prefix_is_rejected() {
+        for (argv, flag) in [
+            (vec!["pithos", "--continue"], "--continue"),
+            (vec!["pithos", "--rebiuld"], "--rebiuld"),
+            (vec!["pithos", "run", "--tmux", "--model", "x"], "--model"),
+            (
+                vec!["pithos", "--tmux", "--session", "01a0335e"],
+                "--session",
+            ),
+            (vec!["pithos", "-p", "Review this"], "-p"),
+            (vec!["pithos", "--broker"], "--broker"),
+            (vec!["pithos", "--broker=status"], "--broker=status"),
+            (
+                vec!["pithos", "run", "--broker=workspace"],
+                "--broker=workspace",
+            ),
+            (
+                vec!["pithos", "run", "--tmux", "--brokerish"],
+                "--brokerish",
+            ),
         ] {
             assert_eq!(
                 Subcommand::from_args(&args(&argv)),
                 Subcommand::Reject {
-                    kind: RejectKind::Usage,
-                    value: BROKER_REMOVED.into(),
+                    kind: RejectKind::Flag,
+                    value: flag.to_string(),
                 },
                 "{argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_flag_after_valid_flag_still_rejects_before_container_command() {
+        // A later `--` or positional does not rescue an earlier unknown flag.
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--nope", "--", "bash"])),
+            Subcommand::Reject {
+                kind: RejectKind::Flag,
+                value: "--nope".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -2181,8 +2198,6 @@ mod tests {
         for (boundary, is_pi, keep_boundary) in [
             ("--pi", true, false),
             ("--", false, false),
-            ("--unknown-extension", true, true),
-            ("--brokerish=status", true, true),
             ("bash", false, true),
         ] {
             let mut argv = args(&["pithos", "run", boundary]);
@@ -2295,6 +2310,7 @@ mod tests {
         assert_eq!(
             Subcommand::from_args(&args(&[
                 "pithos",
+                "--pi",
                 "--fork",
                 "01a0335e",
                 "Continue from here",
@@ -2317,6 +2333,7 @@ mod tests {
         assert_eq!(
             Subcommand::from_args(&args(&[
                 "pithos",
+                "--pi",
                 "--provider",
                 "openai",
                 "--model",
@@ -2345,7 +2362,7 @@ mod tests {
     #[test]
     fn from_args_pi_extension_flag_is_forwarded_without_registration() {
         assert_eq!(
-            Subcommand::from_args(&args(&["pithos", "--plan", "carefully"])),
+            Subcommand::from_args(&args(&["pithos", "--pi", "--plan", "carefully"])),
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,
@@ -2362,6 +2379,7 @@ mod tests {
                 "pithos",
                 "--tmux",
                 "--no-build",
+                "--pi",
                 "--session",
                 "01a0335e",
             ])),
@@ -2379,6 +2397,7 @@ mod tests {
         assert_eq!(
             Subcommand::from_args(&args(&[
                 "pithos",
+                "--pi",
                 "--fork",
                 "01a0335e",
                 "--rebuild",
@@ -2438,6 +2457,53 @@ mod tests {
     }
 
     #[test]
+    fn from_args_pi_marker_forwards_continue() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--pi", "--continue"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Pi(args(&["--continue"])),
+                tmux: false,
+            }
+        );
+    }
+
+    #[test]
+    fn from_args_pithos_flags_then_pi_marker_forward_session() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--tmux", "--pi", "--session", "x"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Pi(args(&["--session", "x"])),
+                tmux: true,
+            }
+        );
+    }
+
+    #[test]
+    fn from_args_pi_marker_forwards_rebuild_instead_of_consuming_it() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--pi", "--rebuild"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Pi(args(&["--rebuild"])),
+                tmux: false,
+            }
+        );
+    }
+
+    #[test]
+    fn from_args_bare_pi_marker_matches_bare_pithos() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--pi"])),
+            Subcommand::from_args(&args(&["pithos"]))
+        );
+    }
+
+    #[test]
     fn from_args_run_accepts_bare_container_command() {
         assert_eq!(
             Subcommand::from_args(&args(&["pithos", "run", "bash", "-lc", "echo hi"])),
@@ -2470,7 +2536,7 @@ mod tests {
     #[test]
     fn from_args_pi_double_dash_after_option_stays_in_pi_tail() {
         assert_eq!(
-            Subcommand::from_args(&args(&["pithos", "-p", "--", "- bullet point"])),
+            Subcommand::from_args(&args(&["pithos", "--pi", "-p", "--", "- bullet point"])),
             Subcommand::Run {
                 browser: BrowserSelection::Disabled,
                 mode: RunMode::Default,

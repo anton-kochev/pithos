@@ -654,7 +654,7 @@ fn cli_run_subcommand_with_cmd_reaches_docker_shellout() {
 #[test]
 fn cli_bare_session_flag_reaches_docker_shellout() {
     // Arrange — same no-docker harness as the cmd test, but with the bare
-    // `pithos --session <id>` form: no subcommand, leading flag. A parse-phase
+    // `pithos --pi --session <id>` form: no subcommand, leading flag. A parse-phase
     // rejection would narrate "unknown flag:" or "unknown subcommand:".
     let td = tempdir().unwrap();
     fs::write(td.path().join(".pithos"), VALID).unwrap();
@@ -662,7 +662,7 @@ fn cli_bare_session_flag_reaches_docker_shellout() {
     // Act
     let assert = Command::cargo_bin("pithos")
         .unwrap()
-        .args(["--session", "01a0335e-142c-7d6b-bebf-fe07bc2a3935"])
+        .args(["--pi", "--session", "01a0335e-142c-7d6b-bebf-fe07bc2a3935"])
         .current_dir(&td)
         .env_clear()
         .env("PATH", "")
@@ -691,14 +691,14 @@ fn cli_bare_session_flag_reaches_docker_shellout() {
 
 #[test]
 fn cli_fork_flag_reaches_docker_shellout() {
-    // Pi owns --fork and its value. Pithos should pass both through rather
-    // than rejecting a Pi option it does not parse itself.
+    // Pi owns --fork and its value. After --pi, Pithos should pass both
+    // through rather than rejecting a Pi option it does not parse itself.
     let td = tempdir().unwrap();
     fs::write(td.path().join(".pithos"), VALID).unwrap();
 
     let assert = Command::cargo_bin("pithos")
         .unwrap()
-        .args(["--fork", "01a0335e-142c-7d6b-bebf-fe07bc2a3935"])
+        .args(["--pi", "--fork", "01a0335e-142c-7d6b-bebf-fe07bc2a3935"])
         .current_dir(&td)
         .env_clear()
         .env("PATH", "")
@@ -721,14 +721,14 @@ fn cli_fork_flag_reaches_docker_shellout() {
 
 #[test]
 fn cli_session_flag_with_initial_prompt_reaches_docker_shellout() {
-    // Everything from --session onward belongs to Pi, including Pi's own `--`
+    // Everything after --pi belongs to Pi, including Pi's own `--`
     // delimiter and the initial prompt after it.
     let td = tempdir().unwrap();
     fs::write(td.path().join(".pithos"), VALID).unwrap();
 
     let assert = Command::cargo_bin("pithos")
         .unwrap()
-        .args(["--session", "01a0335e", "--", "Continue from here"])
+        .args(["--pi", "--session", "01a0335e", "--", "Continue from here"])
         .current_dir(&td)
         .env_clear()
         .env("PATH", "")
@@ -747,6 +747,46 @@ fn cli_session_flag_with_initial_prompt_reaches_docker_shellout() {
         td.path().join(".pithos.d").join("Dockerfile").is_file(),
         "Dockerfile should be emitted before the docker shellout failure"
     );
+}
+
+#[test]
+fn cli_pi_option_without_pi_marker_is_unknown_flag() {
+    // Pi options must follow --pi. Without it they are unknown pithos flags:
+    // exit 2 before any config is read, Dockerfile emitted, or docker called.
+    for argv in [
+        vec!["--continue"],
+        vec!["--rebiuld"],
+        vec!["run", "--tmux", "--model", "x"],
+        vec!["--broker=workspace"],
+    ] {
+        let td = tempdir().unwrap();
+        fs::write(td.path().join(".pithos"), VALID).unwrap();
+        let assert = Command::cargo_bin("pithos")
+            .unwrap()
+            .args(&argv)
+            .current_dir(&td)
+            .env_clear()
+            .env("PATH", "")
+            .env("HOME", td.path())
+            .env("DOCKER_HOST", "unix:///nonexistent/pithos-test.sock")
+            .assert()
+            .code(2);
+        let output = assert.get_output();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let flag = argv
+            .iter()
+            .find(|a| a.starts_with("--") && **a != "--tmux")
+            .unwrap();
+        assert!(
+            stderr.contains(&format!("unknown flag: {flag}")),
+            "{argv:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{argv:?}");
+        assert!(
+            !td.path().join(".pithos.d").exists(),
+            "{argv:?} touched the project before rejecting"
+        );
+    }
 }
 
 #[test]

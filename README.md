@@ -40,9 +40,9 @@ Then:
 
 ```sh
 pithos                                      # build (if needed) and launch Pi
-pithos --fork 01a0335e                      # pass Pi options through unchanged
-pithos --model openai/gpt-4o -p "Review"    # Pi options and arguments
-pithos --pi "Review this project"           # positional-first Pi arguments
+pithos --pi --fork 01a0335e                 # pass Pi options through unchanged
+pithos --pi --model openai/gpt-4o -p "Review"  # Pi options and arguments
+pithos --pi "Review this project"           # Pi prompt
 pithos run bash                             # launch another container command
 pithos build                                # build without launching
 pithos info                                 # show project, fingerprint, image status
@@ -52,12 +52,11 @@ pithos help                                 # full command reference
 pithos version                              # print the pithos version
 ```
 
-Pithos owns `--rebuild`, `--no-build`, `--tmux`, `--browser[=headless|host]`
-(and the explicit broker grants below). Any other leading option
-starts an opaque argument tail that is forwarded verbatim to Pi, so Pithos also
-works with flags added by newer Pi versions or extensions. Put Pithos options
-before Pi options. Use `--pi` when the Pi argument list starts with a positional,
-`--`, or a Pithos-owned option name intended for Pi. When the first argument is a
+Pithos owns `--rebuild`, `--no-build`, `--tmux`, and `--browser[=headless|host]`.
+Pi options must come after `--pi`: everything after it is forwarded verbatim to
+Pi, so Pithos also works with flags added by newer Pi versions or extensions.
+Any other option before `--pi` is rejected as an unknown flag (exit 2). Put
+Pithos options first, for example `pithos --tmux --pi --continue`. When the first argument is a
 flag, `run` is implied — `pithos --tmux` and `pithos run --tmux` are the same
 command. Run `pithos help`
 for the full reference.
@@ -95,7 +94,7 @@ show paths you can open on the host as they are.
 - Pi files sessions under the encoded working directory, so sessions started
   under `/workspace/<project>` stay in `.pi/sessions/--workspace-<project>--/`
   and `--resume` does not list them. Open one with
-  `pithos --session .pi/sessions/--workspace-<project>--/<file>.jsonl`.
+  `pithos --pi --session .pi/sessions/--workspace-<project>--/<file>.jsonl`.
 - After upgrading, clean build outputs once (for example `dotnet clean`) so no
   output built under the old path is reused.
 
@@ -264,8 +263,8 @@ Exiting Pithos closes it. It works with `--broker` too.
 `--browser=interactive` is refused. Use `--browser=host` to watch Pi work, or
 `--browser` for headless. Remove any top-level `browser:` entry from `.pithos`, even if it
 says `enabled: false`. It is now rejected with migration guidance. Put the browser
-flag before Pi options or a container command; duplicate selections and invalid
-modes are errors. Flags after `--pi`, `--`, or another opaque tail are not Pithos
+flag before `--pi` or a container command; duplicate selections and invalid
+modes are errors. Flags after `--pi`, `--`, or a container command are not Pithos
 options. No configuration files are automatically rewritten.
 
 **Experimental, and the pinned CLI requires an alpha Playwright runtime.**
@@ -423,20 +422,23 @@ transcripts are not necessarily directly inside `.pi/sessions`. They survive
 container removal. Pi's full CLI is available through Pithos:
 
 ```sh
-pithos --continue                         # most recent project session
-pithos --resume                           # interactive session picker
-pithos --session 01a0335e                 # use a session by path or partial UUID
-pithos --fork 01a0335e                    # fork a session
-pithos --provider openai --model gpt-4o   # any other built-in Pi options
-pithos --plan                             # extension-provided options also work
-pithos --pi "Review this repository"      # positional-first Pi arguments
+pithos --pi --continue                    # most recent project session
+pithos --pi --resume                      # interactive session picker
+pithos --pi --session 01a0335e            # use a session by path or partial UUID
+pithos --pi --fork 01a0335e               # fork a session
+pithos --pi --provider openai --model gpt-4o  # any other built-in Pi options
+pithos --pi --plan                        # extension-provided options also work
+pithos --pi "Review this repository"      # Pi prompt
+pithos --tmux --pi --continue             # Pithos options go before --pi
 ```
 
 Pithos does not maintain its own list of Pi flags or validate their values; the
-Pi version running inside the container does. Once a Pi option is encountered,
-every remaining argument is passed through unchanged. This allows options to be
-combined with prompts, for example `pithos --continue "Pick up the refactor"`.
-Place `--rebuild`, `--no-build`, and `--tmux` before the first Pi option.
+Pi version running inside the container does. Everything after `--pi` is passed
+through unchanged, even names Pithos itself uses (`pithos --pi --rebuild` hands
+`--rebuild` to Pi). This allows options to be combined with prompts, for example
+`pithos --pi --continue "Pick up the refactor"`. Place `--rebuild`, `--no-build`,
+`--tmux`, and `--browser` before `--pi`; a Pi option without `--pi` in front is
+rejected as an unknown flag.
 
 ### Confirmed Git commits
 
