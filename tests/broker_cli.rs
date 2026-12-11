@@ -123,148 +123,31 @@ fn fake_docker_records_invocations_even_without_home() {
 
 const USAGE_LINE: &str = "» usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]\n";
 
+/// `--broker` was removed: any form in the run option prefix is a usage
+/// error that never echoes the flag's value or touches host state.
 #[test]
-fn granted_cli_rejects_options_managed_pi_cannot_honor() {
-    for grant in ["--broker=status", "--broker=workspace"] {
-        for extra in [
-            vec!["--tmux"],
-            vec!["--no-build"],
-            vec!["--rebuild"],
-            vec!["--pi", "argv-secret-canary"],
-            vec!["--", "bash"],
-            vec!["bash"],
-            vec!["--unknown-secret-canary"],
-        ] {
-            let fixture = Fixture::new(Some("toolchains: {}\n"));
-            let before = fixture.snapshot();
-            let result = fixture
-                .command()
-                .arg("run")
-                .arg(grant)
-                .args(&extra)
-                .assert()
-                .code(2);
-            assert!(result.get_output().stdout.is_empty());
-            assert_eq!(
-                String::from_utf8_lossy(&result.get_output().stderr),
-                format!("» ERROR: {BROKER_ONLY}\n{USAGE_LINE}"),
-                "{grant} {extra:?}"
-            );
-            assert_eq!(fixture.snapshot(), before);
-        }
-    }
-}
-
-const BROKER_ONLY: &str = "--broker launches only managed Pi; it cannot be combined with --tmux, --rebuild, --no-build, Pi arguments or a container command";
-
-#[test]
-fn granted_cli_without_config_fails_without_prompt_or_side_effects() {
-    for grant in ["--broker=status", "--broker=workspace"] {
-        let fixture = Fixture::new(None);
-        let before = fixture.snapshot();
-        let result = fixture
-            .command()
-            .args(["run", grant])
-            .write_stdin("y\n")
-            .assert()
-            .code(2);
-        assert!(result.get_output().stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&result.get_output().stderr),
-            "» ERROR: .pithos not found; --broker needs an existing project config\n"
-        );
-        assert_eq!(fixture.snapshot(), before);
-    }
-}
-
-#[test]
-fn granted_cli_reports_malformed_config_without_side_effects() {
-    let fixture = Fixture::new(Some("toolchains: {}\nunknown: true\n"));
-    let before = fixture.snapshot();
-    let legacy = fixture
-        .command()
-        .arg("run")
-        .assert()
-        .code(2)
-        .get_output()
-        .clone();
-    for grant in ["--broker=status", "--broker=workspace"] {
-        let result = fixture.command().args(["run", grant]).assert().code(2);
-        assert_eq!(result.get_output().stdout, legacy.stdout);
-        assert_eq!(result.get_output().stderr, legacy.stderr);
-        assert_eq!(fixture.snapshot(), before);
-    }
-}
-
-#[test]
-fn granted_cli_refuses_an_untrusted_workspace_before_host_state() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new(Some("toolchains: {}\n"));
-    // A group-writable project could be swapped under the broker.
-    fs::set_permissions(&fixture.project, fs::Permissions::from_mode(0o775)).unwrap();
-    let before = fixture.snapshot();
-    let result = fixture
-        .command()
-        .args(["--broker=workspace"])
-        .assert()
-        .code(1);
-    assert!(result.get_output().stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&result.get_output().stderr),
-        "» ERROR: broker: host workspace is not a canonical trusted project directory\n"
-    );
-    assert_eq!(fixture.snapshot(), before);
-}
-
-#[test]
-fn granted_cli_dispatches_to_the_host_coordinator() {
-    // The selected socket does not exist, so the frozen Docker selection
-    // refuses: proof the coordinator ran, without any Docker call or secret
-    // echo. An explicit DOCKER_HOST keeps this independent of the host: Linux
-    // otherwise falls back to a real /var/run/docker.sock (CI runners have one).
-    for grant in ["--broker=status", "--broker=workspace"] {
-        let fixture = Fixture::new(Some("toolchains: {}\n"));
-        let absent = fixture.home.join("absent.sock");
-        let result = fixture
-            .command()
-            .env("DOCKER_HOST", format!("unix://{}", absent.display()))
-            .env("PITHOS_BROKER_TOKEN", "credential-secret-canary")
-            .args(["run", grant])
-            .assert()
-            .code(1);
-        assert!(result.get_output().stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&result.get_output().stderr),
-            "» ERROR: broker: host Docker selection unavailable\n"
-        );
-        assert!(!fixture.home.join("docker-calls").exists());
-        assert!(!fixture.project.join(".pithos.d").exists());
-    }
-}
-
-#[test]
-fn malformed_and_duplicate_cli_flags_exit_two_without_leaking_or_side_effects() {
+fn removed_broker_flag_exits_two_without_leaking_or_side_effects() {
     for args in [
+        vec!["--broker"],
         vec!["run", "--broker"],
         vec!["--broker="],
+        vec!["--broker=status"],
+        vec!["run", "--broker=workspace"],
         vec!["run", "--broker=unsupported-secret-canary\ncanary"],
-        vec!["--broker=status", "--broker=status"],
         vec!["--broker=status", "--tmux", "--broker=secret-canary"],
-        vec!["run", "--broker=workspace", "--broker=workspace"],
-        vec!["--broker=workspace", "--broker=status"],
-        vec!["--broker=status", "--broker=workspace"],
-        vec!["run", "--broker=workspace", "--broker=secret-canary"],
-        vec!["--broker=workspace,exec"],
+        vec!["run", "--tmux", "--broker=workspace"],
     ] {
         let fixture = Fixture::new(Some("malformed: [config-secret-canary\n"));
         let before = fixture.snapshot();
-        let result = fixture.command().args(args).assert().code(2);
+        let result = fixture.command().args(&args).assert().code(2);
         assert!(result.get_output().stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&result.get_output().stderr),
-            "» ERROR: --broker requires exactly one --broker=status or --broker=workspace in the run option prefix\n» usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]\n"
+            format!("» ERROR: --broker was removed; run pithos without it\n{USAGE_LINE}"),
+            "{args:?}"
         );
-        assert_eq!(fixture.snapshot(), before);
+        assert!(!fixture.home.join("docker-calls").exists());
+        assert_eq!(fixture.snapshot(), before, "{args:?}");
     }
 }
 
@@ -319,103 +202,29 @@ fn ungranted_opaque_tails_preserve_the_legacy_config_path() {
     }
 }
 
+/// `postgres:` and `env:` only ever worked in the removed broker mode; a
+/// plain run would have to put env values on Docker's command line.
 #[test]
-fn postgres_is_refused_without_the_workspace_broker() {
-    let config = "toolchains: {}\npostgres: {version: \"17.10\", database: app}\n";
-    for args in [
-        vec![],
-        vec!["run"],
-        vec!["run", "--no-build"],
-        vec!["--broker=status"],
+fn broker_only_config_blocks_are_refused_on_run() {
+    for (key, config) in [
+        (
+            "postgres",
+            "toolchains: {}\npostgres: {version: \"17.10\", database: app}\n",
+        ),
+        ("env", "toolchains: {}\nenv: {APP_MODE: \"dev\"}\n"),
     ] {
-        let fixture = Fixture::new(Some(config));
-        let before = fixture.snapshot();
-        let result = fixture.command().args(&args).assert().code(2);
-        assert!(result.get_output().stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&result.get_output().stderr),
-            "» ERROR: .pithos postgres: needs `pithos --broker=workspace`\n",
-            "{args:?}"
-        );
-        assert_eq!(fixture.snapshot(), before, "{args:?}");
-    }
-}
-
-/// Only a broker run writes Pi's private env file; a plain run would have
-/// to put the values on Docker's command line, so it refuses instead.
-#[test]
-fn env_is_refused_without_a_broker() {
-    let config = "toolchains: {}\nenv: {APP_MODE: \"dev\"}\n";
-    for args in [vec![], vec!["run"], vec!["run", "--no-build"]] {
-        let fixture = Fixture::new(Some(config));
-        let before = fixture.snapshot();
-        let result = fixture.command().args(&args).assert().code(2);
-        assert!(result.get_output().stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&result.get_output().stderr),
-            "» ERROR: .pithos env: needs `pithos --broker=status` or `--broker=workspace`\n",
-            "{args:?}"
-        );
-        assert_eq!(fixture.snapshot(), before, "{args:?}");
-    }
-}
-
-#[test]
-fn early_broker_dispatch_keeps_explicit_browser_selection_in_managed_lookup() {
-    use pithos::{
-        browser::BrowserClientLayer,
-        docker::{HostIdentity, ImmutableImageId},
-    };
-    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-    let raw = b"toolchains: {}\n";
-    for grant in ["--broker=status", "--broker=workspace"] {
-        for flag in ["--browser", "--browser=headless"] {
-            let f = Fixture::new(Some(std::str::from_utf8(raw).unwrap()));
-            // Replace only our fixture symlink, never its installed target.
-            fs::remove_file(f.bin.join("docker")).unwrap();
-            let socket = f.home.join("docker.sock");
-            let _listener = UnixListener::bind(&socket).unwrap();
-            let script = format!(
-                r#"#!/usr/bin/python3
-import json, pathlib, sys
-a = sys.argv[5:]
-if a[0] == 'info':
-    print(json.dumps({{'id':'daemon-one','os_type':'linux','security_options':[]}}))
-elif a[:2] == ['image','inspect'] and a[3].startswith('{{"local"'):
-    print(json.dumps({{'local':True,'digests':[]}}))
-elif a[:2] == ['image','inspect']:
-    print(json.dumps({{'id':'sha256:'+'a'*64}}))
-elif a[:2] == ['image','ls'] and a[a.index('--filter')+1].startswith('reference='):
-    print(json.dumps('sha256:'+'a'*64))
-elif a[:2] == ['image','ls']:
-    pathlib.Path({log}).write_text(a[a.index('--filter')+1])
-    sys.exit(42)
-else: sys.exit(99)
-"#,
-                log = serde_json::to_string(&f.home.join("filter")).unwrap()
-            );
-            fs::write(f.bin.join("docker"), script).unwrap();
-            fs::set_permissions(f.bin.join("docker"), fs::Permissions::from_mode(0o700)).unwrap();
-            f.command()
-                .env("DOCKER_HOST", format!("unix://{}", socket.display()))
-                .args(["run", grant, flag])
-                .assert()
-                .code(1);
-            let hash = pithos::docker::managed_image_cache::fingerprint_with_browser(
-                &pithos::config::load(raw).unwrap(),
-                raw,
-                HostIdentity::effective().unwrap(),
-                &ImmutableImageId::new(&format!("sha256:{}", "a".repeat(64))).unwrap(),
-                BrowserClientLayer::Included,
-            )
-            .unwrap();
+        for args in [vec![], vec!["run"], vec!["run", "--no-build"]] {
+            let fixture = Fixture::new(Some(config));
+            let before = fixture.snapshot();
+            let result = fixture.command().args(&args).assert().code(2);
+            assert!(result.get_output().stdout.is_empty());
             assert_eq!(
-                fs::read_to_string(f.home.join("filter")).unwrap(),
-                format!("label=io.pithos.broker.identity-fingerprint={hash}"),
-                "early broker arm lost {flag}"
+                String::from_utf8_lossy(&result.get_output().stderr),
+                format!("» ERROR: .pithos {key}: was removed with broker mode; delete the block\n"),
+                "{key} {args:?}"
             );
-            assert!(!f.project.join(".pithos.d").exists());
-            assert_eq!(fs::read(f.project.join(".pithos")).unwrap(), raw);
+            assert!(!fixture.home.join("docker-calls").exists());
+            assert_eq!(fixture.snapshot(), before, "{key} {args:?}");
         }
     }
 }
