@@ -21,7 +21,7 @@ fn browser_key_presence_requires_cli_migration_for_every_value() {
         assert!(error.contains("remove `browser` from .pithos"), "{error}");
         assert!(error.contains("pithos [run] --browser"), "{error}");
         assert!(
-            error.contains("--browser=interactive") && error.contains("--browser=headless"),
+            error.contains("--browser=host") && !error.contains("interactive"),
             "{error}"
         );
         assert!(

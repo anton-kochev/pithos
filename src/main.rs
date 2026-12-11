@@ -305,11 +305,6 @@ fn select_browser(flag: &str, current: BrowserSelection) -> Result<BrowserSelect
         "--browser=host" => {
             return Err("--browser=host requires macOS with Docker Desktop");
         }
-        "--browser=interactive" => {
-            return Err(
-                "--browser=interactive was removed; use --browser=host to watch Pi drive a Chrome window on this Mac, or --browser for headless",
-            );
-        }
         _ => {
             return Err("--browser accepts only --browser, --browser=headless or --browser=host");
         }
@@ -2020,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_cli_explains_removed_interactive_mode_and_host_platform() {
+    fn browser_cli_rejects_unknown_modes_and_host_off_macos() {
         for prefix in [
             vec!["pithos"],
             vec!["pithos", "run"],
@@ -2035,7 +2030,10 @@ mod tests {
             else {
                 panic!("accepted {argv:?}")
             };
-            assert!(value.contains("removed") && value.contains("--browser=host"));
+            assert_eq!(
+                value,
+                "--browser accepts only --browser, --browser=headless or --browser=host"
+            );
             if !cfg!(target_os = "macos") {
                 let mut argv = args(&prefix);
                 argv.push("--browser=host".into());
