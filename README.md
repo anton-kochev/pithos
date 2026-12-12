@@ -63,7 +63,7 @@ for the full reference.
 
 ### Base-image updates
 
-Normal launches and `pithos build` (including broker mode) refresh the published
+Normal launches and `pithos build` refresh the published
 `ghcr.io/anton-kochev/pithos:base` before computing the project image fingerprint.
 The pull has a 30-second deadline; on registry/network failure Pithos warns and
 uses the cached base if available. Without a cached base, the pull must succeed
@@ -81,9 +81,9 @@ explicitly run `docker pull ghcr.io/anton-kochev/pithos:base`.
 **Breaking change:** the project is mounted inside the container at the same
 absolute path it has on the host (for example `/Users/you/src/app`), and Pi
 starts there. Earlier releases used `/workspace/<project>` (and `/workspace` for
-broker runs). Same paths on both sides keep build outputs and caches that store
-absolute paths usable from the host and from Pi, for example .NET `obj/`,
-`bin/` and `MvcTestingAppManifest.json`. Error messages and stack traces from Pi
+the since-removed broker mode). Same paths on both sides keep build outputs
+and caches that store absolute paths usable from the host and from Pi, for
+example .NET `obj/`, `bin/` and `MvcTestingAppManifest.json`. Error messages and stack traces from Pi
 show paths you can open on the host as they are.
 
 - Git inside the container trusts exactly that path (`safe.directory`), set at
@@ -136,10 +136,8 @@ execute with secrets. No files are automatically hidden or relocated.
 
 With a broker-aware [`@pithos-kit/web`](https://github.com/anton-kochev/pithos-kit/tree/main/pithos.web)
 installed, Pi has one `web_search` and one `web_fetch`. An ordinary Pithos Pi
-launch sets up search automatically, as do `--broker=status` and
-`--broker=workspace`. **You do not need either Docker broker flag for search.**
-Use `pithos --pi` for explicit Pi arguments. Raw commands (`pithos run -- …`)
-don't start a search broker. The launcher uses a Unix socket on native Linux
+launch sets up search automatically. Use `pithos --pi` for explicit Pi
+arguments. Raw commands (`pithos run -- …`) don't start a search broker. The launcher uses a Unix socket on native Linux
 and a loopback listener reached through `host.docker.internal` on Docker
 Desktop for macOS.
 
@@ -246,7 +244,7 @@ that:
 - shows Pi only the tabs it opened, their popups and frames, never your tabs;
 - refuses `file:` and other non-web URLs, downloads, file uploads and drops,
   permission grants, extensions and browser-wide sessions;
-- routes `localhost`, `pithos-app` and `pithos-app-<hash>` into the run through
+- routes `localhost` and `pithos-app` into the run through
   a small locked-down gateway container, so `http://localhost:<port>` reaches an
   app Pi serves on `0.0.0.0` (as in headless mode). Other sites load from
   your Mac through a Pithos filter that refuses your Mac's own addresses:
@@ -257,7 +255,7 @@ that:
 Pi can still act as you on any site signed in to that profile and change its
 site data; treat those sign-ins accordingly. One run at a time may use the host
 browser. Quitting the window is fine: the next browser command opens it again.
-Exiting Pithos closes it. It works with `--broker` too.
+Exiting Pithos closes it.
 
 **Migration:** interactive mode and its loopback viewer were removed;
 `--browser=interactive` is no longer accepted. Use `--browser=host` to watch Pi
@@ -274,91 +272,14 @@ verification of the new invocation contract. See [`browser/README.md`](browser/R
 for security boundaries, library API migration, and setup, and
 [`browser/VERIFICATION.md`](browser/VERIFICATION.md) for historical observed results.
 
-### Managed broker (experimental)
+### Removed: managed broker mode
 
-`pithos --broker=workspace` lets Pi build and run the project's own services
-and test them end to end, without any Docker access inside Pi. A host-side
-broker runs every Docker operation for it:
-
-```sh
-pithos --broker=workspace   # Pi plus app tools and project services
-pithos --broker=status      # Pi plus a read-only broker status endpoint only
-pithos --broker=workspace --browser           # app tools plus headless browser
-pithos --broker=status --browser=headless     # read-only broker plus headless browser
-```
-
-Ships in releases from v0.18.0. Verified on Docker Desktop for macOS; native
-Linux is not verified yet.
-
-- **Pi only.** A broker run launches Pi with its fixed command. `--tmux`,
-  `--rebuild`, `--no-build`, Pi arguments and container commands are refused.
-  `.pithos` must already exist. `pi.extensions` work as usual; add a browser
-  flag explicitly to either broker grant.
-  Workspace app/Postgres networking remains available without a browser.
-  `pithos build --browser` prewarms legacy images, not broker identity-specific images.
-- **App tools** (`--broker=workspace` only). Pi gets `pithos_app_build`,
-  `pithos_app_run`, `pithos_app_status`, `pithos_app_logs` and
-  `pithos_app_stop`:
-  - they build an image from a workspace Dockerfile and run it as a locked-down
-    container: fixed non-root user, read-only root, no capabilities, no
-    published ports;
-  - Pi and the browser reach it at `http://pithos-app-<hash>:<port>/`;
-  - the launcher takes a private copy of the context before calling Docker.
-    Keep the context small: the copy is capped at 1 GiB, 100,000 entries, and
-    64 directory levels, before Docker applies `.dockerignore`. The selected
-    Dockerfile and its ignore files are capped at 1 MiB each. Hard links, special files, and links
-    with absolute targets or `..` are refused.
-- **Services Pi runs itself.** Anything Pi starts inside its own container
-  (for example `dotnet run --urls http://0.0.0.0:5000`) is reachable from the
-  browser at `http://pithos-app:<port>/`, and at `http://localhost:<port>/`:
-  the browser resolves `localhost` to Pi, so an app configured for its own
-  localhost origins works unchanged. Every browser tab also has a virtual
-  passkey authenticator, so passkey sign-in works within the session, and the
-  browser does not announce automation, so Google sign-in accepts it. Pi can
-  drive any account signed in there for the rest of the run.
-- **Database** (`--broker=workspace` only):
-
-  ```yaml
-  postgres:
-    version: "17.10" # exact major.minor; a major alone is refused
-    database: app
-    max_connections: 500 # optional, 20 to 1000; Postgres' default is 100;
-                         # also raises the container's memory and process limits
-  ```
-
-  - The broker pulls the official `postgres:<version>` image, pins its exact
-    ID and starts it before Pi as `pithos-postgres:5432`. It uses the same
-    locked-down profile as the app tools.
-  - Pi's environment gets `PITHOS_POSTGRES_HOST`, `_PORT`, `_USER`,
-    `_PASSWORD`, `_DATABASE` and `_URL`. The password is new every run.
-  - **The data lives in memory and is wiped when the session ends.**
-  - A `postgres` block without `--broker=workspace` is refused.
-- **Environment** (either broker grant). An `env` block adds variables to
-  Pi's environment, so a project reads its database under its own names
-  instead of Pithos's:
-
-  ```yaml
-  env:
-    APP_TEST_DATABASE_URL: "${postgres.url}"
-    ConnectionStrings__app: "Host=${postgres.host};Port=${postgres.port};Database=${postgres.database};Username=${postgres.user};Password=${postgres.password}"
-    ASPNETCORE_URLS: "http://0.0.0.0:5080"
-  ```
-
-  - Values are quoted strings on one line. `${postgres.host}`, `.port`,
-    `.user`, `.password`, `.database` and `.url` are filled in at start-up and
-    need a `postgres` block; `$$` is a literal `$`. Any other `${...}` is
-    refused.
-  - Names are `[A-Za-z_][A-Za-z0-9_.-]*`. `PITHOS_*` and `GIT_CONFIG_*` are
-    Pithos's own and refused. A name with `-` or `.` is not a shell
-    identifier: Pi, bash and programs started from them pass it on, but
-    `dash` (the image's `/bin/sh`) drops it.
-  - Values go into the run's private env file, like the database password,
-    never onto a command line. A plain `pithos` run with an `env` block is
-    refused.
-- **Cleanup.** Containers and the run's network are removed when Pi exits. The
-  home volume `pithos-home-<project>` is shared with normal runs, one run at a
-  time. If a run is killed, the next broker run clears its leftover home lock
-  by itself, but only when no container still uses the volume.
+**Breaking change:** the experimental managed broker mode is gone.
+`--broker=status` and `--broker=workspace` are now rejected as unknown flags,
+and the app tools (`pithos_app_build` and friends) and the per-run Postgres
+service went with them. The `.pithos` keys `postgres:` and `env:` only ever
+worked in broker mode; a launch with either is now refused. Delete the block.
+See [ADR 0005](docs/adr/0005-remove-managed-broker.md).
 
 ### Clipboard screenshots
 
@@ -376,16 +297,14 @@ macOS lets any container reach everything listening on your Mac through
 `host.docker.internal` (or Docker Desktop's host IP), including services bound
 only to `127.0.0.1`; on Linux, a container reaches every service bound to a
 host address. Before Pi starts, Pithos loads firewall rules into the network
-of each container that runs Pi's code or that Pi drives (Pi itself, the
-headless browser, and the broker's apps and Postgres). They reject traffic to
-your machine's addresses, except Pithos's own per-run services: clipboard, web
-search, the broker and the host browser bridge. The rules are loaded by a
-short-lived helper; nothing Pi runs can change them. If Pithos can't apply
+of each container that runs Pi's code or that Pi drives (Pi itself and the
+headless browser). They reject traffic to your machine's addresses, except
+Pithos's own per-run services: clipboard, web search and the host browser
+bridge. The rules are loaded by a short-lived helper; nothing Pi runs can change them. If Pithos can't apply
 the rules and prove a test port on your machine is unreachable, the run does
 not start.
 
-To let Pi, its headless browser and the broker's apps reach a service on your
-machine, list its port in `.pithos`:
+To let Pi and its headless browser reach a service on your machine, list its port in `.pithos`:
 
 ```yaml
 host_access:
@@ -443,7 +362,7 @@ rejected as an unknown flag.
 ### Confirmed Git commits
 
 Pithos includes `/commit` and the `create_commit` tool for interactive Pi
-sessions, with or without Guild or the broker. Use `/commit [instructions]`
+sessions, with or without Guild. Use `/commit [instructions]`
 to prepare a Conventional Commit from the intended changes. Pi shows the
 complete message and staged file list for one approval before committing.
 Declining leaves the staged changes intact. The ordinary Git workflow keeps
@@ -460,9 +379,9 @@ pithos worktree untrust  # revoke it for future launches
 
 After that, `pithos` launched from any registered linked worktree mounts the
 primary's `.git` read-write, and `/commit` commits straight to that worktree's
-branch. This applies to the plain Pi launcher only, not to raw commands or
-`--broker`. Pi sessions in those worktrees can change any branch, hook or
-config in the shared `.git`, not only through `/commit`. Keep the repository,
+branch. This applies to the Pi launcher only, not to raw commands. Pi
+sessions in those worktrees can change any branch, hook or config in the
+shared `.git`, not only through `/commit`. Keep the repository,
 its `.git` and the worktree paths in place while sessions run: Pithos checks
 them before launch but does not guard against them moving later. See
 [ADR 0004](docs/adr/0004-opt-in-shared-git-for-linked-worktrees.md).

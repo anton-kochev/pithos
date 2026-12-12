@@ -952,26 +952,6 @@ Expected:
 
 Do not compare credentials by printing them; distinct run ownership and independent sessions are the operational checks.
 
-### Managed broker selection
-
-After the legacy runs have exited, also test:
-
-```bash
-"$PITHOS" --broker=status --browser
-"$PITHOS" --broker=workspace --browser=headless
-```
-
-Exit each run before the next, and repeat with the other mode for each grant.
-Broker runs build their own identity-specific caches, so the earlier legacy build
-does not prewarm them. Require interactive viewer authentication, no headless
-viewer, matching skill/client availability, and owned cleanup. Use the broker's
-reported run/resources, not the legacy `dev.pithos.browser-run` names above.
-
-Finally run `"$PITHOS" --broker=workspace` without a browser: app tools and their
-network must still work, but no browser client/skill/sidecar/viewer is enabled.
-A browserless status run must start no browser services. Record these results
-separately; legacy acceptance is not proof of broker propagation.
-
 ## 12. Test cache-only failure carefully
 
 Do this only when all test runs have exited and no other launch is using the cache you are about to perturb.
@@ -1064,8 +1044,6 @@ Unflagged browser disabled: PASS / FAIL
 CLI opt-in leaves .pithos unchanged: PASS / FAIL
 Interactive/headless cache reuse: PASS / FAIL
 Removed YAML key migration: PASS / FAIL
-Broker status/workspace in both modes: PASS / FAIL
-Browserless broker workspace networking: PASS / FAIL
 --no-skills: PASS / FAIL
 Exit code 7: PASS / FAIL
 SIGINT/SIGTERM: PASS / FAIL

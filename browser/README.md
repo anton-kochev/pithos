@@ -27,8 +27,6 @@ pithos --browser=host            # a dedicated Chrome window on this Mac
 pithos build --browser           # prewarm client and sidecar images only
 pithos --browser --no-build      # launch from existing caches without fetching
 pithos run --browser bash        # explicit command with the same browser environment
-pithos --broker=workspace --browser          # managed Pi and app tools (headless)
-pithos --broker=status --browser=headless    # managed Pi and read-only broker
 ```
 
 First use builds the optional client layer and pinned sidecar image; subsequent
@@ -38,8 +36,7 @@ Node/Python or pithos-kit package is needed. Selection is never persisted, and
 cannot change browser availability inside an already-running Pi session.
 
 - No browser flag: disabled. No browser build/download, client layer, skill,
-  browser-specific network, secret, sidecar, or gateway. Broker workspace runs still
-  have the independent network needed for app tools and Postgres.
+  browser-specific network, secret, sidecar, or gateway.
 - Only the three spellings above are accepted. Invalid equals-values and repeated
   selections are errors, even if both selections specify the same mode. Modes are
   not space-separated arguments: `pithos --browser headless` launches a command
@@ -49,7 +46,6 @@ cannot change browser availability inside an already-running Pi session.
   forwards the token to Pi without enabling a Pithos browser.
 - `pithos build --browser[=headless|host]` prepares enabled images but starts
   no network, credentials, sidecar, gateway or Chrome. Plain `pithos build` is disabled.
-  This prewarms legacy images, not the broker's identity-specific Pi/sidecar caches.
 - `pithos --browser[=headless|host] --no-build` is cache-only for base,
   project, and sidecar images: missing assets fail with exit 4 without fetching.
   Prepare them with a flagged build, such as `pithos build --browser=headless`.
@@ -61,9 +57,7 @@ cannot change browser availability inside an already-running Pi session.
   configured future mode. It accepts no browser flags.
 - Explicit commands and `--tmux` require the browser flag too; their command
   arguments remain unchanged. A sidecar failure ends the owned dev run with an
-  error rather than silently continuing browserless. Broker launches retain their
-  Pi-only restrictions and do not accept `--tmux`, `--rebuild`, `--no-build`, or
-  Pi/container arguments.
+  error rather than silently continuing browserless.
 
 ## Migration from project configuration
 
@@ -76,16 +70,14 @@ For Rust library consumers, `config::BrowserConfig` and `config::browser_config`
 have been removed; mode now lives at `browser::BrowserMode`. Runtime selection is
 `browser::BrowserSelection`, whose `client_layer()` projects to the mode-independent
 `browser::BrowserClientLayer`. `BrowserRun::start` now takes a `BrowserMode` rather
-than a YAML configuration value. The existing Dockerfile/managed image APIs remain
-default-disabled wrappers; explicit `*_with_browser` variants select the client
-layer. Validated broker inputs offer a consuming `with_browser(selection)` builder
-before startup, not a toggle on a running coordinator.
+than a YAML configuration value. The existing Dockerfile API remains a
+default-disabled wrapper; the explicit `*_with_browser` variant selects the client
+layer.
 
 ## Host mode: a dedicated Chrome on the Mac
 
 `--browser=host` needs macOS, Docker Desktop and Google Chrome in
-`/Applications` or `~/Applications`, and works with `--broker` as well as legacy
-launches. It is refused on other platforms. Interactive mode (Xvfb, VNC and the loopback viewer) was
+`/Applications` or `~/Applications`. It is refused on other platforms. Interactive mode (Xvfb, VNC and the loopback viewer) was
 removed; `--browser=interactive` is refused with migration guidance.
 
 What runs:
@@ -104,7 +96,7 @@ What runs:
 - **The gateway**, a locked-down container from the dev image (`--read-only`,
   no capabilities, 128 MiB) on the run network, published only on
   `127.0.0.1`. The gateway maps `localhost` and `[::1]` to the dev
-  container and passes `pithos-app` and `pithos-app-<hash>`; it refuses
+  container and passes `pithos-app`; it refuses
   everything else, including `127.0.0.1` and `*.localhost`.
 - **The egress filter**, a SOCKS5 proxy inside Pithos on an ephemeral loopback
   port (`src/browser/host/egress.rs`). Chrome sends every connection there,
@@ -159,12 +151,10 @@ sign-in pages such as Google's accept it. Whatever account you sign in to there
 is a session Pi can drive for the rest of the run; use a test account if that
 matters.
 
-Legacy launches discover the owned `browser-automation` skill automatically using
+Launches discover the owned `browser-automation` skill automatically using
 native `~/.agents/skills` discovery. Pi >= **0.84.4** is required; its discovery/opt-out
-implementation was inspected in the versioned npm source. The legacy launcher never
+implementation was inspected in the versioned npm source. The launcher never
 injects `--skill` and never seeds browser skill bytes into persistent homes.
-Broker launches retain their separate explicit, read-only skill mount and fixed
-`--skill /run/pithos-browser/skills/browser-automation` launch argument.
 `--no-skills` and native resource controls remain authoritative. The stable mount
 `~/.agents/skills/pithos-browser` must be empty; collisions/symlink ancestors are
 rejected instead of replacing user content. Existing `PITHOS_REPO/pi-config/skills`

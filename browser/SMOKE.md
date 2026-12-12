@@ -42,7 +42,7 @@ websites before safety gates pass.
    then repeat `/browser`: details must still refer to the current invocation,
    not the resumed transcript. Check regular/fullscreen modes, narrow windows and
    long host paths. Repeat with the minimum supported Pi and default image version.
-3. Repeat with `--tmux`, `--broker=status` and `--broker=workspace`. Explicit
+3. Repeat with `--tmux`. Explicit
    `--no-extensions`/`-ne` disables discovery, not this explicitly loaded command;
    `--no-skills` must not prevent `/browser`. Browser-disabled launches and
    explicit shell commands must not automatically load the viewer extension.
@@ -109,10 +109,6 @@ than merely having no open viewer. Do not claim this from config alone.
   client layer. The raw `.pithos` must stay unchanged. Empty discovery mountpoint
   directories alone are not active skills. Enabled/disabled launches must use their
   own immutable client image despite a concurrently retagged project alias.
-- For broker runs, exercise `--broker=status` and `--broker=workspace` with both
-  browser modes. Browserless workspace runs must retain app/Postgres networking;
-  browserless status runs must not create browser services. Broker skill argv is
-  intentionally separate from the following legacy native-discovery opt-out test.
 - Test `pithos --browser --pi --no-skills` and native Pi resource disabling. No injected `--skill` may
   override them. Test existing `PITHOS_REPO/pi-config/skills` customizations and
   collisions/symlinks at `~/.agents/skills/pithos-browser` without overwriting data.
