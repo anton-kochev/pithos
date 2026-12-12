@@ -65,7 +65,7 @@ jobs:
         run: |
           node --test scripts/pi-guild-runtime/apply.test.mjs
           cp -R scripts/pi-guild-runtime "$RUNNER_TEMP/"
-          for version in 1.6.0 1.7.0; do
+          for version in 1.6.0 1.7.0 1.10.0; do
             prefix="$RUNNER_TEMP/pi-npm-$version"
             npm install -g --prefix="$prefix" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$version"
             export PI_CODING_AGENT_DIR="$prefix/lib/node_modules/@earendil-works/pi-coding-agent"

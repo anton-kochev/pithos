@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Guild background delegation now works when you pin `pi.version` to `"1.10.0"`
+  and rebuild your project image.
+
 ### Fixed
 
 - The image build no longer fails when `.pithos` pins Pi 1.8.0 or later. The

@@ -10,7 +10,7 @@ The overlay is the host proposal from `pithos-kit/proposals/pi-interrupt-hook`, 
 to each Pi release. `versions/<pi>/source.patch` is its TypeScript source against the
 upstream tag.
 
-Supported Pi versions: **1.5.0**, **1.5.2**, **1.6.0**, and **1.7.0**. Any other version runs stock Pi.
+Supported Pi versions: **1.5.0**, **1.5.2**, **1.6.0**, **1.7.0**, and **1.10.0**. Any other version runs stock Pi.
 
 ## How it runs
 
@@ -87,7 +87,8 @@ before pinning a new release.
    Use TypeScript 5.x (5.9.3 reproduces the shipped overlays byte for byte). TypeScript 7
    has no JavaScript API. The builder fails if a prompt-template display edit no longer
    matches. That reconciliation lives in `displayEdits`; give an edit `variants` when the
-   anchor differs between releases, and check older versions still rebuild unchanged.
+   anchor differs between releases, make a variant `{ steps }` when a release spreads
+   the same change over several places, and check older versions still rebuild unchanged.
 4. Re-qualify before shipping:
    - Pi's own `coding-agent` suite on the merged source. Compare failures with stock
      Pi and with the previous version's patch. Test doubles that lack the runtime
@@ -98,20 +99,22 @@ before pinning a new release.
      its worker without replacing the pins for earlier releases.
 5. Rebuild Pithos. New overlay files change the image fingerprint on their own.
 
-For 1.7.0, all 16 continuation cases, the idle question and the writer's second
-request passed against the patched npm package on Linux (Node 24.23.0, Guild 0.15.0).
-This check exercised the installed package, not a fresh Docker image.
+For 1.10.0, all 16 continuation cases, the idle question and the writer's second
+request passed against the patched npm package (Node 24.19.0, Guild 0.18.0). This ran
+on macOS with one local shim: the harness drops `__CF_USER_TEXT_ENCODING`, which macOS
+adds to every child process. It exercised the installed package, not a Docker image.
 
-On Linux with `fd` 8.6.0 and no `ps`, 25 upstream tests failed on stock Pi 1.7.0.
-The overlay had those same failures plus 41 tests that assume stock host methods or
-queue entries. Of those, 38 also failed on the 1.6.0 overlay; the three new shutdown
-cases passed when their test doubles supplied the continuation methods.
+Pi's `coding-agent` suite on the merged 1.10.0 source, after `npm run build` (macOS,
+Node 24.19.0): stock had 3 failures. The overlay had those 3 plus 42 tests whose test
+doubles lack the continuation methods, the patch's own fields, or the queue entries
+the patch uses (`{ text, releaseInput }`, `promptInput`). With tolerant host calls,
+37 of them pass; the other 5 fail on missing patch fields or queue shapes in the doubles.
 
 Editing `scripts/pi-patches/` changes the hashes this overlay expects, so a patch edit
 can turn a working build into `refused`. Rerun steps 2 and 3 for every supported version after any such edit.
 
 `node --test scripts/pi-guild-runtime/apply.test.mjs` covers the guard logic and checks
-the shipped overlays. CI also installs Pi 1.6.0 and 1.7.0 from npm, applies the image
+the shipped overlays. CI also installs Pi 1.6.0, 1.7.0 and 1.10.0 from npm, applies the image
 patches and overlay in order, and runs these SDK checks:
 
 - **Legacy SDK factories:** A factory that forwards `sessionManager` and `sessionStartEvent`
@@ -129,7 +132,7 @@ patches and overlay in order, and runs these SDK checks:
 Run these provider-free tests against the **applied** package for the matching release:
 
 ```sh
-version=1.7.0  # or 1.6.0
+version=1.10.0  # or 1.6.0, 1.7.0
 PITHOS_TEST_PI_PACKAGE=/path/to/patched/pi-coding-agent \
   node --test "scripts/pi-guild-runtime/sdk-regressions-$version.mjs"
 ```
