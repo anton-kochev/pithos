@@ -531,5 +531,7 @@ on the Mac: `127.0.0.1:47811`, `0.0.0.0:47812` and `127.0.0.1:47813`, with
 ### Still outstanding
 
 - Native Linux.
-- `--broker` with `--browser=host`.
-- Broker journal and `pithos clean` removing holders after a killed broker run.
+
+Broker mode was removed later (see
+[ADR 0005](../docs/adr/0005-remove-managed-broker.md)), so its open items were
+dropped. The broker results above are kept as history.

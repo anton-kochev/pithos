@@ -401,7 +401,7 @@ fn finish_home_use(
         // Never expose daemon/error text or suggest deletion. In particular,
         // finish can fail after unlinking, so marker retention is not certain.
         eprintln!(
-            "Warning: Pithos could not confirm that the home-use safety marker was cleared.\n{reason}\nThis may block a later broker run; your persistent home volume has not been deleted.\nOn the host, use the original Docker endpoint/context and run `docker container ls --all` to inspect containers. Do not clear safety markers until you have confirmed that no container or Pithos process is using the home volume."
+            "Warning: Pithos could not confirm that the home-use safety marker was cleared.\n{reason}\nA leftover marker does not block later runs, and later runs do not remove it; your persistent home volume has not been deleted.\nOn the host, use the original Docker endpoint/context and run `docker container ls --all` to inspect containers. Do not clear safety markers until you have confirmed that no container or Pithos process is using the home volume."
         );
     }
 }
