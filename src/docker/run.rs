@@ -104,11 +104,6 @@ pub fn run(
 }
 
 /// Launch a project container from a grouped request.
-///
-/// Outstanding home-use evidence remains unless a bounded engine query proves
-/// the final container absent on an unchanged supported CLI selection. Detach,
-/// query/settlement failures and unresolved or changed named contexts retain
-/// evidence without changing the observed interactive exit status.
 pub fn run_request(request: RunRequest<'_>) -> Result<std::process::ExitStatus, RunError> {
     let pi_args = request.command.is_empty().then_some(&[][..]);
     run_inner(request, pi_args)
@@ -257,9 +252,8 @@ fn run_inner(
         }
         insert_session_dir(&mut args, root, target);
     }
-    let home_use =
-        super::LegacyHomeUse::acquire_current(&format!("pithos-home-{}", request.project))?;
-    let completion = HomeCompletion::capture();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let detach_watch = DetachWatch::capture();
     initialize_home(
         request.image_tag,
         request.project,
@@ -328,7 +322,6 @@ fn run_inner(
             if let Some(status) = child.try_wait()? {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 drop(web_session);
-                finish_home_use(home_use, status, &args, completion, false);
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 drop(guard);
                 return Ok(status);
@@ -351,10 +344,9 @@ fn run_inner(
     }
     let status = command.status()?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let wait_for_pi = matches!(&web_session, Some(crate::web_search::WebSession::Ready(_)));
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let wait_for_pi = false;
-    finish_home_use(home_use, status, &args, completion, wait_for_pi);
+    if matches!(&web_session, Some(crate::web_search::WebSession::Ready(_))) {
+        detach_watch.wait_while_present(status, &args);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     drop(web_session);
     // Pi's container is gone (or detached and waited for above); its holder
@@ -364,48 +356,7 @@ fn run_inner(
     Ok(status)
 }
 
-fn finish_home_use(
-    home_use: super::LegacyHomeUse,
-    status: std::process::ExitStatus,
-    args: &[OsString],
-    completion: HomeCompletion,
-    wait_for_pi: bool,
-) {
-    // A normal client exit (including detach) alone never proves absence.
-    // Docker errors and signals still retain debt without querying the engine.
-    let outcome = if !status.code().is_some_and(|code| (0..125).contains(&code)) {
-        HomeSettlement::AbnormalExit
-    } else {
-        let mut evidence = completion.verify(args);
-        // The Docker client can detach without stopping Pi. Keep the host
-        // capability open while an unchanged selection still shows the run.
-        if wait_for_pi && status.success() && evidence == ContainerEvidence::Present {
-            eprintln!(
-                "Docker detached; Pithos will keep search available until the container exits."
-            );
-            while evidence == ContainerEvidence::Present {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                evidence = completion.verify(args);
-            }
-        }
-        match evidence {
-            ContainerEvidence::Present => HomeSettlement::Present,
-            ContainerEvidence::Unverified => HomeSettlement::Unverified,
-            ContainerEvidence::Absent => match home_use.finish() {
-                Ok(()) => HomeSettlement::Settled,
-                Err(_) => HomeSettlement::MarkerCleanupFailed,
-            },
-        }
-    };
-    if let Some(reason) = outcome.warning() {
-        // Never expose daemon/error text or suggest deletion. In particular,
-        // finish can fail after unlinking, so marker retention is not certain.
-        eprintln!(
-            "Warning: Pithos could not confirm that the home-use safety marker was cleared.\n{reason}\nA leftover marker does not block later runs, and later runs do not remove it; your persistent home volume has not been deleted.\nOn the host, use the original Docker endpoint/context and run `docker container ls --all` to inspect containers. Do not clear safety markers until you have confirmed that no container or Pithos process is using the home volume."
-        );
-    }
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContainerEvidence {
     Absent,
@@ -413,66 +364,40 @@ enum ContainerEvidence {
     Unverified,
 }
 
-enum HomeSettlement {
-    Settled,
-    AbnormalExit,
-    Present,
-    Unverified,
-    MarkerCleanupFailed,
-}
+/// Docker CLI selection captured before launch, so a later presence query
+/// reaches the same engine that ran Pi.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct DetachWatch(Option<detach_watch::Selection>);
 
-impl HomeSettlement {
-    fn warning(self) -> Option<&'static str> {
-        match self {
-            Self::Settled => None,
-            Self::AbnormalExit => Some(
-                "Docker exited unexpectedly, so Pithos did not verify whether the container was removed.",
-            ),
-            Self::Present => Some(
-                "The container still exists (running or stopped). Pithos kept its home-use safety marker.",
-            ),
-            Self::Unverified => Some(
-                "Pithos could not verify that the container was removed. Its persistent home volume may still be in use; the home-use safety marker was kept.",
-            ),
-            Self::MarkerCleanupFailed => Some(
-                "The container was verified absent, but Pithos could not finish clearing its home-use safety marker. The marker may still remain.",
-            ),
-        }
-    }
-}
-
-struct HomeCompletion {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    selection: Option<home_completion::Selection>,
-}
-
-impl HomeCompletion {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl DetachWatch {
     fn capture() -> Self {
-        Self {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            selection: home_completion::Selection::capture().ok(),
+        Self(detach_watch::Selection::capture().ok())
+    }
+
+    /// The Docker client can detach without stopping Pi. Keep the host
+    /// capability open while an unchanged selection still shows the run.
+    fn wait_while_present(&self, status: std::process::ExitStatus, args: &[OsString]) {
+        if !status.success() || self.verify(args) != ContainerEvidence::Present {
+            return;
+        }
+        eprintln!("Docker detached; Pithos will keep search available until the container exits.");
+        while self.verify(args) == ContainerEvidence::Present {
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
 
     fn verify(&self, args: &[OsString]) -> ContainerEvidence {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            self.selection
-                .as_ref()
-                .map_or(ContainerEvidence::Unverified, |selection| {
-                    selection.verify(args)
-                })
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = args;
-            ContainerEvidence::Unverified
-        }
+        self.0
+            .as_ref()
+            .map_or(ContainerEvidence::Unverified, |selection| {
+                selection.verify(args)
+            })
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod home_completion {
+mod detach_watch {
     use super::*;
     use crate::lifecycle::{Limits, Outcome, Shutdown, ShutdownReason, Supervisor};
     use sha2::{Digest, Sha256};
@@ -488,9 +413,9 @@ mod home_completion {
 
     // This is a conservative selection check, not a frozen executable/socket/
     // config capability. A named context (Docker Desktop's
-    // default) authorizes settlement only when its metadata resolves and is
+    // default) counts only when its metadata resolves and is
     // fingerprinted like the config, so a context edit between observations
-    // retains debt. Trusted stable CLI/config parents are required; fingerprints
+    // leaves presence unverified. Trusted stable CLI/config parents are required; fingerprints
     // cannot rule out transient changes restored between observations,
     // executable replacement, or daemon replacement at an endpoint.
     #[derive(PartialEq, Eq)]
@@ -635,7 +560,7 @@ mod home_completion {
         let mut hash = Sha256::new();
         hash.update(&bytes);
         // Include identity/change times: replacing an identical file is still
-        // unproven selection, not permission to clear a prior use's evidence.
+        // unproven selection.
         for value in [meta.dev(), meta.ino()] {
             hash.update(value.to_le_bytes());
         }
@@ -674,10 +599,9 @@ mod home_completion {
         let (sender, receiver) = mpsc::sync_channel(1);
         // One worker per completion check, no queue or global signal handler.
         // It remains sole owner/reaper on an exceptional unresolved child, while
-        // the caller returns boundedly with debt. It never owns the home marker
-        // and therefore cannot clear it after the caller has returned.
+        // the caller returns boundedly with unverified presence.
         let worker = std::thread::Builder::new()
-            .name("home-absence".into())
+            .name("container-presence".into())
             .spawn(move || {
                 let limits = Limits {
                     runtime: Duration::from_secs(2),

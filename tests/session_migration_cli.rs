@@ -123,6 +123,35 @@ fn home_initialization_failure_prevents_interactive_launch() {
     assert!(!fixture.log().contains("-it\n"));
 }
 
+/// The interactive container's exit code reaches the user's shell verbatim,
+/// including Docker's own error codes, and a run adds no warning of its own.
+#[test]
+fn interactive_exit_code_propagates_without_warnings() {
+    for code in [0, 17, 124, 125, 126, 127, 137, 143] {
+        let fixture = Fixture::new();
+        fs::write(fixture.temp.path().join("bin/docker"), "#!/bin/sh\n\"${0%/*}/fake-guard\" \"$@\"; status=$?; [ \"$status\" = 100 ] || exit \"$status\"\nprintf '%s\\n' \"$@\" >> \"$DOCKER_LOG\"\ncase \"$1\" in\nimage|inspect) echo sha256:fake;;\nrun) case \" $* \" in *\" -it \"*) exit \"$CODE\";; esac;;\nesac\n").unwrap();
+        let output = assert_cmd::Command::cargo_bin("pithos")
+            .unwrap()
+            .current_dir(fixture.temp.path().join("project"))
+            .env("HOME", fixture.temp.path())
+            .env("PATH", fixture.temp.path().join("bin"))
+            .env("DOCKER_LOG", fixture.temp.path().join("docker.log"))
+            .env("CODE", code.to_string())
+            .args(["run", "--no-build"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        assert!(!stderr.contains("Warning"), "{stderr}");
+        let log = fixture.log();
+        assert!(log.contains("-it\n"));
+        assert!(
+            !log.lines().any(|line| line == "container"),
+            "no follow-up engine query after a plain run: {log}"
+        );
+    }
+}
+
 #[test]
 fn occupied_destination_requires_merge() {
     let fixture = Fixture::new();

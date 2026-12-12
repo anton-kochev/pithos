@@ -45,9 +45,6 @@ suite runs about 8.7 times faster.
     fingerprint, and read toolchain versions from it.
   - `daemon`: checks the Docker daemon answers before work starts.
   - `host_guard`: keeps Pi's containers off the host's own services.
-  - `home_lease`: leaves a marker while a run uses the home volume. It only
-    takes a shared lock and blocks nothing now that the broker is gone; it is
-    a candidate for removal.
   - `workspace`: mounts the project at the same path it has on the host.
 - `browser` (with `browser/host`): the optional headless sidecar and the macOS
   real-Chrome relay, with its bridge, gateway and egress filter.
