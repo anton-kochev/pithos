@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-12
+
 ### Added
 
 - Guild background delegation now works when you pin `pi.version` to `"1.10.0"`
@@ -173,6 +175,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   macOS only.
 
 [unreleased]: https://github.com/anton-kochev/pithos/compare/v0.37.1...HEAD
+[0.39.0]: https://github.com/anton-kochev/pithos/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/anton-kochev/pithos/compare/v0.37.1...v0.38.0
 [0.37.1]: https://github.com/anton-kochev/pithos/compare/v0.37.0...v0.37.1
 [0.37.0]: https://github.com/anton-kochev/pithos/compare/v0.36.0...v0.37.0
