@@ -466,7 +466,7 @@ impl BrowserRun {
             if !health.starts_with("true ") || Instant::now() >= deadline {
                 let diagnostic = docker(&args(&["logs", "--tail", "10", &run.owned.sidecar()]))
                     .ok().and_then(|reply| reply.diagnostic)
-                    .unwrap_or("sandbox/display/RPC readiness failed or timed out; see browser troubleshooting; never dump secret config");
+                    .unwrap_or("sandbox/RPC readiness failed or timed out; see browser troubleshooting; never dump secret config");
                 return Err(BrowserError::Operation(diagnostic));
             }
             thread::sleep(Duration::from_millis(250));

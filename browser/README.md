@@ -232,7 +232,7 @@ Troubleshooting:
 
 - **Pi compatibility:** update `pi.version` to >= 0.84.4 and rebuild.
 - **Skill mount collision:** move existing content yourself; Pithos will not erase it.
-- **Sandbox/display readiness:** inspect the image/runtime using the maintainer
+- **Sandbox/RPC readiness:** inspect the image/runtime using the maintainer
   probes and Docker Desktop smoke checklist. Never dump secret config or weaken
   sandboxing to bypass the gate. Missing OS libraries and unsupported namespace
   restrictions are failures, not reasons to run browserless.
