@@ -77,8 +77,9 @@ layer.
 ## Host mode: a dedicated Chrome on the Mac
 
 `--browser=host` needs macOS, Docker Desktop and Google Chrome in
-`/Applications` or `~/Applications`. It is refused on other platforms. Interactive mode (Xvfb, VNC and the loopback viewer) was
-removed; `--browser=interactive` is refused with migration guidance.
+`/Applications` or `~/Applications`. It is refused on other platforms.
+
+Interactive mode (Xvfb, VNC and the loopback viewer) was removed; `--browser=interactive` is now an invalid mode, like any other unknown value.
 
 What runs:
 
