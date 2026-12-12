@@ -43,6 +43,8 @@ const patches = [
 			{
 				label: "pass displayText through the run trigger",
 				// Pi 1.5 moved trigger construction into _preparePrompt, which returns it.
+				// Pi 1.8 has _preparePrompt return only the text and images, and prompt()
+				// builds the trigger itself, so both places carry displayText.
 				variants: [
 					{
 						oldText: "        await this._startRun({ messageType: \"user\", prompt: expandedText, images: currentImages }, () => preflightResult?.(\"started\"));",
@@ -51,6 +53,18 @@ const patches = [
 					{
 						oldText: "        return { messageType: \"user\", prompt: expandedText, images: currentImages };",
 						newText: "        return { messageType: \"user\", prompt: expandedText, images: currentImages, displayText };",
+					},
+					{
+						steps: [
+							{
+								oldText: "        return { text: expandedText, images: currentImages };",
+								newText: "        return { text: expandedText, images: currentImages, displayText };",
+							},
+							{
+								oldText: "        await this._startRun({ messageType: \"user\", prompt: prepared.text, images: prepared.images }, () => preflightResult?.(\"started\"));",
+								newText: "        await this._startRun({ messageType: \"user\", prompt: prepared.text, images: prepared.images, displayText: prepared.displayText }, () => preflightResult?.(\"started\"));",
+							},
+						],
 					},
 				],
 			},
@@ -221,16 +235,27 @@ function findIndented(content, text) {
 	return undefined;
 }
 
+// A variant is one { oldText, newText } block, or { steps } when a release spreads
+// the same change over several places. A variant applies only when every step matches.
+function variantSteps(variant) {
+	return variant.steps ?? [variant];
+}
+
 function applyEdit(content, edit, file) {
 	const variants = edit.variants ?? [{ oldText: edit.oldText, newText: edit.newText }];
-	if (variants.some((variant) => findIndented(content, variant.newText))) {
+	if (variants.some((variant) => variantSteps(variant).every((step) => findIndented(content, step.newText)))) {
 		return { content, status: "already" };
 	}
 	for (const variant of variants) {
-		const match = findIndented(content, variant.oldText);
-		if (!match) continue;
-		const replacement = reindent(dedent(variant.newText), match.width);
-		return { content: content.replace(match.candidate, replacement), status: "patched" };
+		const steps = variantSteps(variant);
+		const matches = steps.map((step) => findIndented(content, step.oldText));
+		if (matches.some((match) => !match)) continue;
+		let patched = content;
+		steps.forEach((step, index) => {
+			const replacement = reindent(dedent(step.newText), matches[index].width);
+			patched = patched.replace(matches[index].candidate, replacement);
+		});
+		return { content: patched, status: "patched" };
 	}
 	throw new Error(`${file}: could not find expected block for ${edit.label}`);
 }

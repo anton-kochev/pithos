@@ -65,6 +65,12 @@ rm ~/.pi/agent/pithos-stock-runtime      # back to the Guild runtime
 Changing `pi.version` to a release with no overlay is safe: the build reports
 `unsupported` and the project runs stock Pi, with no background tools. To support it:
 
+That holds only while every `scripts/pi-patches` script still applies to the new
+release. A patch that can't find the code it edits stops the image build. That
+happened on 1.8.0 when `_preparePrompt` changed shape, until the display patch gained
+a variant for it. Run each patch with `PI_CODING_AGENT_DIR` on the unpacked tarball
+before pinning a new release.
+
 1. Merge the previous version's `source.patch` onto the new upstream tag and commit it.
    `git merge` beats `git apply` here. It leaves only real conflicts. Many patched
    modules are core Pi files, so expect conflicts on most releases.
