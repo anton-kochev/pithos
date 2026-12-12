@@ -45,9 +45,39 @@ const displayEdits = {
 	"core/agent-session": [
 		["let expandedText = currentText;\n        if (expandPromptTemplates)", "let expandedText = currentText;\n        let displayText;\n        if (expandPromptTemplates)"],
 		["expandedText = this._expandSkillCommand(expandedText);\n            expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);", "expandedText = this._expandSkillCommand(expandedText);\n            const beforeTemplateExpansion = expandedText;\n            expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);\n            // Retain the submitted invocation, even when input handlers transform it.\n            if (expandedText !== beforeTemplateExpansion) displayText = text;"],
-		["this._queueFollowUp(expandedText, currentImages)", "this._queueFollowUp(expandedText, currentImages, displayText)"],
-		["this._queueSteer(expandedText, currentImages)", "this._queueSteer(expandedText, currentImages, displayText)"],
-		["prompt: expandedText, images: currentImages }", "prompt: expandedText, images: currentImages, displayText }"],
+		{
+			// Pi 1.8 moved queueing out of _preparePrompt into _queuePrompt, which prompt() calls.
+			variants: [
+				["this._queueFollowUp(expandedText, currentImages)", "this._queueFollowUp(expandedText, currentImages, displayText)"],
+				{
+					steps: [
+						["async _queuePrompt(text, images, options) {", "async _queuePrompt(text, images, options, displayText) {"],
+						["await this._queueFollowUp(text, images);", "await this._queueFollowUp(text, images, displayText);"],
+					],
+				},
+			],
+		},
+		{
+			variants: [
+				["this._queueSteer(expandedText, currentImages)", "this._queueSteer(expandedText, currentImages, displayText)"],
+				["await this._queueSteer(text, images);", "await this._queueSteer(text, images, displayText);"],
+			],
+		},
+		{
+			// Pi 1.8 has _preparePrompt return only text and images; prompt() builds the trigger
+			// itself, and queues from two places when a run is already streaming.
+			variants: [
+				["prompt: expandedText, images: currentImages }", "prompt: expandedText, images: currentImages, displayText }"],
+				{
+					steps: [
+						["return { text: expandedText, images: currentImages };", "return { text: expandedText, images: currentImages, displayText };"],
+						["this._startRun({ messageType: \"user\", prompt: prepared.text, images: prepared.images }", "this._startRun({ messageType: \"user\", prompt: prepared.text, images: prepared.images, displayText: prepared.displayText }"],
+						["\n                await this._queuePrompt(prepared.text, prepared.images, options);", "\n                await this._queuePrompt(prepared.text, prepared.images, options, prepared.displayText);"],
+						["\n            await this._queuePrompt(prepared.text, prepared.images, options);", "\n            await this._queuePrompt(prepared.text, prepared.images, options, prepared.displayText);"],
+					],
+				},
+			],
+		},
 		["content: [{ type: \"text\", text }, ...normalized.images],\n                timestamp:", "content: [{ type: \"text\", text }, ...normalized.images],\n                ...(typeof trigger.displayText === \"string\" ? { displayText: trigger.displayText } : {}),\n                timestamp:"],
 		["let expandedText = this._expandSkillCommand(processedInput.text);\n        expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);", "let expandedText = this._expandSkillCommand(processedInput.text);\n        const beforeTemplateExpansion = expandedText;\n        expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);\n        const displayText = expandedText !== beforeTemplateExpansion ? text : undefined;"],
 		["this._queueSteer(expandedText, processedInput.images)", "this._queueSteer(expandedText, processedInput.images, displayText)"],
@@ -101,11 +131,21 @@ function compile(file) {
 	let output = result.outputText;
 	for (const edit of displayEdits[file] ?? []) {
 		// An edit is one [from, to] pair, or { variants } for anchors that differ between Pi releases.
+		// A variant is a [from, to] pair, or { steps } when a release spreads the change over several places.
 		const variants = Array.isArray(edit) ? [edit] : edit.variants;
-		const matching = variants.filter(([from]) => output.split(from).length === 2);
-		assert.equal(matching.length, 1, `${file}: exactly one variant of a display edit must match exactly once:\n${variants.map(([from]) => from).join("\n--- or ---\n")}`);
-		const [[from, to]] = matching;
-		output = output.replace(from, to);
+		const results = variants.map((variant) => applySteps(output, variant.steps ?? [variant])).filter((result) => result !== undefined);
+		const anchors = variants.map((variant) => (variant.steps ?? [variant]).map(([from]) => from).join("\n... and ...\n"));
+		assert.equal(results.length, 1, `${file}: exactly one variant of a display edit must match exactly once:\n${anchors.join("\n--- or ---\n")}`);
+		output = results[0];
+	}
+	return output;
+}
+
+// Applies every [from, to] step in order, or returns undefined unless each from occurs exactly once.
+function applySteps(output, steps) {
+	for (const [from, to] of steps) {
+		if (output.split(from).length !== 2) return undefined;
+		output = output.replace(from, () => to);
 	}
 	return output;
 }

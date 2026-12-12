@@ -12,7 +12,7 @@ const runtimeDir = dirname(fileURLToPath(import.meta.url));
 const applyScript = join(runtimeDir, "apply.mjs");
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
-for (const version of ["1.5.0", "1.5.2", "1.6.0", "1.7.0"]) {
+for (const version of ["1.5.0", "1.5.2", "1.6.0", "1.7.0", "1.10.0"]) {
 	test(`ships a complete, hash-pinned Guild overlay for Pi ${version}`, () => {
 		const versionDir = join(runtimeDir, "versions", version);
 		const manifest = JSON.parse(readFileSync(join(versionDir, "manifest.json"), "utf8"));
