@@ -1,9 +1,7 @@
 mod build;
 mod daemon;
-mod home_lease;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod host_guard;
-pub use home_lease::LegacyHomeUse;
 mod image;
 mod run;
 mod versions;

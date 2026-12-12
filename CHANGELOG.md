@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING:** Pi options must now come after `--pi`. Use
+  `pithos --pi --continue` instead of `pithos --continue`, and the same for
+  `--session`, `--model`, `-p` and every other Pi flag. Any flag Pithos doesn't
+  own before `--pi` or `--` now fails with "unknown flag", so a typo such as
+  `pithos --rebiuld` no longer launches Pi by mistake. Container commands
+  (`pithos run -- bash`, `pithos run bash`) are unchanged.
+
+### Removed
+
+- **BREAKING:** The experimental managed broker mode is gone.
+  `pithos --broker=status` and `--broker=workspace` now fail with "unknown
+  flag", and the app tools and per-run Postgres it provided are gone with it.
+  Run `pithos` without the flag.
+- **BREAKING:** The `.pithos` `postgres:` and `env:` blocks only ever worked in
+  broker mode. `pithos run` now refuses a `.pithos` with either block; delete
+  the block.
+- Pithos no longer writes home-use markers under `~/.pithos-home-leases/`.
+  Older versions may have left that folder behind; it is safe to delete.
+
+### Fixed
+
+- The error for an old top-level `browser:` entry in `.pithos` no longer
+  suggests `--browser=interactive`, which is refused. It now points to
+  `--browser` (headless) or `--browser=host`.
+
 ## [0.37.1] - 2026-12-11
 
 ### Changed
