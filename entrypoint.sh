@@ -40,36 +40,68 @@ fi
 # Ensure the directory structure exists.
 mkdir -p "$PI_AGENT_DIR/sessions"
 
-# ─── Job 1: seed pi-config defaults ──────────────────────────────────
-# cp -rn = recursive, no-clobber. Existing files (including bind-mounted
-# ones from the pithos launcher) are left alone. Only fresh volumes get
-# their defaults populated from the image-baked /opt/pi-defaults/.
-if [[ -d "$DEFAULTS_DIR" ]]; then
-  cp -rn "$DEFAULTS_DIR"/. "$PI_AGENT_DIR"/ 2>/dev/null || true
-fi
-
-# This one extension is image-owned, unlike user extensions and config.
 # Stage beside the destination so rename publishes a complete file atomically.
-refresh_instructions() (
-  local extensions="$PI_AGENT_DIR/extensions"
-  local staged
-  mkdir -p "$extensions" || return 1
-  staged=$(mktemp "$extensions/.pithos-instructions.XXXXXX") || return 1
+write_settings_atomically() (
+  local target="$1"
+  local dir base staged
+  dir=$(dirname -- "$target")
+  base=$(basename -- "$target")
+  staged=$(mktemp "$dir/.${base}.XXXXXX") || return 1
   trap 'rm -f -- "$staged"' EXIT
-  cp "$DEFAULTS_DIR/extensions/pithos-instructions.ts" "$staged" || return 1
-  chmod 0644 "$staged" || return 1
-  mv -fT -- "$staged" "$extensions/pithos-instructions.ts"
+  cat > "$staged" || return 1
+  if [[ -f "$target" && ! -L "$target" ]]; then
+    chmod --reference="$target" "$staged" || return 1
+  else
+    chmod 0644 "$staged" || return 1
+  fi
+  mv -fT -- "$staged" "$target"
 )
-if ! refresh_instructions; then
-  echo "pithos: failed to refresh managed pithos-instructions.ts" >&2
+
+# Serialize shared-volume startup mutations (seeding, settings.json updates,
+# and extension reconciliation) across concurrent runs of the same project.
+# Running inside a subshell ensures fd 9 closes and releases the lock before
+# `exec "$@"` starts the long-lived Pi process.
+LOCK_FILE="$PI_AGENT_DIR/.pithos-entrypoint.lock"
+if [[ -L "$LOCK_FILE" ]]; then
+  echo "pithos: refusing symlinked startup lock $LOCK_FILE" >&2
   exit 1
 fi
+(
+  if ! flock -n 9; then
+    echo "pithos: waiting for another pithos startup on this project..." >&2
+    flock -x 9
+  fi
 
-# ─── Job 1a: seed Pi preferences on file creation ────────────────────
-# Pi owns the preferences after creation. An absent key can be a user choice.
-settings="$PI_AGENT_DIR/settings.json"
-if [[ ! -e "$settings" && ! -L "$settings" ]]; then
-  cat > "$settings" <<'JSON'
+  # ─── Job 1: seed pi-config defaults ──────────────────────────────────
+  # cp -rn = recursive, no-clobber. Existing files (including bind-mounted
+  # ones from the pithos launcher) are left alone. Only fresh volumes get
+  # their defaults populated from the image-baked /opt/pi-defaults/.
+  if [[ -d "$DEFAULTS_DIR" ]]; then
+    cp -rn "$DEFAULTS_DIR"/. "$PI_AGENT_DIR"/ 2>/dev/null || true
+  fi
+
+  # This one extension is image-owned, unlike user extensions and config.
+  # Stage beside the destination so rename publishes a complete file atomically.
+  refresh_instructions() (
+    local extensions="$PI_AGENT_DIR/extensions"
+    local staged
+    mkdir -p "$extensions" || return 1
+    staged=$(mktemp "$extensions/.pithos-instructions.XXXXXX") || return 1
+    trap 'rm -f -- "$staged"' EXIT
+    cp "$DEFAULTS_DIR/extensions/pithos-instructions.ts" "$staged" || return 1
+    chmod 0644 "$staged" || return 1
+    mv -fT -- "$staged" "$extensions/pithos-instructions.ts"
+  )
+  if ! refresh_instructions; then
+    echo "pithos: failed to refresh managed pithos-instructions.ts" >&2
+    exit 1
+  fi
+
+  # ─── Job 1a: seed Pi preferences on file creation ────────────────────
+  # Pi owns the preferences after creation. An absent key can be a user choice.
+  settings="$PI_AGENT_DIR/settings.json"
+  if [[ ! -e "$settings" && ! -L "$settings" ]]; then
+    write_settings_atomically "$settings" <<'JSON'
 {
   "retry": {
     "enabled": true,
@@ -101,119 +133,120 @@ if [[ ! -e "$settings" && ! -L "$settings" ]]; then
   }
 }
 JSON
-elif merged=$(jq -Rs '
-    # Leave timeouts to Pi. Provider-internal retries can hide a stall from Pi,
-    # so keep the explicit retry safeguard for existing homes.
-    fromjson as $saved
-    | {retry: {provider: {maxRetries: 0}}} * $saved
-    | select(. != $saved)
-  ' "$settings" 2>/dev/null); then
-  if [[ -n "$merged" ]]; then
-    printf '%s\n' "$merged" > "$settings"
+  elif merged=$(jq -Rs '
+      # Leave timeouts to Pi. Provider-internal retries can hide a stall from Pi,
+      # so keep the explicit retry safeguard for existing homes.
+      fromjson as $saved
+      | {retry: {provider: {maxRetries: 0}}} * $saved
+      | select(. != $saved)
+    ' "$settings" 2>/dev/null); then
+    if [[ -n "$merged" ]]; then
+      printf '%s\n' "$merged" | write_settings_atomically "$settings"
+    fi
+  else
+    echo "pithos: warning: cannot read ${settings} as a JSON object; leaving Pi settings unchanged" >&2
   fi
-else
-  echo "pithos: warning: cannot read ${settings} as a JSON object; leaving Pi settings unchanged" >&2
-fi
 
-# ─── Job 1b: reconcile pi.extensions from /etc/pithos/extensions.list ─
-# Pithos mounts this manifest read-only when `.pithos` declares
-# `pi.extensions`. Each line is `<name>\t<spec>` where `<spec>` is
-# `npm:<version>` or `git:<url>#<ref>`. Per-line failures are warned and
-# skipped so one bad spec doesn't break startup.
-#
-# npm: drift-aware. Reads the pinned version from ~/.pi/agent/settings.json
-# (via jq, baked into the base image). Matching version → no-op. Different
-# pinned version → `pi remove` then `pi install`. pi's own install command
-# strips the version from its match key, so without the explicit remove it
-# would silently leave the old pinned entry intact while updating the npm
-# cache — Pi would keep loading the old version on startup.
-#
-# git: still additive-only via the extensions-dir existence check (no drift
-# detection yet — same bug class on pi's side, but no concrete report).
-MANIFEST="/etc/pithos/extensions.list"
-EXT_ROOT="$PI_AGENT_DIR/extensions"
-if [[ -r "$MANIFEST" ]]; then
-  mkdir -p "$EXT_ROOT"
-  while IFS=$'\t' read -r ext_name ext_spec; do
-    [[ -z "$ext_name" ]] && continue
-    case "$ext_spec" in
-      npm:*)
-        ext_version="${ext_spec#npm:}"
-        settings="$PI_AGENT_DIR/settings.json"
-        pinned=""
-        if [[ -r "$settings" ]]; then
-          pinned=$(jq -r --arg name "$ext_name" '
-            .packages // []
-            | map(if type == "string" then . else .source end)
-            | map(select(startswith("npm:" + $name + "@")))
-            | (.[0] // "")
-            | ltrimstr("npm:" + $name + "@")
-          ' "$settings" 2>/dev/null || echo "")
-        fi
-        if [[ "$pinned" == "$ext_version" ]]; then
-          continue
-        fi
-        if [[ -n "$pinned" ]]; then
-          if ! pi_manage remove "npm:${ext_name}" >&2; then
-            echo "pithos: warning: failed to remove stale ${ext_name}@${pinned} before upgrade" >&2
+  # ─── Job 1b: reconcile pi.extensions from /etc/pithos/extensions.list ─
+  # Pithos mounts this manifest read-only when `.pithos` declares
+  # `pi.extensions`. Each line is `<name>\t<spec>` where `<spec>` is
+  # `npm:<version>` or `git:<url>#<ref>`. Per-line failures are warned and
+  # skipped so one bad spec doesn't break startup.
+  #
+  # npm: drift-aware. Reads the pinned version from ~/.pi/agent/settings.json
+  # (via jq, baked into the base image). Matching version → no-op. Different
+  # pinned version → `pi remove` then `pi install`. pi's own install command
+  # strips the version from its match key, so without the explicit remove it
+  # would silently leave the old pinned entry intact while updating the npm
+  # cache — Pi would keep loading the old version on startup.
+  #
+  # git: still additive-only via the extensions-dir existence check (no drift
+  # detection yet — same bug class on pi's side, but no concrete report).
+  MANIFEST="/etc/pithos/extensions.list"
+  EXT_ROOT="$PI_AGENT_DIR/extensions"
+  if [[ -r "$MANIFEST" ]]; then
+    mkdir -p "$EXT_ROOT"
+    while IFS=$'\t' read -r ext_name ext_spec; do
+      [[ -z "$ext_name" ]] && continue
+      case "$ext_spec" in
+        npm:*)
+          ext_version="${ext_spec#npm:}"
+          settings="$PI_AGENT_DIR/settings.json"
+          pinned=""
+          if [[ -r "$settings" ]]; then
+            pinned=$(jq -r --arg name "$ext_name" '
+              .packages // []
+              | map(if type == "string" then . else .source end)
+              | map(select(startswith("npm:" + $name + "@")))
+              | (.[0] // "")
+              | ltrimstr("npm:" + $name + "@")
+            ' "$settings" 2>/dev/null || echo "")
+          fi
+          if [[ "$pinned" == "$ext_version" ]]; then
+            continue
+          fi
+          if [[ -n "$pinned" ]]; then
+            if ! pi_manage remove "npm:${ext_name}" >&2; then
+              echo "pithos: warning: failed to remove stale ${ext_name}@${pinned} before upgrade" >&2
+            fi
+          fi
+          if ! pi_manage install "npm:${ext_name}@${ext_version}" >&2; then
+            echo "pithos: warning: failed to install npm extension ${ext_name}@${ext_version}" >&2
+          fi
+          ;;
+        git:*)
+          if [[ -e "$EXT_ROOT/$ext_name" ]]; then
+            continue
+          fi
+          rest="${ext_spec#git:}"
+          ext_url="${rest%#*}"
+          ext_ref="${rest##*#}"
+          pi_err=$(pi_manage install "git:${ext_url}@${ext_ref}" 2>&1 >&2) || {
+            echo "pithos: warning: failed to install git extension ${ext_name} from ${ext_url}@${ext_ref}" >&2
+            [[ -n "$pi_err" ]] && echo "pithos:   pi stderr: ${pi_err}" >&2
+          }
+          ;;
+        *)
+          echo "pithos: warning: ignoring extension ${ext_name} with unknown spec ${ext_spec}" >&2
+          ;;
+      esac
+    done < "$MANIFEST"
+
+    # ─── Job 1c: prune npm extensions absent from the manifest ──────────
+    # The reconcile loop above installs and upgrades but never removes.
+    # Without this pass, an npm extension dropped from .pithos lingers in
+    # ~/.pi/agent/settings.json forever (the project volume persists it)
+    # and keeps exporting commands on every startup — visible to the user
+    # as duplicated `/cmd:1, /cmd:2` entries.
+    #
+    # npm only. Git extensions stay additive-only (see the `git:` case in the
+    # reconcile loop above). Every npm package must be declared in `.pithos`;
+    # there are no image-baked packages exempt from pruning.
+    settings="$PI_AGENT_DIR/settings.json"
+    if [[ -r "$settings" ]]; then
+      manifest_npm_names=$(awk -F'\t' '$2 ~ /^npm:/ { print $1 }' "$MANIFEST")
+      while IFS= read -r installed; do
+        [[ -z "$installed" ]] && continue
+        if ! printf '%s\n' "$manifest_npm_names" | grep -Fxq -- "$installed"; then
+          if ! pi_manage remove "npm:${installed}" >&2; then
+            echo "pithos: warning: failed to prune stale ${installed}" >&2
           fi
         fi
-        if ! pi_manage install "npm:${ext_name}@${ext_version}" >&2; then
-          echo "pithos: warning: failed to install npm extension ${ext_name}@${ext_version}" >&2
-        fi
-        ;;
-      git:*)
-        if [[ -e "$EXT_ROOT/$ext_name" ]]; then
-          continue
-        fi
-        rest="${ext_spec#git:}"
-        ext_url="${rest%#*}"
-        ext_ref="${rest##*#}"
-        pi_err=$(pi_manage install "git:${ext_url}@${ext_ref}" 2>&1 >&2) || {
-          echo "pithos: warning: failed to install git extension ${ext_name} from ${ext_url}@${ext_ref}" >&2
-          [[ -n "$pi_err" ]] && echo "pithos:   pi stderr: ${pi_err}" >&2
-        }
-        ;;
-      *)
-        echo "pithos: warning: ignoring extension ${ext_name} with unknown spec ${ext_spec}" >&2
-        ;;
-    esac
-  done < "$MANIFEST"
-
-  # ─── Job 1c: prune npm extensions absent from the manifest ──────────
-  # The reconcile loop above installs and upgrades but never removes.
-  # Without this pass, an npm extension dropped from .pithos lingers in
-  # ~/.pi/agent/settings.json forever (the project volume persists it)
-  # and keeps exporting commands on every startup — visible to the user
-  # as duplicated `/cmd:1, /cmd:2` entries.
-  #
-  # npm only. Git extensions stay additive-only (see the `git:` case in the
-  # reconcile loop above). Every npm package must be declared in `.pithos`;
-  # there are no image-baked packages exempt from pruning.
-  settings="$PI_AGENT_DIR/settings.json"
-  if [[ -r "$settings" ]]; then
-    manifest_npm_names=$(awk -F'\t' '$2 ~ /^npm:/ { print $1 }' "$MANIFEST")
-    while IFS= read -r installed; do
-      [[ -z "$installed" ]] && continue
-      if ! printf '%s\n' "$manifest_npm_names" | grep -Fxq -- "$installed"; then
-        if ! pi_manage remove "npm:${installed}" >&2; then
-          echo "pithos: warning: failed to prune stale ${installed}" >&2
-        fi
-      fi
-    # The version strip uses a lookbehind so it only eats a *trailing* version,
-    # never a leading npm scope: `@scope/pkg` has no version and must survive
-    # whole. Without it, `sub("@[^@]*$"; "")` matches from index 0 and returns
-    # "" for every unversioned scoped package, which the empty guard above
-    # would then skip.
-    done < <(jq -r '
-      .packages // []
-      | map(if type == "string" then . else .source end)
-      | map(select(startswith("npm:")))
-      | map(sub("^npm:"; "") | sub("(?<=.)@[^@]*$"; ""))
-      | .[]
-    ' "$settings" 2>/dev/null)
+      # The version strip uses a lookbehind so it only eats a *trailing* version,
+      # never a leading npm scope: `@scope/pkg` has no version and must survive
+      # whole. Without it, `sub("@[^@]*$"; "")` matches from index 0 and returns
+      # "" for every unversioned scoped package, which the empty guard above
+      # would then skip.
+      done < <(jq -r '
+        .packages // []
+        | map(if type == "string" then . else .source end)
+        | map(select(startswith("npm:")))
+        | map(sub("^npm:"; "") | sub("(?<=.)@[^@]*$"; ""))
+        | .[]
+      ' "$settings" 2>/dev/null)
+    fi
   fi
-fi
+) 9>"$LOCK_FILE"
 
 # ─── Job 2: set git identity from env vars ───────────────────────────
 # Only explicitly supplied container environment values are used; Pithos does

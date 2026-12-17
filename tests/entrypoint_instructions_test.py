@@ -1,9 +1,12 @@
 """Run the real startup script with container paths redirected to isolated fixtures."""
+import fcntl
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -201,6 +204,77 @@ class EntrypointStartupTests(unittest.TestCase):
         self.assertNotIn("startup-complete", result.stdout)
         self.assertEqual(sentinel.read_text(), "user-owned instructions\n")
         self.assertEqual(list(outside.iterdir()), [sentinel])
+
+    def test_settings_rewrite_is_atomic_preserves_mode_and_leaves_no_temp_files(self):
+        self.agent.mkdir()
+        path = self.agent / "settings.json"
+        path.write_text("{}")
+        path.chmod(0o600)
+
+        self.assert_started(self.start())
+        self.assertEqual(json.loads(path.read_text()), {
+            "retry": {"provider": {"maxRetries": 0}},
+        })
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        leftovers = [p.name for p in self.agent.iterdir() if p.name.startswith(".settings.json.")]
+        self.assertEqual(leftovers, [])
+
+    def test_startup_lock_serializes_concurrent_runs_and_releases_before_exec(self):
+        self.agent.mkdir()
+        (self.agent / "settings.json").write_text("{}")
+        lock_path = self.agent / ".pithos-entrypoint.lock"
+
+        # Hold the lock externally: entrypoint must wait until released.
+        with open(lock_path, "w") as lock_handle:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                ["bash", str(self.script), "bash", "-c",
+                 # Once exec'd, the child command must be able to acquire the
+                 # lock non-blocking — proving entrypoint released it before exec.
+                 f"flock -n {lock_path} true && printf startup-complete"],
+                env={**os.environ, "GIT_USER_NAME": "", "GIT_USER_EMAIL": ""},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.25)
+            self.assertIsNone(proc.poll(), "entrypoint should block while lock is held")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+        stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(stdout, "startup-complete")
+        self.assertIn(
+            "pithos: waiting for another pithos startup on this project...",
+            stderr,
+        )
+
+        # Hammer with 6 parallel startups against a fresh agent dir.
+        self.agent.joinpath("settings.json").unlink()
+        procs = [
+            subprocess.Popen(
+                ["bash", str(self.script), "bash", "-c", "printf startup-complete"],
+                env={**os.environ, "GIT_USER_NAME": "", "GIT_USER_EMAIL": ""},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(6)
+        ]
+        for p in procs:
+            out, err = p.communicate(timeout=15)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertEqual(out, "startup-complete")
+        saved = json.loads((self.agent / "settings.json").read_text())
+        self.assertEqual(saved["retry"]["provider"]["maxRetries"], 0)
+        leftovers = [p.name for p in self.agent.iterdir() if p.name.startswith(".settings.json.")]
+        self.assertEqual(leftovers, [])
+
+    def test_symlinked_startup_lock_is_refused(self):
+        outside = self.root / "outside-target"
+        outside.write_text("keep-me\n")
+        self.agent.mkdir()
+        (self.agent / ".pithos-entrypoint.lock").symlink_to(outside)
+        result = self.start()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing symlinked startup lock", result.stderr)
+        self.assertEqual(outside.read_text(), "keep-me\n")
 
 
 if __name__ == "__main__":
