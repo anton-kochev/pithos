@@ -311,11 +311,15 @@ host_access:
   ports: [5432] # e.g. Postgres on your Mac, at host.docker.internal:5432
 ```
 
-Pithos prints the allowed ports at launch. The internet and other machines on
-your network stay reachable. The guard needs `iptables` in the base image; a
-normal launch refreshes the base and rebuilds the project image. Runs on other
-platforms are not guarded. Verified on Docker Desktop for macOS; native Linux
-is not verified yet.
+Pithos prints the allowed ports at launch. The public internet stays reachable,
+while private LAN (RFC 1918), link-local, and cloud metadata (`169.254.169.254`)
+ranges are blocked (keeping runtime-discovered DNS, `host_access` ports, and
+dedicated `--browser` peer subnets working). The guard needs `iptables` in the
+base image; a normal launch refreshes the base and rebuilds the project image.
+Runs on other platforms are not guarded. Verified on Docker Desktop for macOS;
+native Linux is not verified yet. For the comparison with other Pi isolation
+options and the planned hardening roadmap, see
+[ADR 0007](docs/adr/0007-isolation-strategy-and-alternatives.md).
 
 ### Observing the agent (`--tmux`)
 
@@ -551,9 +555,11 @@ It sets your git identity and walks through the `gh auth login` device flow. The
 token persists in the project's named volume and is accessible inside Pi's
 container, so this is a one-time step per project.
 
-**Network reach.** Pi's container reaches the internet and other machines on
-your network. The [host guard](#host-guard) blocks services on your own
-machine, except Pithos's per-run services (each behind a per-run token) and
-ports you list in `host_access`. With `--browser=host`, Chrome runs on your
-Mac; a Pithos filter keeps it off your Mac's own services (see
+**Network reach.** Pi's container reaches the public internet. The
+[host guard](#host-guard) blocks services on your own machine as well as
+private LAN (RFC 1918), link-local, and cloud metadata ranges, except
+runtime-discovered DNS, Pithos's per-run services (each behind a per-run
+token), dedicated `--browser` peer subnets, and ports you list in
+`host_access`. With `--browser=host`, Chrome runs on your Mac; a Pithos filter
+keeps it off your Mac's own services (see
 [Browser access](#browser-access-experimental)).

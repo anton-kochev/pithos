@@ -69,11 +69,56 @@ def gateways():
     return found
 
 
+def subnets():
+    found = set()
+    try:
+        with open('/proc/net/route') as handle:
+            next(handle, None)
+            for line in handle:
+                fields = line.split()
+                # Directly connected non-default subnet: Gateway 0.0.0.0,
+                # non-zero Destination and Mask.
+                if (
+                    len(fields) > 7
+                    and fields[1] != '00000000'
+                    and fields[2] == '00000000'
+                    and fields[7] != '00000000'
+                ):
+                    dest = socket.inet_ntoa(int(fields[1], 16).to_bytes(4, sys.byteorder))
+                    mask = socket.inet_ntoa(int(fields[7], 16).to_bytes(4, sys.byteorder))
+                    network = ipaddress.IPv4Network((dest, mask), strict=False)
+                    if not network.is_loopback and not network.is_link_local:
+                        found.add(str(network))
+    except (OSError, ValueError):
+        pass
+    zero = '0' * 32
+    try:
+        with open('/proc/net/ipv6_route') as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) > 4 and fields[4] == zero:
+                    prefix = int(fields[1], 16)
+                    if 0 < prefix < 128:
+                        dest = ipaddress.IPv6Address(bytes.fromhex(fields[0]))
+                        network = ipaddress.IPv6Network((dest, prefix), strict=False)
+                        if (
+                            not network.is_loopback
+                            and not network.is_link_local
+                            and not network.is_multicast
+                            and not network.is_unspecified
+                        ):
+                            found.add(str(network))
+    except (OSError, ValueError):
+        pass
+    return sorted(found)
+
+
 def discover():
     json.dump({
         'names': {name: addresses(name) for name in NAMES},
         'nameservers': nameservers(),
         'gateways': gateways(),
+        'subnets': subnets(),
     }, sys.stdout)
 
 
