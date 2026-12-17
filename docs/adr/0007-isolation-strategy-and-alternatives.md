@@ -168,3 +168,46 @@ netfilter—not nested hardware virtualization.
   network isolation and bridge plumbing on Lima are too brittle or complex, we
   stop before writing any Rust backend code (Increment 6) and revisit the
   alternatives.
+
+## Spike findings (2026-12-17)
+
+Ran the manual Lima spike on macOS 27.2.1 (Apple Silicon, Lima 2.3.1,
+`vmType: vz`, `mountType: virtiofs`, Rosetta enabled, `--mount-only` on a
+disposable project clone, catch-all `portForwards` ignore except
+`/var/run/docker.sock`):
+
+- **Nested Docker and Testcontainers — Pass:** Cold VM boot took 66 s (recreate
+  under 1 min); `$HOME` and `~/.config/pithos` were absent inside the VM;
+  Rosetta ran `linux/amd64` (`x86_64`). A full `.NET 10` integration suite
+  (`Testcontainers.PostgreSql` 4.16, `postgres:18.6`) ran inside the VM with
+  **1,523 / 1,523 passing** (3 m 20 s test time, zero Testcontainers config
+  changes), and host Docker Desktop saw none of the spike containers.
+  *(Not measured: post-run VM disk usage and Testcontainers under Run 2's
+  `hostLoopback: false`.)*
+- **Host-side network boundary — Partial:** Probed from
+  `docker run --rm --privileged --net=host` inside the VM against two host
+  listeners (`127.0.0.1:18999` and `0.0.0.0:18998`), the LAN router, and
+  `169.254.169.254`:
+  - **Run 1 (Lima defaults):** Mac loopback (`host.lima.internal`,
+    `192.168.5.2`, `host.docker.internal`), Mac LAN IP (`0.0.0.0` listener),
+    and the LAN router were all reachable (`200`); `169.254.169.254` was
+    blocked.
+  - **Run 2 (`networkOpts.hostLoopback: false`):** All Mac loopback paths and
+    `169.254.169.254` were blocked (connection refused) from outside the guest
+    kernel, while outbound internet still worked—but the Mac LAN IP (`0.0.0.0`
+    listener) and the LAN router remained reachable (`200`).
+- **Pithos as-is against the Lima socket — Fails on host mounts:**
+  `pithos run -- echo ok` pulled/built the base and project images inside the
+  VM's `dockerd` (~28 s), then failed because Pithos bind-mounts host files
+  outside the project (`~/.pithos-run-files/run-*/extensions.list`, plus
+  `~/.pi/agent/AGENTS.md` and `xclip` shims). `host_guard` /
+  `host.docker.internal` behavior was not observed before that mount error (no
+  `host_guard` output appeared; whether the guard ran is unknown).
+
+Increment 6 remains gated until two design gaps are solved: (1) a host-side
+control for the Mac LAN IP / LAN devices beyond `hostLoopback: false`—candidate
+paths include a one-time macOS `pf` anchor installed as root at setup time
+(leaving later Pithos launches unprivileged; trade-offs: one-time root step,
+macOS-only, anchor lifecycle) or a host-side userspace network/proxy—and (2) a
+transport for Pithos's per-run host bridges (web search, clipboard, host
+browser) and per-run config files that works without reopening host loopback.
