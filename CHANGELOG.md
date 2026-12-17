@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Main Pi containers now launch with `--cap-drop=ALL` and
+  `--security-opt=no-new-privileges`.
+- The host guard now also blocks RFC 1918 private LAN ranges, link-local
+  addresses, and cloud metadata (`169.254.169.254`), while keeping
+  runtime-discovered DNS, Pithos per-run bridges, `host_access` ports, and
+  dedicated `--browser` peer subnets reachable.
+- Pi image builds now pass `--ignore-scripts` when installing
+  `@earendil-works/pi-coding-agent`.
+
 ## [0.39.0] - 2026-12-12
 
 ### Added

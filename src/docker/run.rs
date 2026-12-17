@@ -887,6 +887,8 @@ fn render_run_args(
         None => args.extend(holder_network_options(project, environment)),
     }
     args.extend([
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
         "--user".into(),
         "501:20".into(),
         "--mount".into(),

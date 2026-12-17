@@ -119,7 +119,17 @@ impl HostGuard {
                 "Docker Desktop's host address (host.docker.internal) did not resolve in the container",
             ));
         }
-        let rules = render(&blocked, &spec.allowed_ports, &facts.nameservers());
+        let local_subnets = if has_custom_network(&spec.network_options) {
+            facts.subnets()
+        } else {
+            BTreeSet::new()
+        };
+        let rules = render(
+            &blocked,
+            &spec.allowed_ports,
+            &facts.nameservers(),
+            &local_subnets,
+        );
         guard.apply(&spec.image, &rules)?;
         guard.prove(&host, &blocked)?;
         Ok(guard)
@@ -271,6 +281,8 @@ struct Facts {
     names: std::collections::BTreeMap<String, Vec<String>>,
     nameservers: Vec<String>,
     gateways: Vec<String>,
+    #[serde(default)]
+    subnets: Vec<String>,
 }
 
 impl Facts {
@@ -280,6 +292,103 @@ impl Facts {
     fn nameservers(&self) -> BTreeSet<IpAddr> {
         parse_all(&self.nameservers).into_iter().collect()
     }
+    fn subnets(&self) -> BTreeSet<Cidr> {
+        self.subnets
+            .iter()
+            .filter_map(|raw| parse_local_subnet(raw))
+            .collect()
+    }
+}
+
+/// A validated CIDR prefix for `iptables-restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+/// Private (RFC 1918), link-local (RFC 3927, including cloud metadata
+/// `169.254.169.254`), and IPv6 ULA / link-local ranges blocked after runtime
+/// DNS, host-port, and dedicated-network exceptions.
+const BLOCKED_V4_CIDRS: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+];
+const BLOCKED_V6_CIDRS: &[&str] = &["fc00::/7", "fe80::/10"];
+
+fn is_blocked_private_or_link_local(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 169 && b == 254)
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn parse_local_subnet(raw: &str) -> Option<Cidr> {
+    let (addr_str, prefix_str) = raw.split_once('/')?;
+    let addr = addr_str.parse::<IpAddr>().ok()?.to_canonical();
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
+        return None;
+    }
+    match addr {
+        IpAddr::V4(v4) => {
+            if !(8..=32).contains(&prefix) || v4.is_link_local() {
+                return None;
+            }
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            if !(16..=128).contains(&prefix) || (first & 0xffc0) == 0xfe80 {
+                return None;
+            }
+        }
+    }
+    Some(Cidr { addr, prefix })
+}
+
+/// True when the holder attaches to a dedicated user-defined Docker network
+/// (for example the per-run `--browser` bridge), where peer containers need
+/// to talk to each other on their directly connected subnet.
+fn has_custom_network(options: &[OsString]) -> bool {
+    let mut iter = options.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        let value = if text == "--network" || text == "--net" {
+            iter.next().map(|v| v.to_string_lossy())
+        } else if let Some(rest) = text.strip_prefix("--network=") {
+            Some(std::borrow::Cow::Borrowed(rest))
+        } else if let Some(rest) = text.strip_prefix("--net=") {
+            Some(std::borrow::Cow::Borrowed(rest))
+        } else {
+            None
+        };
+        if let Some(name) = value {
+            if !name.is_empty()
+                && !matches!(name.as_ref(), "bridge" | "default" | "none" | "host")
+                && !name.starts_with("container:")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_all<'a>(values: impl IntoIterator<Item = &'a String>) -> Vec<IpAddr> {
@@ -317,30 +426,50 @@ pub(crate) struct Rules {
     pub v6: String,
 }
 
-/// Reject traffic to `blocked`, except TCP to `allowed` ports and DNS to a
-/// blocked address that is also a nameserver. A family with nothing to block
-/// renders empty and is not loaded, so a host without IPv6 netfilter works.
+/// Reject traffic to `blocked` host addresses and private / link-local /
+/// metadata CIDRs, while keeping runtime-discovered nameservers (port 53),
+/// TCP to `allowed` host ports, and (for dedicated user networks) peer
+/// container subnets reachable.
+///
+/// IPv4 always loads the private/link-local CIDR blocks. IPv6 renders empty
+/// when no IPv6 addresses were discovered so hosts without IPv6 netfilter
+/// continue to work.
 pub(crate) fn render(
     blocked: &BTreeSet<IpAddr>,
     allowed: &BTreeSet<u16>,
     nameservers: &BTreeSet<IpAddr>,
+    local_subnets: &BTreeSet<Cidr>,
 ) -> Rules {
     let table = |v6: bool| {
-        if !blocked.iter().any(|address| address.is_ipv6() == v6) {
+        let has_v6_activity = blocked.iter().any(|a| a.is_ipv6())
+            || nameservers
+                .iter()
+                .any(|a| a.is_ipv6() && !a.is_loopback() && is_blocked_private_or_link_local(*a))
+            || local_subnets.iter().any(|s| s.addr.is_ipv6());
+        if v6 && !has_v6_activity {
             return String::new();
         }
         let mut text = String::from(
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n",
         );
         let prefix = if v6 { 128 } else { 32 };
-        for address in blocked.iter().filter(|address| address.is_ipv6() == v6) {
-            if nameservers.contains(address) {
-                for protocol in ["udp", "tcp"] {
-                    text.push_str(&format!(
-                        "-A OUTPUT -d {address}/{prefix} -p {protocol} --dport 53 -j ACCEPT\n"
-                    ));
-                }
+        // 1. Allow DNS to any runtime-discovered nameserver that would
+        //    otherwise be blocked by a host rule or private/link-local CIDR.
+        for ns in nameservers.iter().filter(|ns| {
+            ns.is_ipv6() == v6
+                && !ns.is_loopback()
+                && (blocked.contains(ns) || is_blocked_private_or_link_local(**ns))
+        }) {
+            for protocol in ["udp", "tcp"] {
+                text.push_str(&format!(
+                    "-A OUTPUT -d {ns}/{prefix} -p {protocol} --dport 53 -j ACCEPT\n"
+                ));
             }
+        }
+        // 2. Allow explicitly permitted host ports, then reject every other
+        //    packet to host-reaching addresses (including bridge gateways,
+        //    before any peer-subnet allow rule below).
+        for address in blocked.iter().filter(|address| address.is_ipv6() == v6) {
             for port in allowed {
                 text.push_str(&format!(
                     "-A OUTPUT -d {address}/{prefix} -p tcp --dport {port} -j ACCEPT\n"
@@ -351,6 +480,24 @@ pub(crate) fn render(
                 "-A OUTPUT -d {address}/{prefix} -p tcp -j REJECT --reject-with tcp-reset\n"
             ));
             text.push_str(&format!("-A OUTPUT -d {address}/{prefix} -j REJECT\n"));
+        }
+        // 3. On dedicated user-defined networks (e.g. --browser), allow peer
+        //    containers on the directly connected subnet. Its gateway was
+        //    already rejected in step 2.
+        for subnet in local_subnets.iter().filter(|s| s.addr.is_ipv6() == v6) {
+            text.push_str(&format!("-A OUTPUT -d {subnet} -j ACCEPT\n"));
+        }
+        // 4. Reject remaining RFC 1918, link-local, and cloud metadata ranges.
+        let cidrs = if v6 {
+            BLOCKED_V6_CIDRS
+        } else {
+            BLOCKED_V4_CIDRS
+        };
+        for cidr in cidrs {
+            text.push_str(&format!(
+                "-A OUTPUT -d {cidr} -p tcp -j REJECT --reject-with tcp-reset\n"
+            ));
+            text.push_str(&format!("-A OUTPUT -d {cidr} -j REJECT\n"));
         }
         text.push_str("COMMIT\n");
         text
@@ -545,10 +692,11 @@ mod tests {
     }
 
     #[test]
-    fn rules_allow_listed_ports_then_reject_each_host_address() {
+    fn rules_allow_listed_ports_then_reject_host_and_private_ranges() {
         let rules = render(
             &set(&[ip("192.168.65.254"), ip("fdc4:f303:9324::254")]),
             &set(&[5432, 49152]),
+            &BTreeSet::new(),
             &BTreeSet::new(),
         );
         assert_eq!(
@@ -558,6 +706,14 @@ mod tests {
              -A OUTPUT -d 192.168.65.254/32 -p tcp --dport 49152 -j ACCEPT\n\
              -A OUTPUT -d 192.168.65.254/32 -p tcp -j REJECT --reject-with tcp-reset\n\
              -A OUTPUT -d 192.168.65.254/32 -j REJECT\n\
+             -A OUTPUT -d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 10.0.0.0/8 -j REJECT\n\
+             -A OUTPUT -d 172.16.0.0/12 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 172.16.0.0/12 -j REJECT\n\
+             -A OUTPUT -d 192.168.0.0/16 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 192.168.0.0/16 -j REJECT\n\
+             -A OUTPUT -d 169.254.0.0/16 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 169.254.0.0/16 -j REJECT\n\
              COMMIT\n"
         );
         assert_eq!(
@@ -567,44 +723,126 @@ mod tests {
              -A OUTPUT -d fdc4:f303:9324::254/128 -p tcp --dport 49152 -j ACCEPT\n\
              -A OUTPUT -d fdc4:f303:9324::254/128 -p tcp -j REJECT --reject-with tcp-reset\n\
              -A OUTPUT -d fdc4:f303:9324::254/128 -j REJECT\n\
+             -A OUTPUT -d fc00::/7 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d fc00::/7 -j REJECT\n\
+             -A OUTPUT -d fe80::/10 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d fe80::/10 -j REJECT\n\
              COMMIT\n"
         );
     }
 
     #[test]
-    fn a_blocked_nameserver_still_answers_dns() {
+    fn runtime_discovered_private_and_blocked_nameservers_still_answer_dns() {
         let rules = render(
             &set(&[ip("10.0.0.1")]),
             &BTreeSet::new(),
-            &set(&[ip("10.0.0.1"), ip("1.1.1.1")]),
+            &set(&[
+                ip("10.0.0.1"),
+                ip("192.168.65.7"),
+                ip("127.0.0.11"),
+                ip("1.1.1.1"),
+            ]),
+            &BTreeSet::new(),
         );
         let lines: Vec<_> = rules.v4.lines().skip(4).collect();
+        // Both blocked host nameservers (10.0.0.1) and private-range
+        // nameservers (192.168.65.7) get DNS exceptions before any REJECT.
         assert_eq!(
-            lines,
+            lines[..6],
             [
                 "-A OUTPUT -d 10.0.0.1/32 -p udp --dport 53 -j ACCEPT",
                 "-A OUTPUT -d 10.0.0.1/32 -p tcp --dport 53 -j ACCEPT",
+                "-A OUTPUT -d 192.168.65.7/32 -p udp --dport 53 -j ACCEPT",
+                "-A OUTPUT -d 192.168.65.7/32 -p tcp --dport 53 -j ACCEPT",
                 "-A OUTPUT -d 10.0.0.1/32 -p tcp -j REJECT --reject-with tcp-reset",
                 "-A OUTPUT -d 10.0.0.1/32 -j REJECT",
-                "COMMIT",
             ]
         );
-        // An unblocked nameserver needs no exception.
+        // Public and loopback nameservers need no exception.
         assert!(!rules.v4.contains("1.1.1.1"));
+        assert!(!rules.v4.contains("127.0.0.11"));
     }
 
     #[test]
-    fn a_family_with_nothing_to_block_is_left_alone() {
-        let rules = render(&set(&[ip("10.0.0.1")]), &set(&[80]), &BTreeSet::new());
-        assert!(rules.v4.contains("10.0.0.1"));
-        assert_eq!(rules.v6, "");
-        assert_eq!(
-            render(&BTreeSet::new(), &set(&[80]), &BTreeSet::new()),
-            Rules {
-                v4: String::new(),
-                v6: String::new()
-            }
+    fn ipv6_stays_empty_without_ipv6_activity_while_ipv4_blocks_private_cidrs() {
+        let rules = render(
+            &set(&[ip("10.0.0.1")]),
+            &set(&[80]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
         );
+        assert!(rules.v4.contains("10.0.0.1"));
+        assert!(rules.v4.contains("169.254.0.0/16"));
+        assert_eq!(rules.v6, "");
+
+        let v4_only = render(
+            &BTreeSet::new(),
+            &set(&[80]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(v4_only.v4.contains("10.0.0.0/8"));
+        assert!(v4_only.v4.contains("172.16.0.0/12"));
+        assert!(v4_only.v4.contains("192.168.0.0/16"));
+        assert!(v4_only.v4.contains("169.254.0.0/16"));
+        assert_eq!(v4_only.v6, "");
+    }
+
+    #[test]
+    fn dedicated_network_allows_peer_subnet_after_rejecting_its_gateway() {
+        let subnet = parse_local_subnet("172.18.0.0/16").unwrap();
+        let rules = render(
+            &set(&[ip("172.18.0.1"), ip("192.168.65.254")]),
+            &set(&[49152]),
+            &set(&[ip("127.0.0.11")]),
+            &set(&[subnet]),
+        );
+        let gateway_reject = rules
+            .v4
+            .find("-A OUTPUT -d 172.18.0.1/32 -j REJECT")
+            .expect("gateway reject");
+        let peer_accept = rules
+            .v4
+            .find("-A OUTPUT -d 172.18.0.0/16 -j ACCEPT")
+            .expect("peer subnet accept");
+        let private_reject = rules
+            .v4
+            .find("-A OUTPUT -d 172.16.0.0/12 -j REJECT")
+            .expect("RFC 1918 reject");
+        assert!(gateway_reject < peer_accept);
+        assert!(peer_accept < private_reject);
+    }
+
+    #[test]
+    fn has_custom_network_distinguishes_dedicated_networks_from_defaults() {
+        assert!(has_custom_network(
+            &["--network", "pithos-browser-1"].map(OsString::from)
+        ));
+        assert!(has_custom_network(
+            &["--network=pithos-browser-1"].map(OsString::from)
+        ));
+        assert!(!has_custom_network(
+            &["--hostname", "pithos-demo"].map(OsString::from)
+        ));
+        assert!(!has_custom_network(
+            &["--network", "bridge"].map(OsString::from)
+        ));
+        assert!(!has_custom_network(
+            &["--network", "container:holder"].map(OsString::from)
+        ));
+    }
+
+    #[test]
+    fn parse_local_subnet_rejects_broad_or_special_prefixes() {
+        assert_eq!(
+            parse_local_subnet("172.18.0.0/16").map(|c| c.to_string()),
+            Some("172.18.0.0/16".to_owned())
+        );
+        assert!(parse_local_subnet("0.0.0.0/0").is_none());
+        assert!(parse_local_subnet("127.0.0.0/8").is_none());
+        assert!(parse_local_subnet("169.254.0.0/16").is_none());
+        assert!(parse_local_subnet("10.0.0.0/4").is_none());
+        assert!(parse_local_subnet("not-a-cidr").is_none());
     }
 
     #[test]
@@ -623,6 +861,7 @@ mod tests {
             .into(),
             nameservers: vec!["192.168.65.7".into()],
             gateways: vec!["172.17.0.1".into(), "not-an-ip".into()],
+            subnets: vec![],
         };
         let host = [
             ip("127.0.0.1"),

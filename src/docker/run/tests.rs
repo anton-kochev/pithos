@@ -714,6 +714,19 @@ fn render_run_args_without_shared_git_adds_nothing() {
 }
 
 #[test]
+fn render_run_args_drops_capabilities_and_sets_no_new_privileges() {
+    let args = render_with_shared_git(None);
+    assert!(
+        args.iter().any(|a| a == "--cap-drop=ALL"),
+        "missing --cap-drop=ALL in {args:?}"
+    );
+    assert!(
+        args.iter().any(|a| a == "--security-opt=no-new-privileges"),
+        "missing --security-opt=no-new-privileges in {args:?}"
+    );
+}
+
+#[test]
 fn personal_instructions_mount_read_only_as_global_agents_file_only_when_present() {
     let home = tempfile::tempdir().unwrap();
     assert!(personal_instructions(Some(home.path())).is_none());

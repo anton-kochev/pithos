@@ -66,7 +66,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin U
 # floor used when `.pithos` does not pin `pi.version`; rebuild the base
 # image to bump the floor.
 RUN mkdir -p /opt/pi-npm \
-  && npm install --prefix=/opt/pi-npm -g @earendil-works/pi-coding-agent@${PI_VERSION} \
+  && npm install --prefix=/opt/pi-npm -g --ignore-scripts @earendil-works/pi-coding-agent@${PI_VERSION} \
   && chown -R ${HOST_UID}:${HOST_GID} /opt/pi-npm
 
 # --- Create the pi user (UID-matched to macOS default 501:20) ---
