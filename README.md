@@ -315,7 +315,9 @@ Pithos prints the allowed ports at launch. The internet and other machines on
 your network stay reachable. The guard needs `iptables` in the base image; a
 normal launch refreshes the base and rebuilds the project image. Runs on other
 platforms are not guarded. Verified on Docker Desktop for macOS; native Linux
-is not verified yet.
+is not verified yet. For the comparison with other Pi isolation options and the
+planned hardening roadmap, see
+[ADR 0007](docs/adr/0007-isolation-strategy-and-alternatives.md).
 
 ### Observing the agent (`--tmux`)
 
