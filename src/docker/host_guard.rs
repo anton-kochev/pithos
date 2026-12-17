@@ -452,6 +452,11 @@ pub(crate) fn render(
         let mut text = String::from(
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n",
         );
+        // Accept loopback-routed traffic first: `REJECT --reject-with tcp-reset`
+        // re-enters OUTPUT with a synthesized RST addressed to our own eth0 IP
+        // (e.g. 172.17.x.y), which would otherwise hit the 172.16.0.0/12 block
+        // and leave blocked connections timing out instead of resetting.
+        text.push_str("-A OUTPUT -o lo -j ACCEPT\n");
         let prefix = if v6 { 128 } else { 32 };
         // 1. Allow DNS to any runtime-discovered nameserver that would
         //    otherwise be blocked by a host rule or private/link-local CIDR.
@@ -702,6 +707,7 @@ mod tests {
         assert_eq!(
             rules.v4,
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n\
+             -A OUTPUT -o lo -j ACCEPT\n\
              -A OUTPUT -d 192.168.65.254/32 -p tcp --dport 5432 -j ACCEPT\n\
              -A OUTPUT -d 192.168.65.254/32 -p tcp --dport 49152 -j ACCEPT\n\
              -A OUTPUT -d 192.168.65.254/32 -p tcp -j REJECT --reject-with tcp-reset\n\
@@ -719,6 +725,7 @@ mod tests {
         assert_eq!(
             rules.v6,
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n\
+             -A OUTPUT -o lo -j ACCEPT\n\
              -A OUTPUT -d fdc4:f303:9324::254/128 -p tcp --dport 5432 -j ACCEPT\n\
              -A OUTPUT -d fdc4:f303:9324::254/128 -p tcp --dport 49152 -j ACCEPT\n\
              -A OUTPUT -d fdc4:f303:9324::254/128 -p tcp -j REJECT --reject-with tcp-reset\n\
@@ -729,6 +736,35 @@ mod tests {
              -A OUTPUT -d fe80::/10 -j REJECT\n\
              COMMIT\n"
         );
+    }
+
+    #[test]
+    fn loopback_accept_precedes_every_reject_for_v4_and_v6() {
+        let rules = render(
+            &set(&[ip("192.168.65.254"), ip("fdc4:f303:9324::254")]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        for (family, table) in [("v4", &rules.v4), ("v6", &rules.v6)] {
+            let output_rules: Vec<_> = table
+                .lines()
+                .filter(|line| line.starts_with("-A OUTPUT "))
+                .collect();
+            assert_eq!(
+                output_rules.first().copied(),
+                Some("-A OUTPUT -o lo -j ACCEPT"),
+                "{family} first OUTPUT rule must accept lo"
+            );
+            let lo_pos = table
+                .find("-A OUTPUT -o lo -j ACCEPT")
+                .expect("lo ACCEPT rule");
+            let first_reject = table.find(" -j REJECT").expect("at least one REJECT rule");
+            assert!(
+                lo_pos < first_reject,
+                "{family} lo ACCEPT must precede every REJECT"
+            );
+        }
     }
 
     #[test]
@@ -748,8 +784,9 @@ mod tests {
         // Both blocked host nameservers (10.0.0.1) and private-range
         // nameservers (192.168.65.7) get DNS exceptions before any REJECT.
         assert_eq!(
-            lines[..6],
+            lines[..7],
             [
+                "-A OUTPUT -o lo -j ACCEPT",
                 "-A OUTPUT -d 10.0.0.1/32 -p udp --dport 53 -j ACCEPT",
                 "-A OUTPUT -d 10.0.0.1/32 -p tcp --dport 53 -j ACCEPT",
                 "-A OUTPUT -d 192.168.65.7/32 -p udp --dport 53 -j ACCEPT",
