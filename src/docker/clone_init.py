@@ -74,7 +74,7 @@ def main():
     env = safe_git_env()
 
     base_sha = run_git(["rev-parse", "--verify", "HEAD"], env=env, cwd=source_dir).strip()
-    if len(base_sha) != 40 or any(c not in "0123456789abcdef" for c in base_sha):
+    if len(base_sha) not in (40, 64) or any(c not in "0123456789abcdef" for c in base_sha):
         raise RuntimeError(f"unexpected HEAD SHA from source repo: {base_sha!r}")
 
     # --no-tags avoids copying pre-existing repository tags into the clone.

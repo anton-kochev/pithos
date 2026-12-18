@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--clone` now works with SHA-256 repositories. It used to refuse their
+  64-digit commit IDs and built its export bundle as SHA-1.
 - Concurrent `pithos` launches on the same project now serialize startup
   seeding and extension reconciliation with a lockfile and write
   `~/.pi/agent/settings.json` atomically, preventing startup races on the

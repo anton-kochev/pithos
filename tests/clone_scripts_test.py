@@ -32,9 +32,9 @@ def git(cwd, *args):
     return res.stdout
 
 
-def make_repo(path):
+def make_repo(path, object_format="sha1"):
     path.mkdir(parents=True, exist_ok=True)
-    git(path, "init", "-b", "main")
+    git(path, "init", "-b", "main", f"--object-format={object_format}")
     git(path, "config", "user.name", "Test User")
     git(path, "config", "user.email", "test@example.com")
     (path / ".gitignore").write_text("ignored.txt\n")
@@ -246,6 +246,25 @@ class CloneScriptsTests(unittest.TestCase):
         )
         git(receiver, "switch", target_branch)
         self.assertEqual((receiver / "detached.txt").read_text(), "detached commit\n")
+
+    def test_sha256_repository_clones_and_exports(self):
+        host_repo = self.root / "host-sha256"
+        base_sha = make_repo(host_repo, object_format="sha256")
+        self.assertEqual(len(base_sha), 64)
+        clone_ws = self.root / "clone-sha256"
+        clone_ws.mkdir()
+        target_branch = "pithos-clone-5ha25600"
+
+        self.assertEqual(self.run_init(host_repo, clone_ws, target_branch)["base_sha"], base_sha)
+        git(clone_ws, "config", "user.name", "Pi Agent")
+        git(clone_ws, "config", "user.email", "pi@example.com")
+        (clone_ws / "sha256.txt").write_text("sha256 commit\n")
+        git(clone_ws, "add", "sha256.txt")
+        git(clone_ws, "commit", "-m", "commit in a sha256 repo")
+
+        reply = self.run_export(clone_ws, self.root / "export-sha256", base_sha, target_branch)
+        self.assertTrue(reply["has_bundle"])
+        self.assertEqual(reply["commit_count"], 1)
 
     def test_init_clones_linked_worktree_from_readonly_source_and_shared_git(self):
         primary = self.root / "primary"
