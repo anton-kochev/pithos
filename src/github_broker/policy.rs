@@ -45,6 +45,16 @@ pub(crate) enum GitRoute {
 
 /// Classify a request to `github.com`. Only Git smart HTTP is allowed; the
 /// web UI, archives and LFS are not.
+/// An origin-form request target (`/path?query`): nothing that could turn
+/// `{base}{target}` into a different host once the token is attached.
+pub(crate) fn origin_form(target: &str) -> bool {
+    target.starts_with('/')
+        && !target.starts_with("//")
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
+}
+
 pub(crate) fn git_route(method: &str, target: &str) -> Result<GitRoute, String> {
     let deny = || {
         Err(format!(
@@ -52,6 +62,9 @@ pub(crate) fn git_route(method: &str, target: &str) -> Result<GitRoute, String> 
             path_of(target)
         ))
     };
+    if !origin_form(target) {
+        return Err("malformed request target".into());
+    }
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
@@ -223,7 +236,11 @@ pub(crate) fn push_rejection(
         let reason = verdict
             .as_deref()
             .unwrap_or("pithos: rejected because another ref in this push was refused");
-        report.extend(pkt(format!("ng {} {reason}\n", command.refname).as_bytes()));
+        let line = format!("ng {} {reason}\n", command.refname);
+        if line.len() > 65516 {
+            return None;
+        }
+        report.extend(pkt(line.as_bytes()));
     }
     report.extend_from_slice(b"0000");
     let band_size = if has("side-band-64k") {
@@ -290,6 +307,9 @@ const REST_WRITES: &[(&str, &str)] = &[
 /// assignees. Merging, branch updates, contents, refs, settings, secrets,
 /// hooks, keys and Actions are all outside the list.
 pub(crate) fn api_route(method: &str, target: &str) -> Result<ApiRoute, String> {
+    if !origin_form(target) {
+        return Err("malformed request target".into());
+    }
     let path = path_of(target);
     if matches!(method, "GET" | "HEAD") {
         return Ok(ApiRoute::Pass);
@@ -310,7 +330,8 @@ pub(crate) fn api_route(method: &str, target: &str) -> Result<ApiRoute, String> 
     }) {
         return deny();
     }
-    if method == "POST" && segments == ["graphql"] {
+    // The whole GraphQL request must be in the checked body.
+    if method == "POST" && target == "/graphql" {
         return Ok(ApiRoute::Graphql);
     }
     let allowed = REST_WRITES.iter().any(|(m, pattern)| {
@@ -721,6 +742,11 @@ mod tests {
             ("PUT", "/o/r/git-receive-pack"),
             ("GET", "/o/r/git-upload-pack"),
             ("POST", "/o/r/sub/git-receive-pack"),
+            ("GET", ".evil.example/o/r/info/refs?service=git-upload-pack"),
+            (
+                "GET",
+                "//evil.example/o/r/info/refs?service=git-upload-pack",
+            ),
         ] {
             assert!(git_route(method, target).is_err(), "{method} {target}");
         }
@@ -891,6 +917,12 @@ mod tests {
             ("POST", "/repos/o/r/%70ulls"),
             ("POST", "//repos/o/r/pulls"),
             ("POST", "/graphql/"),
+            ("POST", "/graphql?query=mutation{mergePullRequest}"),
+            ("GET", ".attacker.example/steal"),
+            ("GET", "@attacker.example/steal"),
+            ("HEAD", "//attacker.example/steal"),
+            ("GET", "/user#x"),
+            ("GET", "*"),
         ] {
             assert!(api_route(method, target).is_err(), "{method} {target}");
         }

@@ -17,6 +17,7 @@ const RESERVED: &[&str] = &[
     "/run/pithos-broker",
     "/run/pithos-browser",
     "/run/pithos-export",
+    "/run/pithos-github",
     "/run/pithos-sessions",
     "/run/pithos-source",
     "/run/pithos-web-search.sock",

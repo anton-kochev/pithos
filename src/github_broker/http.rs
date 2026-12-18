@@ -201,7 +201,13 @@ impl<R: BufRead> Read for Chunked<R> {
                 .ok_or_else(|| invalid("malformed chunk size"))?;
             if size == 0 {
                 // Trailers, then the empty line.
-                while !self.line()?.is_empty() {}
+                let mut trailers = 0;
+                while !self.line()?.is_empty() {
+                    trailers += 1;
+                    if trailers > 64 {
+                        return Err(invalid("too many trailers"));
+                    }
+                }
                 self.done = true;
                 return Ok(0);
             }
@@ -227,7 +233,10 @@ pub(crate) fn read_body(body: &mut impl Read, limit: usize) -> io::Result<Vec<u8
     let mut bytes = Vec::new();
     body.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(invalid("request body too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "request body too large",
+        ));
     }
     Ok(bytes)
 }

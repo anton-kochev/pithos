@@ -203,7 +203,9 @@ unavailable and GitHub works as before.
 with access to **only the repositories Pi should work on**, and these
 repository permissions: **Contents**, **Pull requests** and **Issues**:
 read and write; **Metadata**: read. Give it **no Workflows** permission, so Pi
-can't change GitHub Actions. On the **host**, create the private file:
+can't change GitHub Actions: the broker doesn't look inside pushed commits and
+relies on GitHub for that. Pithos accepts only fine-grained tokens
+(`github_pat_…`), not classic ones. On the **host**, create the private file:
 
 ```bash
 mkdir -p -m 700 "$HOME/.config/pithos/github"
@@ -222,7 +224,8 @@ the directory stays outside every container bind mount. The next Pithos launch
 - **git:** fetch anything; push only to branches matching
   `github.push_branches` in `.pithos` (default `pithos-clone-*`, the
   [`--clone`](#isolated-clones-and-parallel-agents---clone) branches).
-  Deleting branches, pushing tags, signed pushes and Git LFS are refused. Git
+  Force-pushes to those branches are allowed. Deleting branches, pushing
+  tags, signed pushes and Git LFS are refused. Git
   prints the reason next to each refused ref. SSH-style remotes
   (`git@github.com:…`) are rewritten to HTTPS for the run.
 - **REST API:** all reads. Writes only to create and edit pull requests and

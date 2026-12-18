@@ -354,7 +354,7 @@ fn api_merges_and_unlisted_mutations_are_denied() {
         &broker,
         "api.github.com",
         format!(
-            "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: {}\r\n\r\n{query}",
+            "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{query}",
             query.len()
         )
         .as_bytes(),
@@ -370,7 +370,7 @@ fn api_merges_and_unlisted_mutations_are_denied() {
         &broker,
         "api.github.com",
         format!(
-            "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: {}\r\n\r\n{query}",
+            "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{query}",
             query.len()
         )
         .as_bytes(),
@@ -415,4 +415,43 @@ fn stopping_the_broker_closes_its_port() {
         })
         .map_or(true, |line| line.is_empty());
     assert!(refused);
+}
+
+#[test]
+fn targets_that_name_another_host_never_get_the_token() {
+    let (broker, seen) = broker(&[]);
+    for target in [
+        ".attacker.example/steal",
+        "@127.0.0.1:1/x",
+        "//attacker.example/x",
+        "*",
+    ] {
+        for host in ["api.github.com", "github.com"] {
+            let response = exchange(
+                &broker,
+                host,
+                format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{host} {target}: {response}"
+            );
+        }
+    }
+    let query = serde_json::json!({ "query": "{ viewer { login } }" }).to_string();
+    for (target, content_type) in [
+        ("/graphql?query=x", "application/json"),
+        ("/graphql", "text/plain"),
+    ] {
+        let response = exchange(
+            &broker,
+            "api.github.com",
+            format!("POST {target} HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{query}", query.len()).as_bytes(),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 403") || response.starts_with("HTTP/1.1 415"),
+            "{target}: {response}"
+        );
+    }
+    assert!(nothing_sent(&seen));
 }

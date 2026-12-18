@@ -127,6 +127,11 @@ fn parse(fields: &BTreeMap<String, String>) -> Setup {
     match fields.get(TOKEN_KEY) {
         None => Setup::Unconfigured,
         Some(token) if token.is_empty() => Setup::Unconfigured,
+        // Fine-grained tokens only: GitHub enforces their repository scope
+        // and missing Workflows permission, which the broker relies on.
+        Some(token) if !token.starts_with("github_pat_") => Setup::Unavailable(
+            "GITHUB_TOKEN must be a fine-grained token (github_pat_...); see the README",
+        ),
         Some(token) if crate::web_search::secret_value(token) => Setup::Configured(token.clone()),
         Some(_) => Setup::Unavailable("GITHUB_TOKEN is not a plausible token"),
     }
@@ -259,11 +264,15 @@ mod tests {
             Setup::Configured(token) if token == "github_pat_abc"
         ));
         assert!(matches!(
-            parse(&fields(&[("GITHUB_TOKEN", "a\"b")])),
+            parse(&fields(&[("GITHUB_TOKEN", "github_pat_a\"b")])),
             Setup::Unavailable(_)
         ));
         assert!(matches!(
-            parse(&fields(&[("GITHUB_TOKEN", "x"), ("OTHER", "y")])),
+            parse(&fields(&[("GITHUB_TOKEN", "ghp_classic")])),
+            Setup::Unavailable(_)
+        ));
+        assert!(matches!(
+            parse(&fields(&[("GITHUB_TOKEN", "github_pat_x"), ("OTHER", "y")])),
             Setup::Unavailable(_)
         ));
     }

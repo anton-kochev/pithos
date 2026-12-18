@@ -23,7 +23,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_UPLOAD_PACK_BODY: usize = 64 * 1024 * 1024;
+/// How much of a refused push the broker reads before answering anyway.
+const MAX_REFUSED_PUSH_DRAIN: u64 = 4 * 1024 * 1024;
 const MAX_API_BODY: usize = 8 * 1024 * 1024;
 const MAX_GRAPHQL_BODY: usize = 1024 * 1024;
 const MAX_PUSH_COMMANDS: usize = 1024 * 1024;
@@ -248,13 +249,14 @@ type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
 
 fn intercept(mut socket: TcpStream, kind: Kind, shared: &Shared) -> io::Result<()> {
     socket.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    socket.set_read_timeout(Some(IDLE_TIMEOUT))?;
     let connection =
         rustls::ServerConnection::new(Arc::clone(&shared.tls)).map_err(io::Error::other)?;
+    // The handshake and request head keep the short timeout.
     let mut tls = BufReader::new(rustls::StreamOwned::new(connection, socket));
     let Some(head) = http::read_head(&mut tls)? else {
         return Ok(());
     };
+    tls.get_ref().sock.set_read_timeout(Some(IDLE_TIMEOUT))?;
     let result = serve_request(&mut tls, &head, kind, shared);
     let stream = tls.get_mut();
     stream.conn.send_close_notify();
@@ -283,10 +285,12 @@ fn serve_request(
             Err(reason) => deny(tls, kind, 403, &reason),
             Ok(GitRoute::Advertise) => forward(tls, head, kind, shared, Outgoing::Empty),
             Ok(GitRoute::UploadPack) => {
-                let Some(body) = buffered(tls, head, framing, MAX_UPLOAD_PACK_BODY)? else {
-                    return deny(tls, kind, 413, "fetch request too large");
+                send_continue(tls, head)?;
+                let response = {
+                    let mut body = BodyReader::new(&mut *tls, framing);
+                    send_upstream(head, kind, shared, Outgoing::Stream(&mut body))
                 };
-                forward(tls, head, kind, shared, Outgoing::Bytes(body))
+                relay(tls, response)
             }
             Ok(GitRoute::ReceivePack) => receive_pack(tls, head, framing, shared),
         },
@@ -297,13 +301,24 @@ fn serve_request(
                     ApiRoute::Pass => MAX_API_BODY,
                     ApiRoute::Graphql => MAX_GRAPHQL_BODY,
                 };
-                let Some(body) = buffered(tls, head, framing, limit)? else {
-                    return deny(tls, kind, 413, "request body too large");
-                };
                 if route == ApiRoute::Graphql {
                     if let Some(encoding) = encoded(head) {
                         return deny(tls, kind, 415, &encoding);
                     }
+                    let json = head.header("content-type").is_some_and(|value| {
+                        value.split(|b| *b == b';').next().is_some_and(|media| {
+                            media.trim_ascii().eq_ignore_ascii_case(b"application/json")
+                        })
+                    });
+                    if !json {
+                        return deny(tls, kind, 415, "GraphQL requests must be application/json");
+                    }
+                }
+                let body = match buffered(tls, head, framing, limit)? {
+                    Ok(body) => body,
+                    Err((status, reason)) => return deny(tls, kind, status, reason),
+                };
+                if route == ApiRoute::Graphql {
                     if let Err(reason) = policy::graphql_allows(&body) {
                         return deny(tls, kind, 403, &reason);
                     }
@@ -337,23 +352,27 @@ fn send_continue(tls: &mut BufReader<Tls>, head: &Head) -> io::Result<()> {
     Ok(())
 }
 
-/// The whole request body, or `None` when it is over `limit`.
+/// The whole request body, or the status and reason to refuse it with.
 fn buffered(
     tls: &mut BufReader<Tls>,
     head: &Head,
     framing: Framing,
     limit: usize,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Result<Vec<u8>, (u16, &'static str)>> {
+    const TOO_LARGE: (u16, &str) = (413, "request body too large");
     if framing == Framing::Length(0) {
-        return Ok(Some(Vec::new()));
+        return Ok(Ok(Vec::new()));
     }
     if matches!(framing, Framing::Length(length) if length > limit as u64) {
-        return Ok(None);
+        return Ok(Err(TOO_LARGE));
     }
     send_continue(tls, head)?;
     match http::read_body(&mut BodyReader::new(&mut *tls, framing), limit) {
-        Ok(body) => Ok(Some(body)),
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Ok(body) => Ok(Ok(body)),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(Err(TOO_LARGE)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Ok(Err((400, "malformed request body")))
+        }
         Err(error) => Err(error),
     }
 }
@@ -399,7 +418,11 @@ fn receive_pack(
     let verdicts = policy::check_push(&shared.rules, &commands);
     if verdicts.iter().any(Option::is_some) {
         // Read the rest so git sees our answer, not a broken pipe.
-        io::copy(&mut body, &mut io::sink())?;
+        // Bounded: a huge refused push gets its answer, then a closed socket.
+        io::copy(
+            &mut (&mut body).take(MAX_REFUSED_PUSH_DRAIN),
+            &mut io::sink(),
+        )?;
         return match policy::push_rejection(&capabilities, &commands, &verdicts) {
             Some(report) => http::respond(
                 body.get_mut().get_mut(),
@@ -459,9 +482,21 @@ fn send_upstream(
         Kind::Git => &shared.upstream.git,
         Kind::Api => &shared.upstream.api,
     };
+    // Policy already demands an origin-form target; check the result too,
+    // since the token goes to whatever host this URI names.
+    let uri: ureq::http::Uri = format!("{base}{}", head.target)
+        .parse()
+        .map_err(|_| "malformed request target".to_string())?;
+    let expected: ureq::http::Uri = base.parse().map_err(|_| "bad upstream".to_string())?;
+    if !policy::origin_form(&head.target)
+        || uri.scheme() != expected.scheme()
+        || uri.authority() != expected.authority()
+    {
+        return Err("malformed request target".into());
+    }
     let mut request = ureq::http::Request::builder()
         .method(head.method.as_str())
-        .uri(format!("{base}{}", head.target));
+        .uri(uri);
     for (name, value) in &head.headers {
         if !dropped_request_header(name) {
             request = request.header(name.as_str(), value.as_slice());
