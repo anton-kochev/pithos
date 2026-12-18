@@ -8,6 +8,7 @@ pub(super) const VALID_TOP_LEVEL: &[&str] = &[
     "postgres",
     "env",
     "host_access",
+    "github",
 ];
 pub(super) const VALID_EXTRAS: &[&str] = &["apt"];
 pub(super) const VALID_PI: &[&str] = &["version", "extensions"];
@@ -22,6 +23,8 @@ pub enum ConfigError {
     Sessions(String),
     #[error(".pithos host_access: {0}")]
     HostAccess(String),
+    #[error(".pithos github: {0}")]
+    Github(String),
     #[error(".pithos: not valid UTF-8")]
     NotUtf8,
 

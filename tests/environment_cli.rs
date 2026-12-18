@@ -80,8 +80,10 @@ fn launches_do_not_automatically_import_workspace_env() {
                 format!("PI_CODING_AGENT_SESSION_DIR={workspace}/.pi/sessions/--{encoded}--");
             assert!(
                 environment.iter().all(|value| {
-                    matches!(*value, "COLORTERM=truecolor" | "PITHOS_CLIPBOARD_URL")
-                        || (!arguments.contains(&"app") && *value == "PITHOS_WEB_SEARCH_STATUS")
+                    matches!(
+                        *value,
+                        "COLORTERM=truecolor" | "PITHOS_CLIPBOARD_URL" | "PITHOS_GITHUB_STATUS"
+                    ) || (!arguments.contains(&"app") && *value == "PITHOS_WEB_SEARCH_STATUS")
                         || *value == sessions
                         || trust.contains(&value.to_string())
                 }),

@@ -310,6 +310,32 @@ class CloneScriptsTests(unittest.TestCase):
             git(host_repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines(),
         )
 
+    def test_init_points_origin_at_the_sources_github_remote_over_https(self):
+        cases = [
+            ("git@github.com:octo/repo.git", "https://github.com/octo/repo.git"),
+            ("ssh://git@github.com/octo/re.po", "https://github.com/octo/re.po.git"),
+            ("https://github.com/octo/repo", "https://github.com/octo/repo.git"),
+            ("https://gitlab.com/octo/repo.git", None),
+            ("https://github.com/octo/repo/extra", None),
+            ("https://user:pw@github.com/octo/repo.git", None),
+            (None, None),
+        ]
+        for index, (source_url, expected) in enumerate(cases):
+            with self.subTest(source_url=source_url):
+                host_repo = self.root / f"host-origin-{index}"
+                make_repo(host_repo)
+                if source_url:
+                    git(host_repo, "remote", "add", "origin", source_url)
+                clone_ws = self.root / f"clone-origin-{index}"
+                clone_ws.mkdir()
+                self.run_init(host_repo, clone_ws, "pithos-clone-0000000" + str(index))
+                remotes = git(clone_ws, "remote").split()
+                if expected:
+                    self.assertEqual(remotes, ["origin"])
+                    self.assertEqual(git(clone_ws, "remote", "get-url", "origin").strip(), expected)
+                else:
+                    self.assertEqual(remotes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

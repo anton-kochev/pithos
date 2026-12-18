@@ -21,6 +21,7 @@ const CONTROL_DIRS: &[&str] = &[
     ".pithos-home-leases",
     ".docker",
     crate::worktree_trust::CONTROL_DIR,
+    crate::github_broker::ENV_DIR,
 ];
 const PROVIDER: &str = "PITHOS_WEB_SEARCH_PROVIDER";
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
@@ -79,7 +80,7 @@ impl WebConfig {
     }
 }
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -154,90 +155,16 @@ impl Setup {
         let Some(home) = home() else {
             return Ok(Self::Unconfigured);
         };
-        Self::load_from(&home, mounts)
+        match load_private_env(&home, WEB_DIR, mounts) {
+            Ok(PrivateEnv::Missing) => Ok(Self::Unconfigured),
+            Ok(PrivateEnv::Unusable) => Ok(Self::Unavailable),
+            Ok(PrivateEnv::Fields { fields, directory }) => Ok(Self::parse(&fields, directory)),
+            Err(PrivateEnvError::Mounted) => Err(WebConfigError::Mounted),
+            Err(PrivateEnvError::UnsafePath) => Err(WebConfigError::UnsafePath),
+        }
     }
 
-    fn load_from(
-        home: &Path,
-        mounts: impl IntoIterator<Item = impl AsRef<Path>>,
-    ) -> Result<Self, WebConfigError> {
-        let named_path = home.join(WEB_DIR).join(".env");
-        match fs::symlink_metadata(&named_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Unconfigured),
-            Err(_) => return Err(WebConfigError::UnsafePath),
-            Ok(_) => {}
-        }
-        let path = fs::canonicalize(home)
-            .map_err(|_| WebConfigError::UnsafePath)?
-            .join(WEB_DIR)
-            .join(".env");
-        let directory = path.parent().expect("fixed config path has a parent");
-        let exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .map_err(|_| WebConfigError::UnsafePath)?;
-        let covers =
-            |root: &Path, path: &Path| covers(root, path).map_err(|_| WebConfigError::UnsafePath);
-        for source in mounts {
-            let source = fs::canonicalize(source).map_err(|_| WebConfigError::UnsafePath)?;
-            if covers(&source, &path)? || covers(&source, &exe)? || covers(directory, &source)? {
-                return Err(WebConfigError::Mounted);
-            }
-        }
-
-        // The host owns the directory, including the per-run socket names.
-        if !trusted_private_dir(directory) {
-            return Err(WebConfigError::UnsafePath);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|_| WebConfigError::UnsafePath)?;
-        let meta = file.metadata().map_err(|_| WebConfigError::UnsafePath)?;
-        // SAFETY: geteuid takes no pointers and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 || meta.nlink() != 1
-        {
-            return Err(WebConfigError::UnsafePath);
-        }
-        if meta.len() > MAX_CONFIG_BYTES {
-            return Ok(Self::Unavailable);
-        }
-        let mut bytes = Vec::new();
-        if file
-            .take(MAX_CONFIG_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > MAX_CONFIG_BYTES
-        {
-            return Ok(Self::Unavailable);
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Ok(Self::Unavailable);
-        };
-        Ok(Self::parse(text, directory.to_owned()))
-    }
-
-    fn parse(text: &str, socket_parent: PathBuf) -> Self {
-        let mut fields = BTreeMap::new();
-        for line in text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        {
-            let Some((name, value)) = line.split_once('=') else {
-                return Self::Unavailable;
-            };
-            let name = name.trim();
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                || fields.insert(name, value.trim()).is_some()
-            {
-                return Self::Unavailable;
-            }
-        }
+    fn parse(fields: &BTreeMap<String, String>, socket_parent: PathBuf) -> Self {
         let Some(id) = fields.get(PROVIDER).filter(|id| !id.is_empty()) else {
             return Self::Unconfigured;
         };
@@ -247,16 +174,131 @@ impl Setup {
         let Some(key) = fields.get(adapter.key_name()).filter(|key| !key.is_empty()) else {
             return Self::Unconfigured;
         };
-        if key.len() > 1024
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'\'' | b'"' | b'`'))
-        {
+        if !secret_value(key) {
             return Self::Unavailable;
         }
         Self::Configured {
-            service: Box::new(SearchService::new(adapter, (*key).to_owned())),
+            service: Box::new(SearchService::new(adapter, key.clone())),
             socket_parent,
         }
     }
+}
+
+/// A plausible secret: printable ASCII, no quotes, at most 1 KiB.
+pub(crate) fn secret_value(value: &str) -> bool {
+    value.len() <= 1024
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\'' | b'"' | b'`'))
+}
+
+/// A host-owned `KEY=VALUE` file holding a secret Pi must never see.
+pub(crate) enum PrivateEnv {
+    Missing,
+    /// Present and safely stored, but too big or not `KEY=VALUE` lines.
+    Unusable,
+    Fields {
+        fields: BTreeMap<String, String>,
+        /// The canonical private directory holding the file.
+        directory: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrivateEnvError {
+    /// A container bind would expose the file or the pithos executable.
+    Mounted,
+    /// The directory or file is not private to this user.
+    UnsafePath,
+}
+
+/// Load `~/<dir>/.env`: a 0700 directory owned by this user, a 0600 regular
+/// file with one link, outside every bind in `mounts`.
+pub(crate) fn load_private_env(
+    home: &Path,
+    dir: &str,
+    mounts: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<PrivateEnv, PrivateEnvError> {
+    let named_path = home.join(dir).join(".env");
+    match fs::symlink_metadata(&named_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(PrivateEnv::Missing),
+        Err(_) => return Err(PrivateEnvError::UnsafePath),
+        Ok(_) => {}
+    }
+    let path = fs::canonicalize(home)
+        .map_err(|_| PrivateEnvError::UnsafePath)?
+        .join(dir)
+        .join(".env");
+    let directory = path.parent().expect("fixed config path has a parent");
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|_| PrivateEnvError::UnsafePath)?;
+    let covers =
+        |root: &Path, path: &Path| covers(root, path).map_err(|_| PrivateEnvError::UnsafePath);
+    for source in mounts {
+        let source = fs::canonicalize(source).map_err(|_| PrivateEnvError::UnsafePath)?;
+        if covers(&source, &path)? || covers(&source, &exe)? || covers(directory, &source)? {
+            return Err(PrivateEnvError::Mounted);
+        }
+    }
+
+    // The host owns the directory, including any per-run names inside it.
+    if !trusted_private_dir(directory) {
+        return Err(PrivateEnvError::UnsafePath);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|_| PrivateEnvError::UnsafePath)?;
+    let meta = file.metadata().map_err(|_| PrivateEnvError::UnsafePath)?;
+    // SAFETY: geteuid takes no pointers and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
+        return Err(PrivateEnvError::UnsafePath);
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Ok(PrivateEnv::Unusable);
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_CONFIG_BYTES
+    {
+        return Ok(PrivateEnv::Unusable);
+    }
+    let Some(fields) = std::str::from_utf8(&bytes).ok().and_then(parse_fields) else {
+        return Ok(PrivateEnv::Unusable);
+    };
+    Ok(PrivateEnv::Fields {
+        fields,
+        directory: directory.to_owned(),
+    })
+}
+
+/// `KEY=VALUE` lines; blank lines and `#` comments are skipped. `None` for
+/// a malformed line or a repeated key.
+fn parse_fields(text: &str) -> Option<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let (name, value) = line.split_once('=')?;
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || fields
+                .insert(name.to_owned(), value.trim().to_owned())
+                .is_some()
+        {
+            return None;
+        }
+    }
+    Some(fields)
 }

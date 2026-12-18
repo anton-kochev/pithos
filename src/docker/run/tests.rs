@@ -494,6 +494,7 @@ fn assemble_run_args_inherits_clipboard_bridge_url_without_exposing_value() {
             clipboard_url: Some("http://host.docker.internal:49152/token"),
             clipboard_shim: Some(Path::new("/tmp/pithos-xclip")),
             browser: None,
+            github_push_branches: None,
         },
         &[],
     );
@@ -779,4 +780,69 @@ fn personal_instructions_mount_read_only_as_global_agents_file_only_when_present
     assert_eq!(bind.source, file);
     assert_eq!(bind.target, "/home/pi/.pi/agent/AGENTS.md");
     assert!(bind.read_only);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_config_values_stay_out_of_the_docker_argv() {
+    let mut args: Vec<OsString> = [
+        "run",
+        "-e",
+        "GIT_CONFIG_COUNT=1",
+        "-e",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "-e",
+        "GIT_CONFIG_VALUE_0=/w",
+        "img",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let mut env = Vec::new();
+    let pairs = vec![
+        (
+            "http.https://github.com/.proxy".to_string(),
+            "http://pithos:SECRET@h:1".to_string(),
+        ),
+        (
+            "url.https://github.com/.insteadOf".to_string(),
+            "git@github.com:".to_string(),
+        ),
+    ];
+    append_git_config(&mut args, &mut env, &pairs);
+    assert!(
+        args.iter()
+            .all(|arg| !arg.to_string_lossy().contains("SECRET")),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["-e", "GIT_CONFIG_COUNT"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["-e", "GIT_CONFIG_VALUE_1"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["-e", "GIT_CONFIG_KEY_2"]),
+        "{args:?}"
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg == "GIT_CONFIG_KEY_0=safe.directory")
+    );
+    assert!(env.contains(&("GIT_CONFIG_COUNT".into(), "3".into())));
+    assert!(env.contains(&(
+        "GIT_CONFIG_VALUE_1".into(),
+        "http://pithos:SECRET@h:1".into()
+    )));
+    assert!(env.contains(&(
+        "GIT_CONFIG_KEY_2".into(),
+        "url.https://github.com/.insteadOf".into()
+    )));
+    assert_eq!(args.last().map(|a| a.to_str().unwrap()), Some("img"));
+
+    let mut untouched = args.clone();
+    append_git_config(&mut untouched, &mut env, &[]);
+    assert_eq!(untouched, args);
 }
