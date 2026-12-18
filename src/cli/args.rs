@@ -53,6 +53,7 @@ pub(crate) enum Subcommand {
         mode: RunMode,
         target: RunTarget,
         tmux: bool,
+        clone: bool,
     },
     Info,
     SessionsMigrate {
@@ -200,6 +201,7 @@ impl Subcommand {
         let mut mode = RunMode::Default;
         let mut target = RunTarget::Pi(Vec::new());
         let mut tmux = false;
+        let mut clone = false;
         let mut i = 0;
         while i < rest.len() {
             match rest[i].as_str() {
@@ -225,6 +227,7 @@ impl Subcommand {
                     }
                 }
                 "--tmux" => tmux = true,
+                "--clone" => clone = true,
                 "--rebuild" => match mode {
                     RunMode::NoBuild => {
                         return Self::Reject {
@@ -263,6 +266,7 @@ impl Subcommand {
             mode,
             target,
             tmux,
+            clone,
         }
     }
 
@@ -559,6 +563,7 @@ mod tests {
                         RunTarget::Command(expected)
                     },
                     tmux: false,
+                    clone: false,
                 },
                 "host parsing crossed {boundary}"
             );
@@ -607,6 +612,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(vec![]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -631,6 +637,7 @@ mod tests {
                 mode: RunMode::Rebuild,
                 target: RunTarget::Pi(vec![]),
                 tmux: true,
+                clone: false,
             }
         );
     }
@@ -665,6 +672,7 @@ mod tests {
                     "Continue from here".to_string(),
                 ]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -696,6 +704,7 @@ mod tests {
                     "Review this".to_string(),
                 ]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -709,6 +718,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(vec!["--plan".to_string(), "carefully".to_string()]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -729,6 +739,7 @@ mod tests {
                 mode: RunMode::NoBuild,
                 target: RunTarget::Pi(vec!["--session".to_string(), "01a0335e".to_string(),]),
                 tmux: true,
+                clone: false,
             }
         );
     }
@@ -754,6 +765,7 @@ mod tests {
                     "--tmux".to_string(),
                 ]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -767,6 +779,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(vec!["Review this repository".to_string()]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -780,6 +793,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(vec!["--".to_string(), "- bullet point".to_string()]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -793,6 +807,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(vec!["--tmux".to_string(), "--rebuild".to_string(),]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -806,6 +821,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(args(&["--continue"])),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -819,6 +835,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(args(&["--session", "x"])),
                 tmux: true,
+                clone: false,
             }
         );
     }
@@ -832,6 +849,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Pi(args(&["--rebuild"])),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -857,6 +875,7 @@ mod tests {
                     "echo hi".to_string(),
                 ]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -870,6 +889,7 @@ mod tests {
                 mode: RunMode::Default,
                 target: RunTarget::Command(vec!["bash".to_string()]),
                 tmux: true,
+                clone: false,
             }
         );
     }
@@ -887,6 +907,7 @@ mod tests {
                     "- bullet point".to_string(),
                 ]),
                 tmux: false,
+                clone: false,
             }
         );
     }
@@ -1087,5 +1108,39 @@ mod tests {
         // The per-project Dockerfile under .pithos.d/ is never emitted by
         // rebuild-base — locks the short-circuit in main().
         assert!(!Subcommand::RebuildBase.writes_dockerfile());
+    }
+
+    #[test]
+    fn from_args_clone_flag_applies_to_run_and_stays_opaque_after_pi() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--clone", "--tmux", "--pi", "Review"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Pi(args(&["Review"])),
+                tmux: true,
+                clone: true,
+            }
+        );
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "run", "--clone", "--", "bash"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Command(args(&["bash"])),
+                tmux: false,
+                clone: true,
+            }
+        );
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "--pi", "--clone"])),
+            Subcommand::Run {
+                browser: BrowserSelection::Disabled,
+                mode: RunMode::Default,
+                target: RunTarget::Pi(args(&["--clone"])),
+                tmux: false,
+                clone: false,
+            }
+        );
     }
 }

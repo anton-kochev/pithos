@@ -52,7 +52,7 @@ pithos help                                 # full command reference
 pithos version                              # print the pithos version
 ```
 
-Pithos owns `--rebuild`, `--no-build`, `--tmux`, and `--browser[=headless|host]`.
+Pithos owns `--rebuild`, `--no-build`, `--tmux`, `--clone`, and `--browser[=headless|host]`.
 Pi options must come after `--pi`: everything after it is forwarded verbatim to
 Pi, so Pithos also works with flags added by newer Pi versions or extensions.
 Any other option before `--pi` is rejected as an unknown flag (exit 2). Put
@@ -321,6 +321,55 @@ native Linux is not verified yet. For the comparison with other Pi isolation
 options and the planned hardening roadmap, see
 [ADR 0007](docs/adr/0007-isolation-strategy-and-alternatives.md).
 
+### Isolated clones and parallel agents (`--clone`)
+
+`pithos --clone` runs Pi in its own per-run Git clone inside a labeled Docker
+volume (`pithos-clone-<project>-<id>`) on a unique branch
+(`pithos-clone-<id>`), instead of mounting your host checkout read-write. This
+lets you run several Pithos agents on the same project in parallel without them
+stepping on each other's working tree, and keeps your host checkout untouched
+(including `.git/hooks`, `Makefile`, and `package.json`).
+
+- **What goes into the clone:** a short-lived `--network none` init helper
+  clones from a read-only mount of your checkout at its current `HEAD` commit
+  and exits before Pi starts (so Pi never mounts the host checkout or primary
+  `.git`). Uncommitted changes in your host checkout are **not** in the clone,
+  and gitignored/untracked files (`.env`, `node_modules`, `.pi/extensions`,
+  `.pithos`) are not copied. Pithos still reads `.pithos` on the host to pick
+  the image and extensions.
+- **Linked Git worktrees:** `--clone` supports linked worktrees that you have
+  trusted with `pithos worktree trust` (run once from the primary checkout);
+  the primary `.git` is mounted read-only during clone init only. Untrusted
+  linked worktrees are refused with exit 2.
+- **Getting work back on exit:** when the container exits, an isolated
+  `--network none` export helper writes any new commits to
+  `~/.pithos-clones/<project>/<id>/commits.bundle` and any uncommitted changes
+  (staged, unstaged, and untracked files, respecting `.gitignore`) to
+  `~/.pithos-clones/<project>/<id>/uncommitted.patch`, then prints exact
+  `git fetch` / `git switch` / `git apply` commands and removes the clone
+  volume. If export fails (or the run crashes before exit), the labeled clone
+  volume is kept so no work is lost. Note: repo-local Git clean-filter drivers
+  (`.git/config` + `.gitattributes`) can run code during patch export, confined
+  to the `--network none`, capability-less export container that can only write
+  its own export folder.
+- **Cleaning leftovers:** `pithos clean` finds unused leftover clone volumes
+  (skipping volumes attached to live runs), exports each one to
+  `~/.pithos-clones/<project>/<id>/` first, reports what was written, and only
+  offers to delete volumes whose export succeeded.
+- **Sessions and `--continue` / `--resume`:** host `.pi/sessions/` stays
+  read-write at `/run/pithos-sessions`, so session transcripts stay with the
+  project without polluting the clone's working tree. Fresh `--clone` Pi runs
+  automatically pass `--name clone-<id>` (unless you pass `--name`,
+  `--continue`, `--resume`, `--session`, `--fork`, `--no-session`, `--help`,
+  or `--version`) so parallel runs are easy to tell apart in `/resume`. Using
+  `--continue` or `--resume` in `--clone` mode resumes the **conversation**
+  only; the working tree is always a fresh clone from `HEAD`. Reattaching to an
+  old clone volume is out of scope.
+- **Known limitation for parallel runs:** parallel runs on the same project
+  still share `pithos-home-<project>` (so you don't have to `/login` for every
+  clone). Concurrent OAuth token refreshes writing `~/.pi/agent/auth.json` can
+  race; Pithos does not serialize Pi's internal `auth.json` writes.
+
 ### Observing the agent (`--tmux`)
 
 `pithos --tmux` launches pi inside a named tmux session (`pithos`) in the
@@ -466,7 +515,8 @@ Host directories are created with restrictive Unix permissions. The container's
 UID/GID `501:20` must also be able to write there; Pithos never loosens permissions
 or silently falls back to volume storage. Use volume mode if host ownership,
 SELinux, Docker Desktop sharing, network filesystems, or sync software makes the
-bind unsuitable. `pithos clean` remains image-only and does not delete sessions.
+bind unsuitable. `pithos clean` removes images and leftover clone volumes and
+does not delete sessions.
 
 ## Pithos Kit
 

@@ -676,6 +676,7 @@ fn render_with_shared_git(shared_git: Option<&str>) -> Vec<OsString> {
         &[],
         None,
         shared_git,
+        None,
     )
 }
 
@@ -723,6 +724,44 @@ fn render_run_args_drops_capabilities_and_sets_no_new_privileges() {
     assert!(
         args.iter().any(|a| a == "--security-opt=no-new-privileges"),
         "missing --security-opt=no-new-privileges in {args:?}"
+    );
+}
+
+#[test]
+fn render_run_args_for_clone_mounts_named_volume_and_uses_clone_container_name() {
+    let clone = super::super::clone::CloneMount {
+        id: "a7f3c91b",
+        volume: "pithos-clone-demo-a7f3c91b",
+    };
+    let args = render_run_args(
+        "pithos:demo",
+        "demo",
+        Path::new("/src/demo"),
+        1,
+        &[],
+        RunEnvironment::default(),
+        &[],
+        Some("pithos-demo-clone-a7f3c91b-net"),
+        None,
+        Some(clone),
+    );
+    let strs: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    assert!(
+        strs.windows(2)
+            .any(|w| w == ["--name", "pithos-demo-clone-a7f3c91b"]),
+        "missing clone container name in {strs:?}"
+    );
+    assert!(
+        strs.iter().any(|a| a.contains("type=volume")
+            && a.contains("source=pithos-clone-demo-a7f3c91b")
+            && a.contains("target=/src/demo")),
+        "missing clone volume mount in {strs:?}"
+    );
+    assert!(
+        !strs
+            .iter()
+            .any(|a| a.contains("type=bind") && a.contains("source=/src/demo")),
+        "host checkout must not be bind-mounted in clone mode: {strs:?}"
     );
 }
 
