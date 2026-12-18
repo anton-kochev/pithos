@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent `pithos` launches on the same project now serialize startup
+  seeding and extension reconciliation with a lockfile and write
+  `~/.pi/agent/settings.json` atomically, preventing startup races on the
+  shared project home volume.
+
 ### Security
 
 - Main Pi containers now launch with `--cap-drop=ALL` and
