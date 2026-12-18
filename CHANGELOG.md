@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `pithos --clone` runs Pi in a per-run isolated Git clone on its own branch
+  (`pithos-clone-<id>`) so multiple agents can work on the same project in
+  parallel without modifying the host checkout. Supports trusted linked
+  worktrees, keeps `.pi/sessions/` host-backed with automatic `clone-<id>`
+  session names, exports commits (`commits.bundle`) and uncommitted/untracked
+  changes (`uncommitted.patch`) to `~/.pithos-clones/<project>/<id>/` on exit,
+  and teaches `pithos clean` to export leftover clone volumes before offering
+  deletion.
+
 ### Fixed
 
 - Concurrent `pithos` launches on the same project now serialize startup

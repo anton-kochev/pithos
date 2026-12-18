@@ -16,6 +16,9 @@ const RESERVED: &[&str] = &[
     "/etc/pithos",
     "/run/pithos-broker",
     "/run/pithos-browser",
+    "/run/pithos-export",
+    "/run/pithos-sessions",
+    "/run/pithos-source",
     "/run/pithos-web-search.sock",
     "/proc",
     "/sys",
@@ -72,8 +75,32 @@ pub fn covers(root: &Path, path: &Path) -> std::io::Result<bool> {
 /// `--mount` value binding a [`target`]-checked path onto itself. Docker's CSV
 /// quoting keeps spaces, commas, colons and quotes in either half intact.
 pub fn mount(target: &str) -> OsString {
-    let quoted = target.replace('"', "\"\"");
-    format!("type=bind,\"source={quoted}\",\"target={quoted}\"").into()
+    mount_target(target, target)
+}
+
+/// `--mount` value binding `source` onto `target` read-write.
+pub fn mount_target(source: &str, target: &str) -> OsString {
+    let src = source.replace('"', "\"\"");
+    let dst = target.replace('"', "\"\"");
+    format!("type=bind,\"source={src}\",\"target={dst}\"").into()
+}
+
+/// `--mount` value binding `source` onto `target` read-only.
+pub fn mount_readonly(source: &str, target: &str) -> OsString {
+    let src = source.replace('"', "\"\"");
+    let dst = target.replace('"', "\"\"");
+    format!("type=bind,\"source={src}\",\"target={dst}\",readonly").into()
+}
+
+/// `--mount` value attaching a named Docker volume at `target`.
+pub fn volume_mount(volume: &str, target: &str, read_only: bool) -> OsString {
+    let vol = volume.replace('"', "\"\"");
+    let dst = target.replace('"', "\"\"");
+    if read_only {
+        format!("type=volume,\"source={vol}\",\"target={dst}\",readonly").into()
+    } else {
+        format!("type=volume,\"source={vol}\",\"target={dst}\"").into()
+    }
 }
 
 /// `KEY=value` entries that make Git trust exactly this repository even when

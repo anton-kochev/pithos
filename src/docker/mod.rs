@@ -1,4 +1,5 @@
 mod build;
+pub mod clone;
 mod daemon;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod host_guard;

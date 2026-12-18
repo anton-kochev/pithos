@@ -17,6 +17,7 @@ const CONTROL_DIRS: &[&str] = &[
     ".pithos-browser-runs",
     // The dedicated host Chrome profile holds that browser's sign-ins.
     crate::browser::HOST_STATE_DIR,
+    crate::docker::clone::EXPORT_ROOT_DIR,
     ".pithos-home-leases",
     ".docker",
     crate::worktree_trust::CONTROL_DIR,

@@ -18,6 +18,8 @@ pub enum RunError {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[error(transparent)]
     Guard(#[from] super::host_guard::GuardError),
+    #[error(transparent)]
+    Clone(#[from] super::clone::CloneError),
 }
 
 /// Pi's container shares a holder's network namespace, where the host guard
@@ -45,6 +47,9 @@ pub struct RunRequest<'a> {
     pub pithos_repo: Option<&'a Path>,
     pub extensions_manifest: Option<&'a Path>,
     pub environment: RunEnvironment<'a>,
+    /// When set, mounts this per-run clone volume at `workspace` instead of the
+    /// host checkout and binds host sessions at `/run/pithos-sessions`.
+    pub clone: Option<super::clone::CloneMount<'a>>,
     pub command: &'a [String],
 }
 
@@ -99,6 +104,7 @@ pub fn run(
         pithos_repo,
         extensions_manifest,
         environment,
+        clone: None,
         command,
     })
 }
@@ -184,11 +190,12 @@ fn run_inner(
             }
         }
     }
-    // Only Pi launches from a trusted linked worktree share the primary's Git.
+    // Only non-clone Pi launches from a trusted linked worktree share the
+    // primary's Git read-write. Clone launches read it read-only during init.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let shared_git = match pi_args {
-        Some(_) => crate::worktree_trust::shared_git_for(&workspace)?,
-        None => None,
+    let shared_git = match (request.clone, pi_args) {
+        (None, Some(_)) => crate::worktree_trust::shared_git_for(&workspace)?,
+        _ => None,
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let shared_git: Option<std::path::PathBuf> = None;
@@ -232,7 +239,10 @@ fn run_inner(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = pi_args;
-    let holder = GUARDED.then(|| holder_name(request.project, std::process::id()));
+    let holder = GUARDED.then(|| match request.clone {
+        Some(c) => super::clone::holder_name(request.project, c.id),
+        None => holder_name(request.project, std::process::id()),
+    });
     let mut args = render_run_args(
         request.image_tag,
         request.project,
@@ -243,6 +253,7 @@ fn run_inner(
         request.command,
         holder.as_deref(),
         shared_git_target,
+        request.clone,
     );
     if let Some(root) = request.session_root {
         if !root.starts_with(&workspace) {
@@ -250,7 +261,13 @@ fn run_inner(
                 std::io::Error::other("session directory must be inside the workspace").into(),
             );
         }
-        insert_session_dir(&mut args, root, target);
+        if request.clone.is_some() {
+            let mount = crate::sessions::bind_mount(root, super::clone::SESSIONS_TARGET)?;
+            args.splice(1..1, [OsString::from("--mount"), mount]);
+            insert_session_dir(&mut args, Path::new(super::clone::SESSIONS_TARGET), target);
+        } else {
+            insert_session_dir(&mut args, root, target);
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let detach_watch = DetachWatch::capture();
@@ -305,6 +322,11 @@ fn run_inner(
         };
         super::host_guard::HostGuard::start(&spec)?
     };
+    // Verify the clone volume still exists right before spawning Pi so Docker
+    // cannot silently auto-create an empty volume if something removed it.
+    if let Some(c) = request.clone {
+        super::clone::verify_volume_exists(c.volume)?;
+    }
     // Stdio::inherit is the default; be explicit so a future refactor
     // pulling in stream_lines for "consistency with build" doesn't
     // accidentally swallow the user's TTY.
@@ -344,8 +366,17 @@ fn run_inner(
     }
     let status = command.status()?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if matches!(&web_session, Some(crate::web_search::WebSession::Ready(_))) {
-        detach_watch.wait_while_present(status, &args);
+    {
+        let search_ready = matches!(&web_session, Some(crate::web_search::WebSession::Ready(_)));
+        let reason = match (search_ready, request.clone.is_some()) {
+            (true, true) => Some("search and clone export"),
+            (true, false) => Some("search"),
+            (false, true) => Some("clone export"),
+            (false, false) => None,
+        };
+        if let Some(reason) = reason {
+            detach_watch.wait_while_present(status, &args, reason);
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     drop(web_session);
@@ -377,11 +408,18 @@ impl DetachWatch {
 
     /// The Docker client can detach without stopping Pi. Keep the host
     /// capability open while an unchanged selection still shows the run.
-    fn wait_while_present(&self, status: std::process::ExitStatus, args: &[OsString]) {
+    fn wait_while_present(
+        &self,
+        status: std::process::ExitStatus,
+        args: &[OsString],
+        reason: &str,
+    ) {
         if !status.success() || self.verify(args) != ContainerEvidence::Present {
             return;
         }
-        eprintln!("Docker detached; Pithos will keep search available until the container exits.");
+        eprintln!(
+            "Docker detached; Pithos will keep {reason} available until the container exits."
+        );
         while self.verify(args) == ContainerEvidence::Present {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
@@ -770,6 +808,7 @@ fn assemble_run_args(
             .then(|| holder_name(project, std::process::id()))
             .as_deref(),
         None,
+        None,
     )
 }
 
@@ -867,8 +906,12 @@ fn render_run_args(
     cmd: &[String],
     holder: Option<&str>,
     shared_git: Option<&str>,
+    clone: Option<super::clone::CloneMount<'_>>,
 ) -> Vec<OsString> {
-    let container_name = format!("pithos-{project}-{pid}");
+    let container_name = match clone {
+        Some(c) => super::clone::container_name(project, c.id),
+        None => format!("pithos-{project}-{pid}"),
+    };
     let volume = format!("pithos-home-{project}");
     // `run_request` admits only `workspace::target`-checked paths.
     let workdir = workspace.to_string_lossy();
@@ -886,13 +929,17 @@ fn render_run_args(
         Some(holder) => args.extend(["--network".into(), format!("container:{holder}").into()]),
         None => args.extend(holder_network_options(project, environment)),
     }
+    let workspace_mount = match clone {
+        Some(c) => super::workspace::volume_mount(c.volume, &workdir, false),
+        None => super::workspace::mount(&workdir),
+    };
     args.extend([
         "--cap-drop=ALL".into(),
         "--security-opt=no-new-privileges".into(),
         "--user".into(),
         "501:20".into(),
         "--mount".into(),
-        super::workspace::mount(&workdir),
+        workspace_mount,
     ]);
     if let Some(common) = shared_git {
         // Same-path, read-write: the worktree's `.git` pointer names this path.

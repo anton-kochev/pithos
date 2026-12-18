@@ -86,10 +86,167 @@ fn summarize_removal_outcome(results: &[Result<String, String>]) -> (u8, Vec<Str
     }
 }
 
-/// Impure wrapper: list candidates, decide, prompt, remove. Best-effort
-/// removal — keeps going past failures, reports each, exits 1 if any failed.
-/// Empty list → "No images to clean." exit 0. User says no → "aborted." exit 0.
+struct ExportedClones {
+    exported: Vec<(
+        pithos::docker::clone::CloneVolume,
+        pithos::docker::clone::CloneExport,
+    )>,
+    kept: Vec<(pithos::docker::clone::CloneVolume, String)>,
+}
+
+/// Pure: partition leftover clone export outcomes into volumes that are safe
+/// to offer for deletion vs. volumes that failed export and must be kept.
+fn partition_exported_clones(
+    outcomes: Vec<(
+        pithos::docker::clone::CloneVolume,
+        Result<pithos::docker::clone::CloneExport, String>,
+    )>,
+) -> ExportedClones {
+    let mut exported = Vec::new();
+    let mut kept = Vec::new();
+    for (vol, outcome) in outcomes {
+        match outcome {
+            Ok(export) => exported.push((vol, export)),
+            Err(err) => kept.push((vol, err)),
+        }
+    }
+    ExportedClones { exported, kept }
+}
+
+/// Export every unused leftover clone volume first, report what was written,
+/// and offer to remove only volumes whose export succeeded. Failed exports keep
+/// their volume so unexported work is never dropped.
+fn clean_clone_volumes(style: Style) -> u8 {
+    let all_volumes = match pithos::docker::clone::list_clone_volumes() {
+        Ok(v) => v,
+        Err(e) => {
+            narrate(style, "» ERROR:", &format!("{e}"));
+            return 1;
+        }
+    };
+    let unused = match pithos::docker::clone::filter_unused_volumes(
+        all_volumes,
+        pithos::docker::clone::is_volume_in_use,
+        |vol| {
+            pithos::docker::clone::export_dir(&vol.project, &vol.id)
+                .is_ok_and(|dir| pithos::docker::clone::is_lease_active(&dir))
+        },
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            narrate(style, "» ERROR:", &format!("{e}"));
+            return 1;
+        }
+    };
+    if unused.is_empty() {
+        return 0;
+    }
+
+    narrate(
+        style,
+        "» clone:",
+        &format!(
+            "Found {} leftover clone volume(s); exporting before removal...",
+            unused.len()
+        ),
+    );
+    let mut outcomes = Vec::with_capacity(unused.len());
+    for vol in unused {
+        let Some(image) = pithos::docker::clone::pick_export_image(&vol) else {
+            outcomes.push((
+                vol,
+                Err("no local Pithos image available to export this clone".into()),
+            ));
+            continue;
+        };
+        let base_sha = match pithos::docker::clone::export_dir(&vol.project, &vol.id)
+            .and_then(|dir| pithos::docker::clone::read_lease(&dir))
+        {
+            Ok(Some(lease)) => match lease.base_sha {
+                Some(sha) if pithos::docker::clone::is_valid_sha(&sha) => sha,
+                _ => {
+                    outcomes.push((
+                        vol,
+                        Err("host lease has no valid base SHA; cannot safely export".into()),
+                    ));
+                    continue;
+                }
+            },
+            Ok(None) => {
+                outcomes.push((
+                    vol,
+                    Err("host lease file missing; cannot determine trusted base SHA".into()),
+                ));
+                continue;
+            }
+            Err(e) => {
+                outcomes.push((vol, Err(format!("cannot read host lease: {e}"))));
+                continue;
+            }
+        };
+        let res = pithos::docker::clone::export_clone_volume(
+            &image,
+            &vol.name,
+            &vol.project,
+            &vol.id,
+            &vol.workspace,
+            &base_sha,
+        )
+        .map_err(|e| e.to_string());
+        outcomes.push((vol, res));
+    }
+
+    let ExportedClones { exported, kept } = partition_exported_clones(outcomes);
+    let mut had_err = false;
+    for (vol, export) in &exported {
+        narrate(style, "» clone:", &format!("  {}", vol.name));
+        for line in pithos::docker::clone::format_export_instructions(export) {
+            narrate(style, "» clone:", &format!("    {line}"));
+        }
+    }
+    for (vol, err) in &kept {
+        had_err = true;
+        narrate(
+            style,
+            "» ERROR:",
+            &format!("cannot export {} ({err}); keeping volume", vol.name),
+        );
+    }
+
+    if !exported.is_empty() {
+        let prompt = format!("Remove {} exported clone volume(s)? [y/N]:", exported.len());
+        if prompt_confirm(&prompt, style) {
+            let mut results: Vec<Result<String, String>> = Vec::with_capacity(exported.len());
+            for (vol, _) in &exported {
+                match pithos::docker::clone::remove_volume(&vol.name) {
+                    Ok(()) => {
+                        if let Ok(dir) = pithos::docker::clone::export_dir(&vol.project, &vol.id) {
+                            pithos::docker::clone::remove_lease_and_empty_dir(&dir);
+                        }
+                        results.push(Ok(vol.name.clone()));
+                    }
+                    Err(e) => results.push(Err(format!("cannot remove {}: {e}", vol.name))),
+                }
+            }
+            let (code, lines) = summarize_removal_outcome(&results);
+            for line in lines {
+                narrate(style, "»", &line);
+            }
+            if code != 0 {
+                had_err = true;
+            }
+        } else {
+            narrate(style, "»", "kept exported clone volume(s).");
+        }
+    }
+
+    u8::from(had_err)
+}
+
+/// Impure wrapper: export/clean leftover clone volumes first (while images are
+/// still present to run the export helper), then list/prompt/remove images.
 pub(crate) fn run_clean(all: bool, style: Style) -> ExitCode {
+    let clone_code = clean_clone_volumes(style);
     let dangling = match pithos::docker::list_dangling_pithos_images() {
         Ok(v) => v,
         Err(e) => {
@@ -113,7 +270,7 @@ pub(crate) fn run_clean(all: bool, style: Style) -> ExitCode {
     let candidates = match decision {
         CleanDecision::Nothing => {
             narrate(style, "»", "No images to clean.");
-            return ExitCode::SUCCESS;
+            return ExitCode::from(clone_code);
         }
         CleanDecision::Prompt(c) => c,
     };
@@ -126,7 +283,7 @@ pub(crate) fn run_clean(all: bool, style: Style) -> ExitCode {
     let prompt = format!("Remove {} image(s)? [y/N]:", candidates.len());
     if !prompt_confirm(&prompt, style) {
         narrate(style, "»", "aborted.");
-        return ExitCode::SUCCESS;
+        return ExitCode::from(clone_code);
     }
 
     let mut results: Vec<Result<String, String>> = Vec::with_capacity(candidates.len());
@@ -145,7 +302,7 @@ pub(crate) fn run_clean(all: bool, style: Style) -> ExitCode {
     for line in lines {
         narrate(style, "»", &line);
     }
-    ExitCode::from(code)
+    ExitCode::from(if code != 0 || clone_code != 0 { 1 } else { 0 })
 }
 
 #[cfg(test)]
@@ -307,5 +464,37 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("ERROR: nope")));
         assert!(lines.iter().any(|l| l.contains("removed pithos:c")));
         assert!(!lines.iter().any(|l| l.contains("done.")));
+    }
+
+    #[test]
+    fn partition_exported_clones_keeps_failed_volumes_out_of_delete_list() {
+        let vol = |id: &str| pithos::docker::clone::CloneVolume {
+            name: format!("pithos-clone-demo-{id}"),
+            project: "demo".into(),
+            id: id.into(),
+            workspace: "/src/demo".into(),
+            image: "pithos:demo".into(),
+        };
+        let export = |id: &str| pithos::docker::clone::CloneExport {
+            id: id.into(),
+            base_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: format!("pithos-clone-{id}"),
+            has_head_commits: true,
+            exported_refs: vec![format!("pithos-clone-{id}")],
+            commit_count: 1,
+            bundle_path: Some(std::path::PathBuf::from("/tmp/commits.bundle")),
+            patch_path: None,
+        };
+        let ExportedClones {
+            exported: safe,
+            kept,
+        } = partition_exported_clones(vec![
+            (vol("11111111"), Ok(export("11111111"))),
+            (vol("22222222"), Err("missing image".into())),
+        ]);
+        assert_eq!(safe.len(), 1);
+        assert_eq!(safe[0].0.id, "11111111");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0.id, "22222222");
     }
 }

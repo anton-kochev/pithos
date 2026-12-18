@@ -155,8 +155,12 @@ pub(crate) fn launch(subcommand: Subcommand) -> ExitCode {
     match subcommand {
         Subcommand::Build { rebuild, .. } => run_build(inputs, rebuild, style),
         Subcommand::Run {
-            mode, target, tmux, ..
-        } => run_run(inputs, mode, &target, tmux, style),
+            mode,
+            target,
+            tmux,
+            clone,
+            ..
+        } => run_run(inputs, mode, &target, tmux, clone, style),
         Subcommand::Info => run_info(&cwd, &yaml, &pithos_bytes, &dockerfile_content, style),
         Subcommand::SessionsMigrate { merge } => match pithos::sessions::migrate(&cwd, merge) {
             Ok(()) => ExitCode::SUCCESS,

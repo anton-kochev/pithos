@@ -17,13 +17,13 @@ pub(crate) fn help_text() -> String {
            info           Print project config, fingerprint, and image status\n  \
            sessions migrate [--merge]  Copy legacy volume sessions to the project\n  \
            worktree trust | untrust    Allow or revoke shared Git for linked worktrees (run in the primary checkout)\n  \
-           clean          Remove dangling pithos images (or all with --all)\n  \
+           clean          Remove dangling pithos images (or all with --all) and leftover clone volumes\n  \
            rebuild-base   Build Dockerfile.base into local :base for dev iteration\n  \
            help           Print this help\n  \
            version        Print the pithos version\n\
          \n\
          Options:\n  \
-           run:    --rebuild, --no-build, --tmux, --browser[=headless|host], --pi <args...>, -- <cmd...>\n  \
+           run:    --rebuild, --no-build, --tmux, --clone, --browser[=headless|host], --pi <args...>, -- <cmd...>\n  \
            build:  --rebuild, --browser[=headless|host]\n  \
                    Browser is invocation-scoped and default-disabled. --browser selects headless\n  \
                    (sandboxed Chromium); --browser=host drives a dedicated Chrome on this Mac.\n  \
@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn help_text_documents_pithos_and_pi_arguments() {
         let t = help_text();
-        for flag in ["--rebuild", "--no-build", "--tmux", "--pi"] {
+        for flag in ["--rebuild", "--no-build", "--tmux", "--clone", "--pi"] {
             assert!(t.contains(flag), "help missing pithos option {flag}: {t}");
         }
         for flag in ["--session", "--fork", "--provider", "--model"] {

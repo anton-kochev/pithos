@@ -51,19 +51,29 @@ fn pi_argv(args: &[String]) -> Vec<String> {
 }
 
 /// Pick the argv `docker run` appends after the image tag.
-fn effective_command(target: &RunTarget, browser: BrowserSelection) -> Vec<String> {
+fn effective_command(
+    target: &RunTarget,
+    browser: BrowserSelection,
+    clone_id: Option<&str>,
+) -> Vec<String> {
     match target {
-        RunTarget::Pi(args) if browser.mode().is_some() => {
-            // Explicit extension options precede the opaque tail: a user's `--`
-            // must not turn our option into prompt text. Materialize even bare Pi.
-            let mut tail = vec![
-                "--extension".to_owned(),
-                pithos::browser::command::LEGACY_EXTENSION.to_owned(),
-            ];
+        RunTarget::Pi(args) => {
+            let mut tail = Vec::new();
+            if browser.mode().is_some() {
+                // Explicit extension options precede the opaque tail: a user's `--`
+                // must not turn our option into prompt text. Materialize even bare Pi.
+                tail.push("--extension".to_owned());
+                tail.push(pithos::browser::command::LEGACY_EXTENSION.to_owned());
+            }
+            if let Some(id) = clone_id {
+                if pithos::docker::clone::should_auto_name(args) {
+                    tail.push("--name".to_owned());
+                    tail.push(pithos::docker::clone::session_name(id));
+                }
+            }
             tail.extend_from_slice(args);
             pi_argv(&tail)
         }
-        RunTarget::Pi(args) => pi_argv(args),
         RunTarget::Command(cmd) => cmd.clone(),
     }
 }
@@ -94,8 +104,23 @@ pub(crate) fn run_run(
     mode: RunMode,
     target: &RunTarget,
     tmux: bool,
+    clone: bool,
     style: Style,
 ) -> ExitCode {
+    let cwd = inputs.cwd;
+    // Validate local Git source (including linked-worktree trust) before
+    // building images or starting browser/host services.
+    let local_clone_source = if clone {
+        match pithos::docker::clone::resolve_local_source(cwd) {
+            Ok(src) => Some(src),
+            Err(e) => {
+                narrate(style, "» ERROR:", &e.to_string());
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
     let ensured = match ensure_image(inputs, mode, style) {
         Ok(e) => e,
         Err(code) => return code,
@@ -134,7 +159,6 @@ pub(crate) fn run_run(
         }
         None => None,
     };
-    let cwd = inputs.cwd;
     let session_root = match pithos::config::session_storage(inputs.yaml).expect("validated config")
     {
         pithos::config::SessionStorage::Volume => None,
@@ -184,7 +208,49 @@ pub(crate) fn run_run(
         .chain(clipboard_bridge.as_ref().map(|bridge| bridge.port()))
         .collect();
 
-    let command = effective_command(target, inputs.browser);
+    // Create and initialize the per-run clone volume right before container
+    // launch (after image, browser, session, and bridge setup succeed) so there
+    // are no early-return cleanup paths and minimal unattached-volume time.
+    let active_clone = if let Some(local_src) = &local_clone_source {
+        let id = match pithos::docker::clone::generate_clone_id() {
+            Ok(id) => id,
+            Err(e) => {
+                narrate(style, "» ERROR:", &format!("clone: {e}"));
+                return ExitCode::from(1);
+            }
+        };
+        let workdir = match pithos::docker::workspace::target(&local_src.checkout) {
+            Ok(path) => path,
+            Err(e) => {
+                narrate(style, "» ERROR:", &e.to_string());
+                return ExitCode::from(2);
+            }
+        };
+        let source = local_src.as_source();
+        match pithos::docker::clone::create_and_init_clone(
+            &ensured.tag,
+            &ensured.project,
+            &id,
+            &source,
+            workdir,
+        ) {
+            Ok((volume, branch, base_sha, lease_dir)) => {
+                for line in pithos::docker::clone::startup_warning(&base_sha, &branch) {
+                    narrate(style, "» clone:", &line);
+                }
+                Some((id, volume, workdir.to_owned(), base_sha, lease_dir))
+            }
+            Err(e) => {
+                narrate(style, "» ERROR:", &e.to_string());
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let clone_id = active_clone.as_ref().map(|(id, ..)| id.as_str());
+    let command = effective_command(target, inputs.browser, clone_id);
 
     // When --tmux is set, run the effective command inside a named tmux
     // session so a second terminal can attach and co-drive it. The wrapper
@@ -192,19 +258,18 @@ pub(crate) fn run_run(
     // Pi launch argv inside `tmux_wrap`.
     let wrapped;
     let effective_cmd: &[String] = if tmux {
+        let attach_name = browser_run
+            .as_ref()
+            .map(|run| run.dev_name())
+            .unwrap_or_else(|| match clone_id {
+                Some(id) => pithos::docker::clone::container_name(&ensured.project, id),
+                None => format!("pithos-{}-{}", ensured.project, std::process::id()),
+            });
         narrate(
             style,
             "» tmux:",
             &format!(
-                "observe from another terminal: docker exec -it {} tmux attach -t pithos",
-                browser_run
-                    .as_ref()
-                    .map(|run| run.dev_name())
-                    .unwrap_or_else(|| format!(
-                        "pithos-{}-{}",
-                        ensured.project,
-                        std::process::id()
-                    ))
+                "observe from another terminal: docker exec -it {attach_name} tmux attach -t pithos"
             ),
         );
         wrapped = pithos::docker::tmux_wrap(&command);
@@ -213,6 +278,9 @@ pub(crate) fn run_run(
         &command
     };
 
+    let clone_mount = active_clone
+        .as_ref()
+        .map(|(id, volume, ..)| pithos::docker::clone::CloneMount { id, volume });
     let request = pithos::docker::RunRequest {
         image_tag: &ensured.tag,
         project: &ensured.project,
@@ -226,19 +294,65 @@ pub(crate) fn run_run(
             clipboard_shim: clipboard_bridge.as_ref().map(|bridge| bridge.shim_path()),
             browser: browser_run.as_ref(),
         },
+        clone: clone_mount,
         command: effective_cmd,
     };
     let result = match target {
         RunTarget::Pi(tail) => pithos::docker::run_pi_request(request, tail),
         RunTarget::Command(_) => pithos::docker::run_request(request),
     };
-    match result {
+    // Tear down browser containers (which may still hold the clone volume on
+    // sidecar failure), clipboard bridge, and per-run files before exporting
+    // and removing the clone volume.
+    drop((browser_run, clipboard_bridge, files));
+
+    let missing_clone_volume = matches!(&result, Err(pithos::docker::RunError::Clone(_)));
+    let exit_code = match result {
         Ok(status) => ExitCode::from(exit_code_from_status(status)),
         Err(e) => {
             narrate(style, "» ERROR:", &e.to_string());
             ExitCode::from(1)
         }
+    };
+    if let Some((id, volume, workdir, base_sha, lease_dir)) = active_clone {
+        if missing_clone_volume {
+            pithos::docker::clone::remove_lease_and_empty_dir(&lease_dir);
+            return exit_code;
+        }
+        match pithos::docker::clone::export_clone_volume(
+            &ensured.tag,
+            &volume,
+            &ensured.project,
+            &id,
+            &workdir,
+            &base_sha,
+        ) {
+            Ok(export) => {
+                for line in pithos::docker::clone::format_export_instructions(&export) {
+                    narrate(style, "» clone:", &line);
+                }
+                match pithos::docker::clone::remove_volume(&volume) {
+                    Ok(()) => pithos::docker::clone::remove_lease_and_empty_dir(&lease_dir),
+                    Err(e) => {
+                        narrate(
+                            style,
+                            "» clone:",
+                            &format!("exported, but could not remove volume {volume}: {e}"),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                narrate(
+                    style,
+                    "» ERROR:",
+                    &format!("{e}; keeping clone volume {volume} so no work is lost"),
+                );
+                return ExitCode::from(1);
+            }
+        }
     }
+    exit_code
 }
 
 #[cfg(test)]
@@ -279,7 +393,7 @@ mod tests {
                 args(&["-ne", "--", "--extension", "this is prompt text"]),
             ] {
                 let target = RunTarget::Pi(tail.clone());
-                let command = effective_command(&target, BrowserSelection::Enabled(mode));
+                let command = effective_command(&target, BrowserSelection::Enabled(mode), None);
                 let mut expected: Vec<String> = pithos::dockerfile::PI_LAUNCH_ARGV
                     .iter()
                     .map(|s| s.to_string())
@@ -300,7 +414,7 @@ mod tests {
     fn browser_does_not_change_explicit_container_commands() {
         let target = RunTarget::Command(args(&["bash", "-lc", "echo hi"]));
         assert_eq!(
-            effective_command(&target, BrowserSelection::Enabled(BrowserMode::Host)),
+            effective_command(&target, BrowserSelection::Enabled(BrowserMode::Host), None),
             args(&["bash", "-lc", "echo hi"])
         );
     }
@@ -329,7 +443,7 @@ mod tests {
     fn effective_command_materializes_pi_target() {
         let target = RunTarget::Pi(vec!["--continue".to_string()]);
 
-        let command = effective_command(&target, BrowserSelection::Disabled);
+        let command = effective_command(&target, BrowserSelection::Disabled, None);
 
         assert_eq!(command.last().unwrap(), "--continue");
         assert_eq!(
@@ -347,7 +461,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            effective_command(&target, BrowserSelection::Disabled),
+            effective_command(&target, BrowserSelection::Disabled, None),
             vec!["bash".to_string(), "-lc".to_string(), "echo hi".to_string(),]
         );
     }
@@ -355,10 +469,43 @@ mod tests {
     #[test]
     fn pi_arguments_survive_tmux_wrapper() {
         let target = RunTarget::Pi(vec!["--fork".to_string(), "01a0335e".to_string()]);
-        let command = effective_command(&target, BrowserSelection::Disabled);
+        let command = effective_command(&target, BrowserSelection::Disabled, None);
 
         let wrapped = pithos::docker::tmux_wrap(&command);
 
         assert_eq!(&wrapped[wrapped.len() - 2..], &["--fork", "01a0335e"]);
+    }
+
+    #[test]
+    fn clone_pi_command_auto_names_new_sessions_before_opaque_tail() {
+        let target = RunTarget::Pi(args(&["--model", "gpt-5", "--", "--name", "prompt"]));
+        let command = effective_command(&target, BrowserSelection::Disabled, Some("a7f3c91b"));
+        assert!(
+            command
+                .windows(2)
+                .any(|w| w == ["--name", "clone-a7f3c91b"]),
+            "missing auto-name in {command:?}"
+        );
+        let name_pos = command.iter().position(|a| a == "--name").unwrap();
+        let model_pos = command.iter().position(|a| a == "--model").unwrap();
+        assert!(name_pos < model_pos);
+
+        // Skips auto-naming when user passes --continue, --resume, --name, etc.
+        for tail in [
+            args(&["--continue"]),
+            args(&["--resume"]),
+            args(&["--name", "my-run"]),
+            args(&["--help"]),
+        ] {
+            let cmd = effective_command(
+                &RunTarget::Pi(tail),
+                BrowserSelection::Disabled,
+                Some("a7f3c91b"),
+            );
+            assert!(
+                !cmd.iter().any(|a| a == "clone-a7f3c91b"),
+                "unexpected auto-name in {cmd:?}"
+            );
+        }
     }
 }
