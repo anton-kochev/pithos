@@ -290,6 +290,26 @@ fn allowed_pushes_stream_the_whole_body_upstream() {
 }
 
 #[test]
+fn fetches_stream_the_whole_body_upstream() {
+    let (broker, seen) = broker(&[]);
+    let body = b"0011command=fetch0001000ddone\n0000".repeat(4096);
+    let mut request = b"POST /o/r.git/git-upload-pack HTTP/1.1\r\nHost: github.com\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-git-upload-pack-request\r\n\r\n".to_vec();
+    request.extend(chunked(&body));
+    let response = exchange(&broker, "github.com", &request);
+    assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+    let upstream = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upstream.target, "/o/r.git/git-upload-pack");
+    assert_eq!(upstream.body, body);
+    assert_eq!(
+        upstream.header("authorization"),
+        Some(format!(
+            "Basic {}",
+            http::base64(format!("x-access-token:{SECRET}").as_bytes())
+        ))
+    );
+}
+
+#[test]
 fn refused_pushes_are_reported_per_ref_and_never_sent() {
     let (broker, seen) = broker(&["pithos-clone-*"]);
     for refname in ["refs/heads/main", "refs/tags/v1"] {
@@ -397,6 +417,25 @@ fn smuggling_shaped_requests_are_refused() {
         b"POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(response.starts_with("HTTP/1.1 415"), "{response}");
+    assert!(nothing_sent(&seen));
+}
+
+#[test]
+fn oversized_bodies_get_413_and_malformed_ones_400() {
+    let (broker, seen) = broker(&[]);
+    // A declared length over the limit is refused before any body is read.
+    let response = exchange(
+        &broker,
+        "api.github.com",
+        format!("POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", MAX_GRAPHQL_BODY + 1).as_bytes(),
+    );
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+    let response = exchange(
+        &broker,
+        "api.github.com",
+        b"POST /repos/o/r/pulls HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n{}\r\n0\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     assert!(nothing_sent(&seen));
 }
 

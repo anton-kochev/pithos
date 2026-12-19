@@ -261,10 +261,27 @@ class CloneScriptsTests(unittest.TestCase):
         (clone_ws / "sha256.txt").write_text("sha256 commit\n")
         git(clone_ws, "add", "sha256.txt")
         git(clone_ws, "commit", "-m", "commit in a sha256 repo")
+        (clone_ws / "sha256.txt").write_text("uncommitted on top\n")
 
-        reply = self.run_export(clone_ws, self.root / "export-sha256", base_sha, target_branch)
+        export_dir = self.root / "export-sha256"
+        reply = self.run_export(clone_ws, export_dir, base_sha, target_branch)
         self.assertTrue(reply["has_bundle"])
+        self.assertTrue(reply["has_patch"])
         self.assertEqual(reply["commit_count"], 1)
+
+        receiver = self.root / "receiver-sha256"
+        git(self.root, "clone", str(host_repo), str(receiver))
+        self.assertEqual(git(receiver, "rev-parse", "--show-object-format").strip(), "sha256")
+        git(
+            receiver,
+            "fetch",
+            str(export_dir / "commits.bundle"),
+            f"{target_branch}:{target_branch}",
+        )
+        git(receiver, "switch", target_branch)
+        self.assertEqual((receiver / "sha256.txt").read_text(), "sha256 commit\n")
+        git(receiver, "apply", str(export_dir / "uncommitted.patch"))
+        self.assertEqual((receiver / "sha256.txt").read_text(), "uncommitted on top\n")
 
     def test_init_clones_linked_worktree_from_readonly_source_and_shared_git(self):
         primary = self.root / "primary"

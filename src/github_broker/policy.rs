@@ -868,6 +868,21 @@ mod tests {
     }
 
     #[test]
+    fn rejections_too_long_for_one_packet_fall_back_to_an_http_error() {
+        let commands = vec![PushCommand {
+            old: A.into(),
+            new: B.into(),
+            refname: format!("refs/heads/{}", "x".repeat(65_520)),
+        }];
+        let verdicts = check_push(&rules(), &commands);
+        assert!(verdicts[0].is_some());
+        assert_eq!(
+            push_rejection(&["report-status".to_string()], &commands, &verdicts),
+            None
+        );
+    }
+
+    #[test]
     fn rest_reads_pass_and_writes_follow_the_list() {
         for target in [
             "/repos/o/r/pulls/1/merge",

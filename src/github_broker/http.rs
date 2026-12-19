@@ -382,7 +382,35 @@ mod tests {
         let mut short = BodyReader::new(io::Cursor::new(b"ab".to_vec()), Framing::Length(3));
         assert!(read_body(&mut short, 100).is_err());
         let mut big = BodyReader::new(io::Cursor::new(b"abcd".to_vec()), Framing::Length(4));
-        assert!(read_body(&mut big, 3).is_err());
+        assert_eq!(
+            read_body(&mut big, 3).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        let mut big = BodyReader::new(
+            io::Cursor::new(b"4\r\nabcd\r\n0\r\n\r\n".to_vec()),
+            Framing::Chunked,
+        );
+        assert_eq!(
+            read_body(&mut big, 3).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        let mut bad = BodyReader::new(io::Cursor::new(b"zz\r\n".to_vec()), Framing::Chunked);
+        assert_eq!(
+            read_body(&mut bad, 100).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn chunked_trailers_are_capped() {
+        let body = |count: usize| {
+            let mut raw = b"1\r\na\r\n0\r\n".to_vec();
+            raw.extend(b"T: x\r\n".repeat(count));
+            raw.extend(b"\r\n");
+            BodyReader::new(io::Cursor::new(raw), Framing::Chunked)
+        };
+        assert_eq!(read_body(&mut body(64), 100).unwrap(), b"a");
+        assert!(read_body(&mut body(65), 100).is_err());
     }
 
     #[test]
