@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Host-held LLM credential broker (macOS): with OAuth logins imported via
+  `pithos auth import [path | --from-project]`, Pi's `openai`, `openai-codex`,
+  and `google-ai-ultra` credentials stay on your Mac under
+  `~/.config/pithos/llm/auth.json`. A per-run host HTTPS proxy refreshes
+  expiring tokens behind a file lock (including Google AI Ultra DPoP signing,
+  eliminating parallel `--clone` refresh races), injects real credentials only
+  on exact inference endpoints, streams SSE responses, returns `426` on Codex
+  WebSocket upgrades for automatic SSE fallback, and blind-tunnels other public
+  `:443` traffic under a separate 256-connection cap.
+- `pithos auth import [path | --from-project] [--provider <name>] [--yes]`,
+  `pithos auth status`, and `pithos auth logout <provider>` to manage host-held
+  LLM credentials (displaying account identities and asking for confirmation
+  before importing, and reading project volumes via the trusted base image),
+  plus host LLM credential status in `pithos info`.
+
+### Security
+
+- With the LLM broker on, container startup strips real OAuth credentials for
+  brokered providers from `~/.pi/agent/auth.json` (and legacy `oauth.json`) in
+  the project volume, installs synthetic placeholders (preserving unbrokered
+  providers), and reminds you to revoke exposed tokens.
+
 ## [0.40.0] - 2026-12-19
 
 ### Added
