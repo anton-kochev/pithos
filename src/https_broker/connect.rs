@@ -6,7 +6,10 @@ use super::http::{self, Head};
 use std::{
     io::{self, BufReader, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -18,6 +21,54 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+/// A bounded pool of concurrent connection slots. Dropping a [`Permit`] frees
+/// its slot immediately.
+pub(crate) struct Slots {
+    in_use: AtomicUsize,
+    limit: usize,
+}
+
+pub(crate) struct Permit {
+    slots: Arc<Slots>,
+}
+
+impl Slots {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            in_use: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
+        let mut current = self.in_use.load(Ordering::Acquire);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.in_use.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Permit {
+                        slots: Arc::clone(self),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.slots.in_use.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// 32 random bytes, hex-encoded, for per-run `Proxy-Authorization`.
 pub(crate) fn random_token() -> io::Result<String> {
@@ -323,5 +374,18 @@ mod tests {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(is_public_ip(ip), "must allow {allowed}");
         }
+    }
+
+    #[test]
+    fn slots_enforce_cap_and_release_on_drop() {
+        let slots = Slots::new(2);
+        let p1 = slots.try_acquire().unwrap();
+        let p2 = slots.try_acquire().unwrap();
+        assert!(slots.try_acquire().is_none());
+        drop(p1);
+        let p3 = slots.try_acquire().unwrap();
+        assert!(slots.try_acquire().is_none());
+        drop((p2, p3));
+        assert!(slots.try_acquire().is_some());
     }
 }

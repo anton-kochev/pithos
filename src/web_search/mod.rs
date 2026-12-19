@@ -1,5 +1,4 @@
 //! Host-owned web search. A run gets a revocable operation, never a provider key.
-#![allow(unused_imports)] // PrivateFile/load_private_file used by llm_broker in the next commit.
 mod config;
 mod provider;
 mod server;

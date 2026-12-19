@@ -219,7 +219,6 @@ pub(crate) enum PrivateFile {
     TooLarge,
     Loaded {
         bytes: Vec<u8>,
-        #[allow(dead_code)] // Used by llm_broker in the next commit.
         path: PathBuf,
         directory: PathBuf,
     },
