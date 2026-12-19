@@ -18,7 +18,7 @@ use std::{
 };
 
 pub(crate) const AUTH_FILE: &str = "auth.json";
-const LOCK_FILE: &str = "auth.lock";
+pub(crate) const LOCK_FILE: &str = "auth.lock";
 pub(crate) const MAX_AUTH_BYTES: u64 = 128 * 1024;
 /// Year 2100-01-01T00:00:00Z in Unix milliseconds: finite JS integer far enough
 /// in the future that Pi in the container never attempts an OAuth refresh.
@@ -114,7 +114,7 @@ impl fmt::Debug for GoogleClient {
 }
 
 /// One OAuth provider entry in `auth.json`, matching Pi 1.10.0's schema.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OAuthCredential {
     #[serde(rename = "type")]
     pub(crate) kind: String,

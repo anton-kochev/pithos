@@ -175,7 +175,41 @@ pub(crate) fn run_info(
         status,
     );
     print!("{rendered}");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    println!("llm auth:     {}", format_llm_status());
     ExitCode::SUCCESS
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn format_llm_status() -> String {
+    use pithos::llm_broker::HostStatus;
+    match pithos::llm_broker::host_status() {
+        HostStatus::Unconfigured => "not configured (credentials live in project volume)".into(),
+        HostStatus::UnsafePath => {
+            "unavailable (~/.config/pithos/llm must be 0700 and auth.json 0600)".into()
+        }
+        HostStatus::Invalid(reason) => format!("unavailable ({reason})"),
+        HostStatus::Configured(entries) => {
+            let names: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    if e.missing_client {
+                        format!("{} (needs re-import)", e.provider.as_str())
+                    } else {
+                        e.provider.as_str().to_owned()
+                    }
+                })
+                .collect();
+            if cfg!(target_os = "macos") {
+                format!("host-held ({})", names.join(", "))
+            } else {
+                format!(
+                    "stored on host ({}; active on macOS only)",
+                    names.join(", ")
+                )
+            }
+        }
+    }
 }
 
 #[cfg(test)]

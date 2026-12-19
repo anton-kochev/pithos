@@ -15,6 +15,7 @@ pub(crate) fn help_text() -> String {
            run [cmd...]   Build-if-needed, then launch Pi or an explicit command\n  \
            build          Build the image without launching\n  \
            info           Print project config, fingerprint, and image status\n  \
+           auth import [path | --from-project] [--provider <name>] [--yes] | status | logout <provider>  Manage host-held LLM provider credentials\n  \
            sessions migrate [--merge]  Copy legacy volume sessions to the project\n  \
            worktree trust | untrust    Allow or revoke shared Git for linked worktrees (run in the primary checkout)\n  \
            clean          Remove dangling pithos images (or all with --all) and leftover clone volumes\n  \

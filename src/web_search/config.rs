@@ -213,6 +213,32 @@ pub(crate) enum PrivateEnvError {
     UnsafePath,
 }
 
+/// Ensure `~/<dir>` exists as a private `0700` directory owned by this user.
+pub(crate) fn ensure_private_dir(home: &Path, dir: &str) -> io::Result<PathBuf> {
+    let root = fs::canonicalize(home)?.join(dir);
+    if let Some(parent) = root.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !trusted_private_dir(&root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "use a host-owned {} directory (0700, no symlinks)",
+                root.display()
+            ),
+        ));
+    }
+    Ok(root)
+}
+
 /// A host-owned regular file holding secrets Pi must never see.
 pub(crate) enum PrivateFile {
     Missing,

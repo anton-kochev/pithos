@@ -1,5 +1,6 @@
 //! One module per subcommand handler.
 
+pub(super) mod auth;
 pub(super) mod build;
 pub(super) mod clean;
 pub(super) mod info;

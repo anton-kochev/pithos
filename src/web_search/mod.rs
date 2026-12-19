@@ -5,8 +5,8 @@ mod server;
 
 pub use config::WebConfigError;
 pub(crate) use config::{
-    PrivateEnv, PrivateEnvError, PrivateFile, WebConfig, guard_mounts, home, load_private_env,
-    load_private_file, new_run_dir, secret_value,
+    PrivateEnv, PrivateEnvError, PrivateFile, WebConfig, ensure_private_dir, guard_mounts, home,
+    load_private_env, load_private_file, new_run_dir, secret_value,
 };
 use server::SearchBroker;
 use std::{ffi::OsString, io, path::Path};
