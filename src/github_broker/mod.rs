@@ -1,10 +1,8 @@
 //! Host-held GitHub access. git and gh in Pi's container reach GitHub through
 //! a per-run broker on the host. The broker adds the token itself and enforces
 //! a small policy, so the token never enters the container.
-mod http;
 mod policy;
 mod proxy;
-mod tls;
 
 use std::{
     collections::BTreeMap,

@@ -1,4 +1,5 @@
-//! Just enough HTTP/1.1 for one request per connection.
+//! Just enough HTTP/1.1 for one request per connection, plus streaming chunked
+//! response relay for SSE and base64/base64url helpers.
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -70,8 +71,29 @@ pub(crate) enum Framing {
     Chunked,
 }
 
-/// Read a request head. `Ok(None)` when the peer closed before sending one.
+/// An origin-form request target (`/path?query`): nothing that could turn
+/// `{base}{target}` into a different host once a secret is attached.
+pub(crate) fn origin_form(target: &str) -> bool {
+    target.starts_with('/')
+        && !target.starts_with("//")
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
+}
+
+/// Read an HTTP/1.1 request head. `Ok(None)` when the peer closed before
+/// sending one.
 pub(crate) fn read_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
+    read_head_with(reader, false)
+}
+
+/// Read a proxy `CONNECT` request head, accepting both HTTP/1.0 (sent by
+/// Python's `http.client` / `pip` / `requests` / `urllib`) and HTTP/1.1.
+pub(crate) fn read_connect_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
+    read_head_with(reader, true)
+}
+
+fn read_head_with(reader: &mut impl BufRead, allow_http10: bool) -> io::Result<Option<Head>> {
     let mut raw = Vec::new();
     loop {
         let before = raw.len();
@@ -99,7 +121,12 @@ pub(crate) fn read_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
         Ok(httparse::Status::Complete(_)) => {}
         _ => return Err(invalid("malformed request head")),
     }
-    if request.version != Some(1) {
+    let version_ok = match request.version {
+        Some(1) => true,
+        Some(0) => allow_http10,
+        _ => false,
+    };
+    if !version_ok {
         return Err(invalid("only HTTP/1.1 is supported"));
     }
     Ok(Some(Head {
@@ -261,6 +288,70 @@ pub(crate) fn respond(
     out.flush()
 }
 
+/// Forward an upstream response to the client. When `stream_chunked` is set
+/// and upstream did not send `Content-Length`, encode the body with HTTP/1.1
+/// chunked framing and flush every read so SSE events arrive immediately and
+/// mid-stream upstream drops cannot look like a clean EOF.
+pub(crate) fn relay_response(
+    out: &mut impl Write,
+    request_method: &str,
+    response: ureq::http::Response<ureq::Body>,
+    stream_chunked: bool,
+) -> io::Result<()> {
+    let (parts, body) = response.into_parts();
+    let status = parts.status.as_u16();
+    let has_content_length = parts
+        .headers
+        .keys()
+        .any(|name| name.as_str().eq_ignore_ascii_case("content-length"));
+    let bodyless =
+        request_method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304);
+    let chunked = stream_chunked && !bodyless && !has_content_length;
+
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status)).into_bytes();
+    for (name, value) in &parts.headers {
+        if !hop_by_hop(name.as_str()) {
+            head.extend_from_slice(name.as_str().as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value.as_bytes());
+            head.extend_from_slice(b"\r\n");
+        }
+    }
+    if chunked {
+        head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    }
+    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.write_all(&head)?;
+    out.flush()?;
+    if bodyless {
+        return Ok(());
+    }
+    let mut reader = body.into_reader();
+    if chunked {
+        copy_chunked(&mut reader, out)
+    } else {
+        io::copy(&mut reader, out)?;
+        out.flush()
+    }
+}
+
+/// Stream bytes from `reader` to `out` as HTTP/1.1 chunks, flushing each read.
+/// The terminal `0\r\n\r\n` is written only on clean EOF.
+pub(crate) fn copy_chunked(reader: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
+    let mut buf = [0_u8; 8 * 1024];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            out.write_all(b"0\r\n\r\n")?;
+            return out.flush();
+        }
+        write!(out, "{read:x}\r\n")?;
+        out.write_all(&buf[..read])?;
+        out.write_all(b"\r\n")?;
+        out.flush()?;
+    }
+}
+
 pub(crate) fn reason(status: u16) -> &'static str {
     ureq::http::StatusCode::from_u16(status)
         .ok()
@@ -337,6 +428,15 @@ mod tests {
         assert_eq!(rest, "abc");
         assert!(head("").unwrap().is_none());
         assert!(head("GET / HTTP/1.0\r\n\r\n").is_err());
+        let connect10 = read_connect_head(&mut io::Cursor::new(
+            b"CONNECT pypi.org:443 HTTP/1.0\r\nProxy-Authorization: Basic abc\r\n\r\n".to_vec(),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (connect10.method.as_str(), connect10.target.as_str()),
+            ("CONNECT", "pypi.org:443")
+        );
         assert!(head("GET / HTTP/1.1\r\nHost: a\r\n").is_err());
         assert!(
             head(&format!(
@@ -411,6 +511,29 @@ mod tests {
         };
         assert_eq!(read_body(&mut body(64), 100).unwrap(), b"a");
         assert!(read_body(&mut body(65), 100).is_err());
+    }
+
+    #[test]
+    fn copy_chunked_frames_each_read_and_ends_with_zero_chunk() {
+        struct TwoPart(u8);
+        impl Read for TwoPart {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                let data = match self.0 {
+                    1 => &b"data: one\n\n"[..],
+                    2 => &b"data: two\n\n"[..],
+                    _ => return Ok(0),
+                };
+                buf[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            }
+        }
+        let mut out = Vec::new();
+        copy_chunked(&mut TwoPart(0), &mut out).unwrap();
+        assert_eq!(
+            out,
+            b"b\r\ndata: one\n\n\r\nb\r\ndata: two\n\n\r\n0\r\n\r\n"
+        );
     }
 
     #[test]

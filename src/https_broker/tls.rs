@@ -1,5 +1,5 @@
-//! A certificate authority made for one run. Its key stays in this process;
-//! only the CA certificate is written out, for git and gh in the container.
+//! A per-run certificate authority constrained by `NameConstraints` to only the
+//! exact hostnames a broker intercepts. Its private key stays in this process.
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
@@ -13,11 +13,19 @@ pub(crate) struct Authority {
     pub(crate) server: Arc<rustls::ServerConfig>,
 }
 
-/// Hosts the broker answers for itself. The CA may sign only names under
-/// github.com, so even a leaked CA could not vouch for any other site.
-pub(crate) const INTERCEPTED: [&str; 2] = ["github.com", "api.github.com"];
-
-pub(crate) fn authority() -> io::Result<Authority> {
+/// Build an ephemeral CA constrained to `permitted_domains` and a leaf
+/// certificate covering `leaf_sans` (HTTP/1.1 ALPN only).
+pub(crate) fn authority(
+    common_name: &str,
+    permitted_domains: &[&str],
+    leaf_sans: &[&str],
+) -> io::Result<Authority> {
+    if permitted_domains.is_empty() || leaf_sans.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "run CA requires at least one permitted domain and leaf SAN",
+        ));
+    }
     let failed = |error: rcgen::Error| io::Error::other(format!("cannot make the run CA: {error}"));
     let (first, last) = validity_years();
     let (not_before, not_after) = (
@@ -27,11 +35,14 @@ pub(crate) fn authority() -> io::Result<Authority> {
 
     let mut ca = CertificateParams::new(Vec::<String>::new()).map_err(failed)?;
     ca.distinguished_name
-        .push(DnType::CommonName, "Pithos GitHub broker (this run only)");
+        .push(DnType::CommonName, common_name.to_owned());
     ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     ca.name_constraints = Some(NameConstraints {
-        permitted_subtrees: vec![GeneralSubtree::DnsName("github.com".into())],
+        permitted_subtrees: permitted_domains
+            .iter()
+            .map(|domain| GeneralSubtree::DnsName((*domain).to_owned()))
+            .collect(),
         excluded_subtrees: vec![],
     });
     ca.not_before = not_before;
@@ -40,10 +51,10 @@ pub(crate) fn authority() -> io::Result<Authority> {
     let ca_cert = ca.self_signed(&ca_key).map_err(failed)?;
     let issuer = Issuer::new(ca, ca_key);
 
-    let mut leaf =
-        CertificateParams::new(INTERCEPTED.map(String::from).to_vec()).map_err(failed)?;
+    let sans: Vec<String> = leaf_sans.iter().map(|san| (*san).to_owned()).collect();
+    let mut leaf = CertificateParams::new(sans).map_err(failed)?;
     leaf.distinguished_name
-        .push(DnType::CommonName, "github.com");
+        .push(DnType::CommonName, leaf_sans[0].to_owned());
     leaf.use_authority_key_identifier_extension = true;
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -101,10 +112,12 @@ pub(crate) mod tests {
         Arc::new(config)
     }
 
-    #[test]
-    fn clients_trusting_the_run_ca_accept_both_hosts_only() {
-        let authority = authority().unwrap();
-        for host in ["github.com", "api.github.com", "example.com"] {
+    fn verify_hosts(authority: &Authority, allowed: &[&str], rejected: &[&str]) {
+        for (host, expect_ok) in allowed
+            .iter()
+            .map(|h| (*h, true))
+            .chain(rejected.iter().map(|h| (*h, false)))
+        {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let server_config = Arc::clone(&authority.server);
@@ -131,14 +144,49 @@ pub(crate) mod tests {
                 let mut byte = [0];
                 tls.read_exact(&mut byte).map(|()| byte)
             });
-            if host == "example.com" {
-                assert!(echoed.is_err(), "the leaf must not cover {host}");
-            } else {
+            if expect_ok {
                 assert_eq!(echoed.unwrap(), *b"x", "{host}");
                 assert_eq!(tls.conn.alpn_protocol(), Some(&b"http/1.1"[..]));
+            } else {
+                assert!(echoed.is_err(), "the leaf must not cover {host}");
             }
             drop(tls);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn clients_trusting_the_run_ca_accept_only_constrained_hosts() {
+        let github = authority(
+            "Pithos GitHub broker (this run only)",
+            &["github.com"],
+            &["github.com", "api.github.com"],
+        )
+        .unwrap();
+        verify_hosts(&github, &["github.com", "api.github.com"], &["example.com"]);
+
+        let llm = authority(
+            "Pithos LLM broker (this run only)",
+            &[
+                "api.openai.com",
+                "chatgpt.com",
+                "generativelanguage.googleapis.com",
+            ],
+            &[
+                "api.openai.com",
+                "chatgpt.com",
+                "generativelanguage.googleapis.com",
+            ],
+        )
+        .unwrap();
+        verify_hosts(
+            &llm,
+            &[
+                "api.openai.com",
+                "chatgpt.com",
+                "generativelanguage.googleapis.com",
+            ],
+            &["example.com", "auth.openai.com"],
+        );
     }
 }

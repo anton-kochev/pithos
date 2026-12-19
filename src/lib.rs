@@ -8,6 +8,8 @@ pub mod extensions;
 pub mod fingerprint;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod github_broker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod https_broker;
 pub mod lifecycle;
 pub mod output;
 pub mod project;

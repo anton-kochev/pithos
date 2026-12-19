@@ -2,36 +2,40 @@
 //! requests; it answers for github.com and api.github.com itself (with the
 //! run CA), checks each request, adds the host's token and forwards it.
 
-use super::{
+use super::policy::{self, ApiRoute, GitRoute, PushParse, PushRules};
+pub(crate) use crate::https_broker::connect::PROXY_USER;
+use crate::https_broker::{
+    connect::{self, CONNECT_TIMEOUT, ConnectRequest, POLL_INTERVAL, Tls},
     http::{self, BodyReader, Framing, Head},
-    policy::{self, ApiRoute, GitRoute, PushParse, PushRules},
     tls,
 };
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
-    io::{self, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    io::{self, BufReader, Read},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 const MAX_CONNECTIONS: usize = 32;
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How much of a refused push the broker reads before answering anyway.
 const MAX_REFUSED_PUSH_DRAIN: u64 = 4 * 1024 * 1024;
 const MAX_API_BODY: usize = 8 * 1024 * 1024;
 const MAX_GRAPHQL_BODY: usize = 1024 * 1024;
 const MAX_PUSH_COMMANDS: usize = 1024 * 1024;
+/// Hosts the broker answers for itself. The CA may sign only names under
+/// github.com, so even a leaked CA could not vouch for any other site.
+const INTERCEPTED: [&str; 2] = ["github.com", "api.github.com"];
 /// Hosts gh downloads from (release assets, archives, run logs). The broker
 /// passes them through untouched: no token is added there.
 const TUNNELED: [&str; 2] = ["codeload.github.com", "objects.githubusercontent.com"];
-pub(crate) const PROXY_USER: &str = "pithos";
+const ERROR_PREFIX: &str = "pithos github broker";
 
 /// Where intercepted requests go. Tests point these at a local fake.
 pub(crate) struct Upstream {
@@ -86,15 +90,16 @@ impl Broker {
         rules: PushRules,
         upstream: Upstream,
     ) -> io::Result<Self> {
-        let authority = tls::authority()?;
+        let authority = tls::authority(
+            "Pithos GitHub broker (this run only)",
+            &["github.com"],
+            &INTERCEPTED,
+        )?;
         // Docker Desktop forwards host.docker.internal to the host's loopback.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes)
-            .map_err(|_| io::Error::other("broker token randomness unavailable"))?;
-        let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = connect::random_token()?;
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .https_only(upstream.https_only)
@@ -102,11 +107,11 @@ impl Broker {
                 .max_redirects(0)
                 .http_status_as_error(false)
                 .timeout_connect(Some(CONNECT_TIMEOUT))
-                .timeout_recv_response(Some(IDLE_TIMEOUT))
+                .timeout_recv_response(Some(connect::IDLE_TIMEOUT))
                 .build(),
         );
         let shared = Arc::new(Shared {
-            proxy_credentials: http::base64(format!("{PROXY_USER}:{token}").as_bytes()),
+            proxy_credentials: connect::proxy_credentials(&token),
             secret,
             rules,
             tls: authority.server,
@@ -183,57 +188,35 @@ fn serve(listener: TcpListener, shared: Arc<Shared>, stopped: Arc<AtomicBool>) {
 }
 
 fn handle(socket: TcpStream, shared: &Shared) -> io::Result<()> {
-    // Accepted sockets can inherit nonblocking mode on macOS.
-    socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(HEAD_TIMEOUT))?;
-    socket.set_write_timeout(Some(IDLE_TIMEOUT))?;
-    let mut reader = BufReader::new(socket);
-    let Some(head) = http::read_head(&mut reader)? else {
+    let ConnectRequest::Ready { mut socket, target } = connect::read_connect(
+        socket,
+        &shared.proxy_credentials,
+        "pithos-github",
+        ERROR_PREFIX,
+    )?
+    else {
         return Ok(());
     };
-    // A client must wait for our answer before it starts TLS.
-    if !reader.buffer().is_empty() {
-        return Ok(());
-    }
-    let mut socket = reader.into_inner();
-    if head.method != "CONNECT" {
-        return http::respond(
-            &mut socket,
-            405,
-            &[],
-            b"pithos github broker: use this as an HTTPS proxy\n",
-        );
-    }
-    if !head
-        .header("proxy-authorization")
-        .is_some_and(|value| authorized(value, &shared.proxy_credentials))
-    {
-        return http::respond(
-            &mut socket,
-            407,
-            &[("Proxy-Authenticate", "Basic realm=\"pithos-github\"")],
-            b"pithos github broker: missing or wrong run token\n",
-        );
-    }
-    let target = head.target.to_ascii_lowercase();
     let Some((host, "443")) = target.rsplit_once(':') else {
         return refuse_host(&mut socket);
     };
     match host {
-        "github.com" => intercept(socket, Kind::Git, shared),
-        "api.github.com" => intercept(socket, Kind::Api, shared),
-        host if TUNNELED.contains(&host) => tunnel(socket, host, shared),
+        "github.com" => connect::intercept_one(socket, Arc::clone(&shared.tls), |tls, head| {
+            serve_request(tls, head, Kind::Git, shared)
+        }),
+        "api.github.com" => connect::intercept_one(socket, Arc::clone(&shared.tls), |tls, head| {
+            serve_request(tls, head, Kind::Api, shared)
+        }),
+        host if TUNNELED.contains(&host) => connect::tunnel(
+            socket,
+            host,
+            shared.upstream.tunnel,
+            false,
+            ERROR_PREFIX,
+            "pithos-github-tunnel",
+        ),
         _ => refuse_host(&mut socket),
     }
-}
-
-fn authorized(value: &[u8], expected: &str) -> bool {
-    let Some(space) = value.iter().position(|b| *b == b' ') else {
-        return false;
-    };
-    let (scheme, credentials) = value.split_at(space);
-    scheme.eq_ignore_ascii_case(b"basic")
-        && http::same_secret(expected.as_bytes(), credentials.trim_ascii())
 }
 
 fn refuse_host(socket: &mut TcpStream) -> io::Result<()> {
@@ -243,25 +226,6 @@ fn refuse_host(socket: &mut TcpStream) -> io::Result<()> {
         &[],
         b"pithos github broker: only GitHub hosts go through this proxy\n",
     )
-}
-
-type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
-
-fn intercept(mut socket: TcpStream, kind: Kind, shared: &Shared) -> io::Result<()> {
-    socket.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    let connection =
-        rustls::ServerConnection::new(Arc::clone(&shared.tls)).map_err(io::Error::other)?;
-    // The handshake and request head keep the short timeout.
-    let mut tls = BufReader::new(rustls::StreamOwned::new(connection, socket));
-    let Some(head) = http::read_head(&mut tls)? else {
-        return Ok(());
-    };
-    tls.get_ref().sock.set_read_timeout(Some(IDLE_TIMEOUT))?;
-    let result = serve_request(&mut tls, &head, kind, shared);
-    let stream = tls.get_mut();
-    stream.conn.send_close_notify();
-    let _ = stream.flush();
-    result
 }
 
 enum Outgoing<'a> {
@@ -285,12 +249,12 @@ fn serve_request(
             Err(reason) => deny(tls, kind, 403, &reason),
             Ok(GitRoute::Advertise) => forward(tls, head, kind, shared, Outgoing::Empty),
             Ok(GitRoute::UploadPack) => {
-                send_continue(tls, head)?;
+                connect::send_continue(tls, head)?;
                 let response = {
                     let mut body = BodyReader::new(&mut *tls, framing);
                     send_upstream(head, kind, shared, Outgoing::Stream(&mut body))
                 };
-                relay(tls, response)
+                relay(tls, &head.method, response)
             }
             Ok(GitRoute::ReceivePack) => receive_pack(tls, head, framing, shared),
         },
@@ -343,15 +307,6 @@ fn encoded(head: &Head) -> Option<String> {
     }
 }
 
-fn send_continue(tls: &mut BufReader<Tls>, head: &Head) -> io::Result<()> {
-    if head.expects_continue() {
-        let stream = tls.get_mut();
-        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        stream.flush()?;
-    }
-    Ok(())
-}
-
 /// The whole request body, or the status and reason to refuse it with.
 fn buffered(
     tls: &mut BufReader<Tls>,
@@ -366,7 +321,7 @@ fn buffered(
     if matches!(framing, Framing::Length(length) if length > limit as u64) {
         return Ok(Err(TOO_LARGE));
     }
-    send_continue(tls, head)?;
+    connect::send_continue(tls, head)?;
     match http::read_body(&mut BodyReader::new(&mut *tls, framing), limit) {
         Ok(body) => Ok(Ok(body)),
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(Err(TOO_LARGE)),
@@ -386,7 +341,7 @@ fn receive_pack(
     if let Some(reason) = encoded(head) {
         return deny(tls, Kind::Git, 415, &reason);
     }
-    send_continue(tls, head)?;
+    connect::send_continue(tls, head)?;
     // One reader for the whole body: it holds the framing state.
     let mut body = BodyReader::new(&mut *tls, framing);
     let mut prefix = Vec::new();
@@ -443,7 +398,7 @@ fn receive_pack(
         let mut stream = io::Cursor::new(prefix).chain(&mut body);
         send_upstream(head, Kind::Git, shared, Outgoing::Stream(&mut stream))
     };
-    relay(body.get_mut(), response)
+    relay(body.get_mut(), &head.method, response)
 }
 
 fn forward(
@@ -454,7 +409,7 @@ fn forward(
     body: Outgoing<'_>,
 ) -> io::Result<()> {
     let response = send_upstream(head, kind, shared, body);
-    relay(tls, response)
+    relay(tls, &head.method, response)
 }
 
 /// Headers the broker never passes upstream: it sets them itself, or they
@@ -526,6 +481,7 @@ fn send_upstream(
 
 fn relay(
     tls: &mut BufReader<Tls>,
+    request_method: &str,
     response: Result<ureq::http::Response<ureq::Body>, String>,
 ) -> io::Result<()> {
     let response = match response {
@@ -535,30 +491,15 @@ fn relay(
                 tls.get_mut(),
                 502,
                 &[],
-                format!("pithos github broker: {reason}\n").as_bytes(),
+                format!("{ERROR_PREFIX}: {reason}\n").as_bytes(),
             );
         }
     };
-    let (parts, body) = response.into_parts();
-    let status = parts.status.as_u16();
-    let mut head = format!("HTTP/1.1 {status} {}\r\n", http::reason(status)).into_bytes();
-    for (name, value) in &parts.headers {
-        if !http::hop_by_hop(name.as_str()) {
-            head.extend_from_slice(name.as_str().as_bytes());
-            head.extend_from_slice(b": ");
-            head.extend_from_slice(value.as_bytes());
-            head.extend_from_slice(b"\r\n");
-        }
-    }
-    head.extend_from_slice(b"Connection: close\r\n\r\n");
-    let stream = tls.get_mut();
-    stream.write_all(&head)?;
-    io::copy(&mut body.into_reader(), stream)?;
-    stream.flush()
+    http::relay_response(tls.get_mut(), request_method, response, false)
 }
 
 fn deny(tls: &mut BufReader<Tls>, kind: Kind, status: u16, reason: &str) -> io::Result<()> {
-    let message = format!("pithos github broker: {reason}");
+    let message = format!("{ERROR_PREFIX}: {reason}");
     match kind {
         Kind::Git => http::respond(
             tls.get_mut(),
@@ -577,41 +518,6 @@ fn deny(tls: &mut BufReader<Tls>, kind: Kind, status: u16, reason: &str) -> io::
             )
         }
     }
-}
-
-fn tunnel(mut client: TcpStream, host: &str, shared: &Shared) -> io::Result<()> {
-    let addresses: Vec<SocketAddr> = match shared.upstream.tunnel {
-        Some(address) => vec![address],
-        None => (host, 443).to_socket_addrs()?.collect(),
-    };
-    let Some(upstream) = addresses
-        .iter()
-        .find_map(|address| TcpStream::connect_timeout(address, CONNECT_TIMEOUT).ok())
-    else {
-        return http::respond(
-            &mut client,
-            502,
-            &[],
-            b"pithos github broker: host unreachable\n",
-        );
-    };
-    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    for socket in [&client, &upstream] {
-        socket.set_read_timeout(Some(IDLE_TIMEOUT))?;
-        socket.set_write_timeout(Some(IDLE_TIMEOUT))?;
-    }
-    let (mut client_read, mut upstream_write) = (client.try_clone()?, upstream.try_clone()?);
-    let outbound = thread::Builder::new()
-        .name("pithos-github-tunnel".into())
-        .spawn(move || {
-            let _ = io::copy(&mut client_read, &mut upstream_write);
-            let _ = upstream_write.shutdown(std::net::Shutdown::Write);
-        })?;
-    let mut upstream_read = upstream;
-    let _ = io::copy(&mut upstream_read, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
-    let _ = outbound.join();
-    Ok(())
 }
 
 #[cfg(test)]
