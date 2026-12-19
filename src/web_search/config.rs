@@ -22,6 +22,7 @@ const CONTROL_DIRS: &[&str] = &[
     ".docker",
     crate::worktree_trust::CONTROL_DIR,
     crate::github_broker::ENV_DIR,
+    crate::llm_broker::ENV_DIR,
 ];
 const PROVIDER: &str = "PITHOS_WEB_SEARCH_PROVIDER";
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
@@ -212,24 +213,41 @@ pub(crate) enum PrivateEnvError {
     UnsafePath,
 }
 
-/// Load `~/<dir>/.env`: a 0700 directory owned by this user, a 0600 regular
-/// file with one link, outside every bind in `mounts`.
-pub(crate) fn load_private_env(
+/// A host-owned regular file holding secrets Pi must never see.
+pub(crate) enum PrivateFile {
+    Missing,
+    TooLarge,
+    Loaded {
+        bytes: Vec<u8>,
+        #[allow(dead_code)] // Used by llm_broker in the next commit.
+        path: PathBuf,
+        directory: PathBuf,
+    },
+}
+
+/// Load `~/<dir>/<file_name>`: a 0700 directory owned by this user, a 0600
+/// regular file with one link, outside every bind in `mounts`.
+pub(crate) fn load_private_file(
     home: &Path,
     dir: &str,
+    file_name: &str,
+    max_bytes: u64,
     mounts: impl IntoIterator<Item = impl AsRef<Path>>,
-) -> Result<PrivateEnv, PrivateEnvError> {
-    let named_path = home.join(dir).join(".env");
+) -> Result<PrivateFile, PrivateEnvError> {
+    let named_path = home.join(dir).join(file_name);
     match fs::symlink_metadata(&named_path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(PrivateEnv::Missing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(PrivateFile::Missing),
         Err(_) => return Err(PrivateEnvError::UnsafePath),
         Ok(_) => {}
     }
     let path = fs::canonicalize(home)
         .map_err(|_| PrivateEnvError::UnsafePath)?
         .join(dir)
-        .join(".env");
-    let directory = path.parent().expect("fixed config path has a parent");
+        .join(file_name);
+    let directory = path
+        .parent()
+        .expect("fixed config path has a parent")
+        .to_owned();
     let exe = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|_| PrivateEnvError::UnsafePath)?;
@@ -237,13 +255,13 @@ pub(crate) fn load_private_env(
         |root: &Path, path: &Path| covers(root, path).map_err(|_| PrivateEnvError::UnsafePath);
     for source in mounts {
         let source = fs::canonicalize(source).map_err(|_| PrivateEnvError::UnsafePath)?;
-        if covers(&source, &path)? || covers(&source, &exe)? || covers(directory, &source)? {
+        if covers(&source, &path)? || covers(&source, &exe)? || covers(&directory, &source)? {
             return Err(PrivateEnvError::Mounted);
         }
     }
 
     // The host owns the directory, including any per-run names inside it.
-    if !trusted_private_dir(directory) {
+    if !trusted_private_dir(&directory) {
         return Err(PrivateEnvError::UnsafePath);
     }
     let file = OpenOptions::new()
@@ -257,25 +275,38 @@ pub(crate) fn load_private_env(
     if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
         return Err(PrivateEnvError::UnsafePath);
     }
-    if meta.len() > MAX_CONFIG_BYTES {
-        return Ok(PrivateEnv::Unusable);
+    if meta.len() > max_bytes {
+        return Ok(PrivateFile::TooLarge);
     }
     let mut bytes = Vec::new();
-    if file
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_CONFIG_BYTES
-    {
-        return Ok(PrivateEnv::Unusable);
+    if file.take(max_bytes + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > max_bytes {
+        return Ok(PrivateFile::TooLarge);
     }
+    Ok(PrivateFile::Loaded {
+        bytes,
+        path,
+        directory,
+    })
+}
+
+/// Load `~/<dir>/.env`: a 0700 directory owned by this user, a 0600 regular
+/// file with one link, outside every bind in `mounts`.
+pub(crate) fn load_private_env(
+    home: &Path,
+    dir: &str,
+    mounts: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<PrivateEnv, PrivateEnvError> {
+    let (bytes, directory) = match load_private_file(home, dir, ".env", MAX_CONFIG_BYTES, mounts)? {
+        PrivateFile::Missing => return Ok(PrivateEnv::Missing),
+        PrivateFile::TooLarge => return Ok(PrivateEnv::Unusable),
+        PrivateFile::Loaded {
+            bytes, directory, ..
+        } => (bytes, directory),
+    };
     let Some(fields) = std::str::from_utf8(&bytes).ok().and_then(parse_fields) else {
         return Ok(PrivateEnv::Unusable);
     };
-    Ok(PrivateEnv::Fields {
-        fields,
-        directory: directory.to_owned(),
-    })
+    Ok(PrivateEnv::Fields { fields, directory })
 }
 
 /// `KEY=VALUE` lines; blank lines and `#` comments are skipped. `None` for

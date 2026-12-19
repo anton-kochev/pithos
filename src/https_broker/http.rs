@@ -394,6 +394,53 @@ pub(crate) fn base64(input: &[u8]) -> String {
     out
 }
 
+/// RFC 4648 URL-safe base64 without padding (for JWTs and DPoP proofs).
+pub(crate) fn base64url(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..=chunk.len() {
+            out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decode RFC 4648 URL-safe base64 (with or without `=` padding) or standard
+/// base64. Returns `None` on invalid characters or length.
+pub(crate) fn decode_base64_any(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in trimmed.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a' + 26),
+            b'0'..=b'9' => u32::from(byte - b'0' + 52),
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits > 0 && (acc & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
 /// Compare secrets without stopping at the first difference.
 pub(crate) fn same_secret(expected: &[u8], supplied: &[u8]) -> bool {
     expected.len() == supplied.len()
@@ -537,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_matches_known_vectors() {
+    fn base64_and_base64url_round_trip() {
         for (input, output) in [
             ("", ""),
             ("f", "Zg=="),
@@ -546,6 +593,13 @@ mod tests {
             ("pithos:abc", "cGl0aG9zOmFiYw=="),
         ] {
             assert_eq!(base64(input.as_bytes()), output);
+            assert_eq!(decode_base64_any(output).as_deref(), Some(input.as_bytes()));
         }
+        let bytes = [0xfb_u8, 0xff, 0xfe, 0x01, 0x02];
+        let encoded = base64url(&bytes);
+        assert!(!encoded.contains('+') && !encoded.contains('/') && !encoded.contains('='));
+        assert_eq!(decode_base64_any(&encoded).as_deref(), Some(&bytes[..]));
+        assert_eq!(decode_base64_any("a"), None);
+        assert_eq!(decode_base64_any("ab$d"), None);
     }
 }

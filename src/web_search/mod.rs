@@ -1,12 +1,13 @@
 //! Host-owned web search. A run gets a revocable operation, never a provider key.
+#![allow(unused_imports)] // PrivateFile/load_private_file used by llm_broker in the next commit.
 mod config;
 mod provider;
 mod server;
 
 pub use config::WebConfigError;
 pub(crate) use config::{
-    PrivateEnv, PrivateEnvError, WebConfig, guard_mounts, home, load_private_env, new_run_dir,
-    secret_value,
+    PrivateEnv, PrivateEnvError, PrivateFile, WebConfig, guard_mounts, home, load_private_env,
+    load_private_file, new_run_dir, secret_value,
 };
 use server::SearchBroker;
 use std::{ffi::OsString, io, path::Path};

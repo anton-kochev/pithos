@@ -708,6 +708,7 @@ dependencies = [
  "httparse",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "saphyr",
  "saphyr-parser",

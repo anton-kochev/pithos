@@ -1,0 +1,150 @@
+//! Pure request policy for intercepted LLM provider API hosts.
+//! Only the exact model inference endpoints Pi uses may carry host credentials;
+//! everything else on those hosts is refused.
+
+use super::store::ProviderId;
+use crate::https_broker::http::{Head, origin_form};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LlmRoute {
+    /// Forward to upstream with the provider's real credential headers.
+    Forward(ProviderId),
+    /// Reject a Codex WebSocket upgrade locally with `426 Upgrade Required` so
+    /// Pi immediately falls back to zstd-compressed SSE.
+    RejectWebsocket(ProviderId),
+}
+
+pub(crate) fn is_websocket_upgrade(head: &Head) -> bool {
+    head.header("upgrade")
+        .is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+}
+
+pub(crate) fn route(
+    provider: ProviderId,
+    method: &str,
+    target: &str,
+    websocket_upgrade: bool,
+) -> Result<LlmRoute, String> {
+    if !origin_form(target) {
+        return Err("malformed request target".into());
+    }
+    match (provider, method, target) {
+        (ProviderId::OpenAi, "POST", "/v1/responses") => Ok(LlmRoute::Forward(ProviderId::OpenAi)),
+        (ProviderId::OpenAiCodex, "POST", "/backend-api/codex/responses") => {
+            Ok(LlmRoute::Forward(ProviderId::OpenAiCodex))
+        }
+        (ProviderId::OpenAiCodex, "GET", "/backend-api/codex/responses") if websocket_upgrade => {
+            Ok(LlmRoute::RejectWebsocket(ProviderId::OpenAiCodex))
+        }
+        (ProviderId::GoogleAiUltra, "POST", "/v1beta/interactions:createPerUserQuota") => {
+            Ok(LlmRoute::Forward(ProviderId::GoogleAiUltra))
+        }
+        _ => {
+            let path = target.split_once('?').map_or(target, |(p, _)| p);
+            Err(format!(
+                "{method} {path} is not allowed on {}",
+                provider.api_host()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_model_endpoints_are_allowed_and_codex_ws_is_classified() {
+        assert_eq!(
+            route(ProviderId::OpenAi, "POST", "/v1/responses", false),
+            Ok(LlmRoute::Forward(ProviderId::OpenAi))
+        );
+        assert_eq!(
+            route(
+                ProviderId::OpenAiCodex,
+                "POST",
+                "/backend-api/codex/responses",
+                false
+            ),
+            Ok(LlmRoute::Forward(ProviderId::OpenAiCodex))
+        );
+        assert_eq!(
+            route(
+                ProviderId::OpenAiCodex,
+                "GET",
+                "/backend-api/codex/responses",
+                true
+            ),
+            Ok(LlmRoute::RejectWebsocket(ProviderId::OpenAiCodex))
+        );
+        assert_eq!(
+            route(
+                ProviderId::GoogleAiUltra,
+                "POST",
+                "/v1beta/interactions:createPerUserQuota",
+                false
+            ),
+            Ok(LlmRoute::Forward(ProviderId::GoogleAiUltra))
+        );
+    }
+
+    #[test]
+    fn non_inference_paths_methods_and_smuggled_targets_are_denied() {
+        for (provider, method, target, ws) in [
+            (ProviderId::OpenAi, "GET", "/v1/responses", false),
+            (ProviderId::OpenAi, "POST", "/v1/responses?x=1", false),
+            (ProviderId::OpenAi, "POST", "/v1/files", false),
+            (ProviderId::OpenAi, "GET", "/v1/organization/users", false),
+            (
+                ProviderId::OpenAi,
+                "POST",
+                "//evil.example/v1/responses",
+                false,
+            ),
+            (
+                ProviderId::OpenAi,
+                "POST",
+                ".evil.example/v1/responses",
+                false,
+            ),
+            (
+                ProviderId::OpenAiCodex,
+                "GET",
+                "/backend-api/codex/responses",
+                false,
+            ),
+            (ProviderId::OpenAiCodex, "GET", "/backend-api/me", false),
+            (
+                ProviderId::OpenAiCodex,
+                "GET",
+                "/backend-api/conversations",
+                false,
+            ),
+            (
+                ProviderId::OpenAiCodex,
+                "DELETE",
+                "/backend-api/codex/responses",
+                false,
+            ),
+            (
+                ProviderId::GoogleAiUltra,
+                "GET",
+                "/v1beta/interactions:createPerUserQuota",
+                false,
+            ),
+            (ProviderId::GoogleAiUltra, "POST", "/v1beta/files", false),
+            (ProviderId::GoogleAiUltra, "POST", "/v1beta/models", false),
+            (
+                ProviderId::GoogleAiUltra,
+                "POST",
+                "/v1beta/interactions:createPerUserQuota?key=x",
+                false,
+            ),
+        ] {
+            assert!(
+                route(provider, method, target, ws).is_err(),
+                "{provider} {method} {target} ws={ws}"
+            );
+        }
+    }
+}
