@@ -38,10 +38,8 @@ pub enum LlmConfigError {
     UnsafePath,
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 pub(crate) struct LlmConfig(Setup);
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 enum Setup {
     Unconfigured,
     Unavailable(String),
@@ -51,7 +49,6 @@ enum Setup {
     },
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 impl LlmConfig {
     pub(crate) fn load(
         mounts: impl IntoIterator<Item = impl AsRef<Path>>,
@@ -122,7 +119,6 @@ impl LlmConfig {
     }
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 fn unavailable(reason: &str) -> LlmSession {
     eprintln!("» llm: broker unavailable: {reason}");
     LlmSession::Unavailable
@@ -131,7 +127,6 @@ fn unavailable(reason: &str) -> LlmSession {
 /// The per-run CA certificate and placeholder `auth.json` in a private per-run
 /// directory that no workspace can bind. Only these two files are mounted,
 /// read-only.
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 fn write_files(
     broker: &proxy::Broker,
     providers: &[ProviderId],
@@ -151,13 +146,11 @@ fn write_files(
     Ok(files)
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 pub(crate) struct Ready {
     broker: proxy::Broker,
     files: tempfile::TempDir,
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 #[derive(Default)]
 pub(crate) enum LlmSession {
     Ready(Ready),
@@ -166,7 +159,6 @@ pub(crate) enum LlmSession {
     Unavailable,
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 impl LlmSession {
     pub(crate) fn is_ready(&self) -> bool {
         matches!(self, Self::Ready(_))
@@ -204,7 +196,6 @@ impl LlmSession {
     }
 }
 
-#[allow(dead_code)] // Wired into docker/run.rs in Commit 4.
 fn proxy_url(broker: &proxy::Broker) -> String {
     format!(
         "http://{}:{}@{CONTAINER_HOST}:{}",

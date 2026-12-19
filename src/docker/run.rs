@@ -16,6 +16,9 @@ pub enum RunError {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[error(transparent)]
     GithubConfig(#[from] crate::github_broker::GithubConfigError),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error(transparent)]
+    LlmConfig(#[from] crate::llm_broker::LlmConfigError),
     #[error("cannot initialize home volume {volume}: {detail}")]
     InitializeHome { volume: String, detail: String },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -249,6 +252,12 @@ fn run_inner(
             .chain(shared_git.as_deref())
             .chain(mounts.iter().map(|bind| bind.source.as_path())),
     )?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let llm_config = crate::llm_broker::LlmConfig::load(
+        std::iter::once(workspace.as_path())
+            .chain(shared_git.as_deref())
+            .chain(mounts.iter().map(|bind| bind.source.as_path())),
+    )?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = pi_args;
     let holder = GUARDED.then(|| match request.clone {
@@ -339,6 +348,23 @@ fn run_inner(
         vars
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let llm_session = llm_config.start(&workspace);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let llm_env = {
+        let mut options = Vec::new();
+        for (source, target) in llm_session.mounts() {
+            let mut mount = crate::sessions::bind_mount(&source, target)?;
+            mount.push(",readonly");
+            options.extend(["--mount".into(), mount]);
+        }
+        let vars = llm_session.environment();
+        for (key, _) in &vars {
+            options.extend(["-e".into(), key.into()]);
+        }
+        args.splice(1..1, options);
+        vars
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let guard = {
         let mut ports: std::collections::BTreeSet<u16> =
             request.environment.host_ports.iter().copied().collect();
@@ -346,6 +372,7 @@ fn run_inner(
             ports.extend(session.host_port());
         }
         ports.extend(github_session.host_port());
+        ports.extend(llm_session.host_port());
         let network_options = holder_network_options(request.project, request.environment);
         let spec = match request.environment.browser {
             Some(browser) => browser.dev_guard(request.image_tag, network_options, ports),
@@ -369,7 +396,7 @@ fn run_inner(
     // accidentally swallow the user's TTY.
     let mut command = docker_run_command(&args, request.environment.clipboard_url);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    command.envs(web_env).envs(github_env);
+    command.envs(web_env).envs(github_env).envs(llm_env);
     command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -380,7 +407,7 @@ fn run_inner(
         loop {
             if let Some(status) = child.try_wait()? {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                drop((web_session, github_session));
+                drop((web_session, github_session, llm_session));
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 drop(guard);
                 return Ok(status);
@@ -408,6 +435,7 @@ fn run_inner(
         let kept: Vec<&str> = [
             (search_ready, "search"),
             (github_session.is_ready(), "GitHub access"),
+            (llm_session.is_ready(), "LLM credentials"),
             (request.clone.is_some(), "clone export"),
         ]
         .into_iter()
@@ -418,7 +446,7 @@ fn run_inner(
         }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    drop((web_session, github_session));
+    drop((web_session, github_session, llm_session));
     // Pi's container is gone (or detached and waited for above); its holder
     // goes last.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
