@@ -6,6 +6,8 @@ pub mod dockerfile;
 pub mod embed;
 pub mod extensions;
 pub mod fingerprint;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod github_broker;
 pub mod lifecycle;
 pub mod output;
 pub mod project;

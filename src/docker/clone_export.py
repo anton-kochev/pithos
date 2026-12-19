@@ -3,7 +3,7 @@
 argv:
   1: workspace      Absolute path where the clone volume is mounted read-only.
   2: export_dir     Writable directory where commits.bundle / uncommitted.patch are written.
-  3: base_sha       Host-trusted 40-hex starting commit SHA.
+  3: base_sha       Host-trusted starting commit SHA (40 hex for SHA-1, 64 for SHA-256).
   4: target_branch  Host-derived unique flat branch name (e.g. pithos-clone-<id>).
 
 Security notes:
@@ -78,7 +78,7 @@ def main():
             "usage: clone_export.py <workspace> <export_dir> <base_sha> <target_branch>"
         )
     workspace, export_dir, base_sha, target_branch = sys.argv[1:5]
-    if len(base_sha) != 40 or any(c not in "0123456789abcdef" for c in base_sha):
+    if len(base_sha) not in (40, 64) or any(c not in "0123456789abcdef" for c in base_sha):
         raise RuntimeError(f"invalid base SHA: {base_sha!r}")
 
     git_dir = os.path.join(workspace, ".git")
@@ -90,6 +90,10 @@ def main():
     # repo backed by the read-only clone's object store. No untrusted branch
     # name from inside the clone ever enters the bundle or host commands.
     head_sha = run_git(["rev-parse", "--verify", "HEAD"], cwd=workspace, env=env).strip()
+    # The temporary bare repo below must use the clone's hash (SHA-1 or SHA-256).
+    object_format = run_git(["rev-parse", "--show-object-format"], cwd=workspace, env=env).strip()
+    if object_format not in ("sha1", "sha256"):
+        raise RuntimeError(f"unsupported object format: {object_format!r}")
     head_count = int(
         run_git(["rev-list", "--count", head_sha, "--not", base_sha], cwd=workspace, env=env).strip()
     )
@@ -130,7 +134,11 @@ def main():
 
         with tempfile.TemporaryDirectory(prefix="pithos-bundle-") as bundle_tmp:
             bare_dir = os.path.join(bundle_tmp, "bare.git")
-            run_git(["init", "--bare", "-q", bare_dir], cwd=bundle_tmp, env=env)
+            run_git(
+                ["init", "--bare", "-q", f"--object-format={object_format}", bare_dir],
+                cwd=bundle_tmp,
+                env=env,
+            )
             alt_file = os.path.join(bare_dir, "objects", "info", "alternates")
             with open(alt_file, "w", encoding="utf-8") as fh:
                 fh.write(f"{objects_dir}\n")

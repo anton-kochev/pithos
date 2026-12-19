@@ -37,16 +37,45 @@ class EntrypointStartupTests(unittest.TestCase):
         script = (ROOT / "entrypoint.sh").read_text()
         for old, new in [("/home/pi/.pi/agent", self.agent),
                          ("/opt/pi-defaults", self.defaults),
-                         ("/etc/pithos/extensions.list", self.root / "absent-manifest")]:
+                         ("/etc/pithos/extensions.list", self.root / "absent-manifest"),
+                         ("/home/pi/.config/gh", self.root / "gh"),
+                         ("/home/pi/.git-credentials", self.root / "git-credentials")]:
             script = script.replace(old, str(new))
         self.script = self.root / "entrypoint.sh"
         self.script.write_text(script)
 
-    def start(self):
+    def start(self, **env):
         return subprocess.run(
             ["bash", str(self.script), "bash", "-c", "printf startup-complete"],
-            env={**os.environ, "GIT_USER_NAME": "", "GIT_USER_EMAIL": ""},
+            env={**os.environ, "GIT_USER_NAME": "", "GIT_USER_EMAIL": "",
+                 "PITHOS_GITHUB_STATUS": "", **env},
             capture_output=True, text=True)
+
+    def old_tokens(self):
+        (self.root / "gh").mkdir(exist_ok=True)
+        hosts = self.root / "gh" / "hosts.yml"
+        credentials = self.root / "git-credentials"
+        for path in (hosts, credentials):
+            path.write_text("secret\n")
+        return hosts, credentials
+
+    def test_a_ready_github_broker_retires_old_tokens(self):
+        hosts, credentials = self.old_tokens()
+        result = self.start(PITHOS_GITHUB_STATUS="ready")
+        self.assert_started(result)
+        self.assertFalse(hosts.exists())
+        self.assertFalse(credentials.exists())
+        self.assertIn("Revoke them on GitHub", result.stderr)
+        self.assert_started(self.start(PITHOS_GITHUB_STATUS="ready"))
+
+    def test_old_tokens_stay_without_the_broker(self):
+        hosts, credentials = self.old_tokens()
+        for status in ("", "unconfigured", "unavailable"):
+            result = self.start(PITHOS_GITHUB_STATUS=status)
+            self.assert_started(result)
+            self.assertNotIn("Revoke", result.stderr)
+        self.assertTrue(hosts.exists())
+        self.assertTrue(credentials.exists())
 
     def assert_started(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -5,14 +5,16 @@
 #   1. Seed pi-config defaults from /opt/pi-defaults/ into ~/.pi/agent/
 #      (no-clobber except the image-owned pithos-instructions.ts extension)
 #   2. Set git identity from GIT_USER_NAME / GIT_USER_EMAIL env vars
-#   3. exec the command passed to docker run (default: `sleep infinity`)
+#   3. With the host GitHub broker ready, delete old in-container tokens
+#   4. exec the command passed to docker run (default: `sleep infinity`)
 #
 # Pi version is determined at image build time: from `pi.version` in
 # `.pithos` if set, otherwise the base image's floor. The entrypoint no
 # longer reinstalls pi at startup — that silently clobbered user state.
 #
-# GitHub auth is user-initiated: run `bootstrap.sh` from inside the container
-# when `gh` access is needed. Token persists in the project's named volume.
+# GitHub: with ~/.config/pithos/github/.env on the host, git and gh go through
+# the host's per-run GitHub broker and no token lives in the container.
+# Without it, `bootstrap.sh` still runs `gh auth login` into the project volume.
 #
 # This script is idempotent: safe to run on every container start.
 
@@ -257,6 +259,21 @@ if [[ -n "${GIT_USER_NAME:-}" && -n "${GIT_USER_EMAIL:-}" ]]; then
   git config --global user.email "$GIT_USER_EMAIL"
   git config --global init.defaultBranch main
   git config --global pull.rebase false
+fi
+
+# ─── Job 3: retire in-container GitHub tokens ────────────────────────
+# With the host GitHub broker ready, git and gh never need a token in here.
+# Remove the ones an earlier `gh auth login` left in this project's volume.
+if [[ "${PITHOS_GITHUB_STATUS:-}" == "ready" ]]; then
+  retired=()
+  for token_file in /home/pi/.config/gh/hosts.yml /home/pi/.git-credentials; do
+    if [[ -e "$token_file" || -L "$token_file" ]] && rm -f -- "$token_file"; then
+      retired+=("$token_file")
+    fi
+  done
+  if (( ${#retired[@]} > 0 )); then
+    echo "pithos: removed old GitHub tokens from this project's volume (${retired[*]}). Revoke them on GitHub: deleting the file does not." >&2
+  fi
 fi
 
 # ─── Hand off to the command the container was launched with ────────

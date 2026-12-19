@@ -6,6 +6,7 @@ argv:
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -24,6 +25,21 @@ def safe_git_env():
     env["GIT_CONFIG_KEY_0"] = "safe.directory"
     env["GIT_CONFIG_VALUE_0"] = "*"
     return env
+
+
+# A GitHub remote in any of git's usual spellings. Only these become the
+# clone's `origin`, always as plain HTTPS so the host GitHub broker can serve it.
+GITHUB_REMOTE = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100}?)(?:\.git)?/?"
+)
+
+
+def github_origin(url):
+    match = GITHUB_REMOTE.fullmatch(url.strip())
+    if not match or match.group(2) in (".", ".."):
+        return None
+    return f"https://github.com/{match.group(1)}/{match.group(2)}.git"
 
 
 def run_git(args, env, cwd=None):
@@ -58,7 +74,7 @@ def main():
     env = safe_git_env()
 
     base_sha = run_git(["rev-parse", "--verify", "HEAD"], env=env, cwd=source_dir).strip()
-    if len(base_sha) != 40 or any(c not in "0123456789abcdef" for c in base_sha):
+    if len(base_sha) not in (40, 64) or any(c not in "0123456789abcdef" for c in base_sha):
         raise RuntimeError(f"unexpected HEAD SHA from source repo: {base_sha!r}")
 
     # --no-tags avoids copying pre-existing repository tags into the clone.
@@ -79,13 +95,22 @@ def main():
         if existing and existing != branch:
             run_git(["branch", "-D", existing], env=env, cwd=workspace)
 
-    subprocess.run(
-        ["git", "remote", "remove", "origin"],
-        cwd=workspace,
+    # `git clone` pointed origin at the read-only mount. Point it at the
+    # source's own GitHub origin instead, so Pi can push its clone branch;
+    # drop it when the source has none.
+    source_origin = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=source_dir,
         env=env,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
     )
+    origin = github_origin(source_origin.stdout) if source_origin.returncode == 0 else None
+    if origin:
+        run_git(["remote", "set-url", "origin", origin], env=env, cwd=workspace)
+    else:
+        run_git(["remote", "remove", "origin"], env=env, cwd=workspace)
 
     json.dump({"base_sha": base_sha}, sys.stdout)
 

@@ -188,6 +188,74 @@ The published `@pithos-kit/web@0.3.0` does not know about the host broker. Use a
 Web build with host-search support; don't export your key into Pi to work around
 the version mismatch.
 
+### GitHub broker
+
+Without it, `gh auth login` stores a GitHub token in the project's volume,
+where Pi can read it and use it for anything the token allows. With the broker,
+the token stays on your Mac. git and `gh` in the container talk to a per-run
+proxy on the host. It adds the token to each request itself and enforces a
+small policy. Pi only gets a per-run proxy token that stops working when the run
+ends. macOS (Docker Desktop) only for now; on Linux, Pithos says the broker is
+unavailable and GitHub works as before.
+
+**Setup.** Create a dedicated
+[fine-grained token](https://github.com/settings/personal-access-tokens/new)
+with access to **only the repositories Pi should work on**, and these
+repository permissions: **Contents**, **Pull requests** and **Issues**:
+read and write; **Metadata**: read. Give it **no Workflows** permission, so Pi
+can't change GitHub Actions: the broker doesn't look inside pushed commits and
+relies on GitHub for that. Pithos accepts only fine-grained tokens
+(`github_pat_…`), not classic ones. On the **host**, create the private file:
+
+```bash
+mkdir -p -m 700 "$HOME/.config/pithos/github"
+chmod 700 "$HOME/.config/pithos/github"
+(umask 077; touch "$HOME/.config/pithos/github/.env")
+chmod 600 "$HOME/.config/pithos/github/.env"
+```
+
+Open it in a host editor and add one line, `GITHUB_TOKEN=github_pat_…`. The
+same rules as the web search `.env` apply: literal `NAME=value`, no quotes, and
+the directory stays outside every container bind mount. The next Pithos launch
+(Pi or `pithos run -- …`) prints `» github: …` when the broker is on.
+
+**What Pi may do**, on top of what the token itself allows:
+
+- **git:** fetch anything; push only to branches matching
+  `github.push_branches` in `.pithos` (default `pithos-clone-*`, the
+  [`--clone`](#isolated-clones-and-parallel-agents---clone) branches).
+  Force-pushes to those branches are allowed. Deleting branches, pushing
+  tags, signed pushes and Git LFS are refused. Git
+  prints the reason next to each refused ref. SSH-style remotes
+  (`git@github.com:…`) are rewritten to HTTPS for the run.
+- **REST API:** all reads. Writes only to create and edit pull requests and
+  issues, comment, review, request reviewers, and set labels and assignees.
+- **GraphQL:** all queries. Only the mutations `gh` uses for the same pull
+  request and issue work. Merging (including auto-merge), updating a branch,
+  changing files or refs through the API, and repository settings are refused
+  everywhere.
+- Release and archive downloads (`codeload.github.com`,
+  `objects.githubusercontent.com`) pass through untouched, without the token.
+  Every other host is refused by the proxy (Pi's own internet access is
+  unchanged).
+
+```yaml
+github:
+  push_branches: ["pithos-clone-*", "agent/*"]  # names, or prefixes ending in *
+```
+
+`push_branches: []` allows no pushes at all.
+
+**What it doesn't stop.** Pi can still do anything the policy allows with your
+token during the run: open noisy pull requests, comment, or push junk to its
+own branches. Protect `main` with a branch ruleset on GitHub as the real
+backstop. Only git and the `gh` binary use the broker: tools that call the
+GitHub API directly (for example, `curl` or an SDK) don't get the token.
+
+When the broker is on, startup deletes old tokens from the project volume
+(`~/.config/gh/hosts.yml`, `~/.git-credentials`). Deleting the file doesn't
+revoke the token: revoke old ones on GitHub.
+
 ### Per-project Node.js
 
 Declare `node` under `toolchains` to select the Node.js runtime used by project
@@ -352,6 +420,10 @@ stepping on each other's working tree, and keeps your host checkout untouched
   (`.git/config` + `.gitattributes`) can run code during patch export, confined
   to the `--network none`, capability-less export container that can only write
   its own export folder.
+- **Pushing from a clone:** if your checkout's `origin` is a GitHub remote,
+  the clone's `origin` points to the same repository over HTTPS, so with the
+  [GitHub broker](#github-broker) Pi can push its `pithos-clone-<id>` branch
+  and open a pull request. Otherwise the clone has no remote.
 - **Cleaning leftovers:** `pithos clean` finds unused leftover clone volumes
   (skipping volumes attached to live runs), exports each one to
   `~/.pithos-clones/<project>/<id>/` first, reports what was written, and only
@@ -594,7 +666,8 @@ Project packages are installed from `pi.extensions` when the container starts.
 The mapping accepts exact `npm:<version>` pins or `git:<url>#<ref>` specs;
 undeclared npm packages are removed from the project's persistent volume.
 
-If you need GitHub access (`gh`, git push over HTTPS) inside the container, run
+For GitHub access (`gh`, git push over HTTPS) prefer the
+[GitHub broker](#github-broker): it keeps the token on your Mac. Without it, run
 `bootstrap.sh` with explicit non-secret identity variables:
 
 ```sh

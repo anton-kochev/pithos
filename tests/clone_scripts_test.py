@@ -32,9 +32,9 @@ def git(cwd, *args):
     return res.stdout
 
 
-def make_repo(path):
+def make_repo(path, object_format="sha1"):
     path.mkdir(parents=True, exist_ok=True)
-    git(path, "init", "-b", "main")
+    git(path, "init", "-b", "main", f"--object-format={object_format}")
     git(path, "config", "user.name", "Test User")
     git(path, "config", "user.email", "test@example.com")
     (path / ".gitignore").write_text("ignored.txt\n")
@@ -247,6 +247,42 @@ class CloneScriptsTests(unittest.TestCase):
         git(receiver, "switch", target_branch)
         self.assertEqual((receiver / "detached.txt").read_text(), "detached commit\n")
 
+    def test_sha256_repository_clones_and_exports(self):
+        host_repo = self.root / "host-sha256"
+        base_sha = make_repo(host_repo, object_format="sha256")
+        self.assertEqual(len(base_sha), 64)
+        clone_ws = self.root / "clone-sha256"
+        clone_ws.mkdir()
+        target_branch = "pithos-clone-5ha25600"
+
+        self.assertEqual(self.run_init(host_repo, clone_ws, target_branch)["base_sha"], base_sha)
+        git(clone_ws, "config", "user.name", "Pi Agent")
+        git(clone_ws, "config", "user.email", "pi@example.com")
+        (clone_ws / "sha256.txt").write_text("sha256 commit\n")
+        git(clone_ws, "add", "sha256.txt")
+        git(clone_ws, "commit", "-m", "commit in a sha256 repo")
+        (clone_ws / "sha256.txt").write_text("uncommitted on top\n")
+
+        export_dir = self.root / "export-sha256"
+        reply = self.run_export(clone_ws, export_dir, base_sha, target_branch)
+        self.assertTrue(reply["has_bundle"])
+        self.assertTrue(reply["has_patch"])
+        self.assertEqual(reply["commit_count"], 1)
+
+        receiver = self.root / "receiver-sha256"
+        git(self.root, "clone", str(host_repo), str(receiver))
+        self.assertEqual(git(receiver, "rev-parse", "--show-object-format").strip(), "sha256")
+        git(
+            receiver,
+            "fetch",
+            str(export_dir / "commits.bundle"),
+            f"{target_branch}:{target_branch}",
+        )
+        git(receiver, "switch", target_branch)
+        self.assertEqual((receiver / "sha256.txt").read_text(), "sha256 commit\n")
+        git(receiver, "apply", str(export_dir / "uncommitted.patch"))
+        self.assertEqual((receiver / "sha256.txt").read_text(), "uncommitted on top\n")
+
     def test_init_clones_linked_worktree_from_readonly_source_and_shared_git(self):
         primary = self.root / "primary"
         make_repo(primary)
@@ -309,6 +345,32 @@ class CloneScriptsTests(unittest.TestCase):
             target_branch,
             git(host_repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines(),
         )
+
+    def test_init_points_origin_at_the_sources_github_remote_over_https(self):
+        cases = [
+            ("git@github.com:octo/repo.git", "https://github.com/octo/repo.git"),
+            ("ssh://git@github.com/octo/re.po", "https://github.com/octo/re.po.git"),
+            ("https://github.com/octo/repo", "https://github.com/octo/repo.git"),
+            ("https://gitlab.com/octo/repo.git", None),
+            ("https://github.com/octo/repo/extra", None),
+            ("https://user:pw@github.com/octo/repo.git", None),
+            (None, None),
+        ]
+        for index, (source_url, expected) in enumerate(cases):
+            with self.subTest(source_url=source_url):
+                host_repo = self.root / f"host-origin-{index}"
+                make_repo(host_repo)
+                if source_url:
+                    git(host_repo, "remote", "add", "origin", source_url)
+                clone_ws = self.root / f"clone-origin-{index}"
+                clone_ws.mkdir()
+                self.run_init(host_repo, clone_ws, "pithos-clone-0000000" + str(index))
+                remotes = git(clone_ws, "remote").split()
+                if expected:
+                    self.assertEqual(remotes, ["origin"])
+                    self.assertEqual(git(clone_ws, "remote", "get-url", "origin").strip(), expected)
+                else:
+                    self.assertEqual(remotes, [])
 
 
 if __name__ == "__main__":

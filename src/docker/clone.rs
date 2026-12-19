@@ -136,8 +136,9 @@ pub fn is_valid_clone_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A full commit ID: 40 hex digits for SHA-1 repositories, 64 for SHA-256.
 pub fn is_valid_sha(sha: &str) -> bool {
-    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_safe_path_segment(segment: &str) -> bool {
@@ -1012,6 +1013,16 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn commit_ids_may_be_sha1_or_sha256() {
+        assert!(is_valid_sha(SHA));
+        assert!(is_valid_sha(&"a".repeat(64)));
+        assert!(!is_valid_sha(&"a".repeat(41)));
+        assert!(!is_valid_sha(&"a".repeat(63)));
+        assert!(!is_valid_sha(&"A".repeat(40)));
+        assert!(!is_valid_sha(""));
+    }
 
     #[test]
     fn naming_helpers_produce_unique_per_clone_identifiers() {

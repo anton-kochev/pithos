@@ -17,9 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes (`uncommitted.patch`) to `~/.pithos-clones/<project>/<id>/` on exit,
   and teaches `pithos clean` to export leftover clone volumes before offering
   deletion.
+- GitHub broker (macOS): with `GITHUB_TOKEN` in
+  `~/.config/pithos/github/.env`, git and `gh` in the container reach GitHub
+  through a per-run host proxy that adds the token itself, so it never enters
+  the container. The broker lets Pi fetch, push only to `github.push_branches`
+  (default `pithos-clone-*`), and create and edit pull requests and issues;
+  merging, branch deletion, tags, contents and settings writes are refused.
+  `--clone` runs keep the source's GitHub `origin` (over HTTPS) so Pi can push
+  its clone branch.
 
 ### Fixed
 
+- `--clone` now works with SHA-256 repositories. It used to refuse their
+  64-digit commit IDs and built its export bundle as SHA-1.
 - Concurrent `pithos` launches on the same project now serialize startup
   seeding and extension reconciliation with a lockfile and write
   `~/.pi/agent/settings.json` atomically, preventing startup races on the
@@ -27,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- With the GitHub broker on, container startup deletes old GitHub tokens
+  (`~/.config/gh/hosts.yml`, `~/.git-credentials`) from the project volume and
+  reminds you to revoke them.
 - Main Pi containers now launch with `--cap-drop=ALL` and
   `--security-opt=no-new-privileges`.
 - The host guard now also blocks RFC 1918 private LAN ranges, link-local

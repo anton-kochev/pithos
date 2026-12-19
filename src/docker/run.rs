@@ -13,6 +13,9 @@ pub enum RunError {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[error(transparent)]
     WebConfig(#[from] crate::web_search::WebConfigError),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error(transparent)]
+    GithubConfig(#[from] crate::github_broker::GithubConfigError),
     #[error("cannot initialize home volume {volume}: {detail}")]
     InitializeHome { volume: String, detail: String },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -34,6 +37,9 @@ pub struct RunEnvironment<'a> {
     pub clipboard_url: Option<&'a str>,
     pub clipboard_shim: Option<&'a Path>,
     pub browser: Option<&'a crate::browser::BrowserRun>,
+    /// Branch patterns the GitHub broker lets Pi push (`github.push_branches`
+    /// in `.pithos`). `None` means the default, `pithos-clone-*`.
+    pub github_push_branches: Option<&'a [String]>,
 }
 
 /// Inputs for launching a project container.
@@ -237,6 +243,12 @@ fn run_inner(
                 .chain(mounts.iter().map(|bind| bind.source.as_path())),
         )?
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let github_config = crate::github_broker::GithubConfig::load(
+        std::iter::once(workspace.as_path())
+            .chain(shared_git.as_deref())
+            .chain(mounts.iter().map(|bind| bind.source.as_path())),
+    )?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = pi_args;
     let holder = GUARDED.then(|| match request.clone {
@@ -302,6 +314,30 @@ fn run_inner(
     } else {
         Vec::new()
     };
+    // GitHub goes through the broker for Pi and plain commands alike: both
+    // see only the per-run proxy token, never the host's GitHub token.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let github_session = {
+        let default = [crate::config::DEFAULT_PUSH_BRANCHES.to_owned()];
+        let branches = request.environment.github_push_branches.unwrap_or(&default);
+        github_config.start(branches, &workspace)
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let github_env = {
+        let mut options = Vec::new();
+        for (source, target) in github_session.mounts() {
+            let mut mount = crate::sessions::bind_mount(&source, target)?;
+            mount.push(",readonly");
+            options.extend(["--mount".into(), mount]);
+        }
+        let mut vars = github_session.environment();
+        for (key, _) in &vars {
+            options.extend(["-e".into(), key.into()]);
+        }
+        args.splice(1..1, options);
+        append_git_config(&mut args, &mut vars, &github_session.git_config());
+        vars
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let guard = {
         let mut ports: std::collections::BTreeSet<u16> =
@@ -309,6 +345,7 @@ fn run_inner(
         if let Some(session) = &web_session {
             ports.extend(session.host_port());
         }
+        ports.extend(github_session.host_port());
         let network_options = holder_network_options(request.project, request.environment);
         let spec = match request.environment.browser {
             Some(browser) => browser.dev_guard(request.image_tag, network_options, ports),
@@ -332,7 +369,7 @@ fn run_inner(
     // accidentally swallow the user's TTY.
     let mut command = docker_run_command(&args, request.environment.clipboard_url);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    command.envs(web_env);
+    command.envs(web_env).envs(github_env);
     command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -343,7 +380,7 @@ fn run_inner(
         loop {
             if let Some(status) = child.try_wait()? {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                drop(web_session);
+                drop((web_session, github_session));
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 drop(guard);
                 return Ok(status);
@@ -368,18 +405,20 @@ fn run_inner(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let search_ready = matches!(&web_session, Some(crate::web_search::WebSession::Ready(_)));
-        let reason = match (search_ready, request.clone.is_some()) {
-            (true, true) => Some("search and clone export"),
-            (true, false) => Some("search"),
-            (false, true) => Some("clone export"),
-            (false, false) => None,
-        };
-        if let Some(reason) = reason {
-            detach_watch.wait_while_present(status, &args, reason);
+        let kept: Vec<&str> = [
+            (search_ready, "search"),
+            (github_session.is_ready(), "GitHub access"),
+            (request.clone.is_some(), "clone export"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if !kept.is_empty() {
+            detach_watch.wait_while_present(status, &args, &kept.join(" and "));
         }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    drop(web_session);
+    drop((web_session, github_session));
     // Pi's container is gone (or detached and waited for above); its holder
     // goes last.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -744,6 +783,36 @@ fn initialize_home_args(image_tag: &str, volume: &str) -> Vec<OsString> {
     .into_iter()
     .map(OsString::from)
     .collect()
+}
+
+/// Append `pairs` to the run's `GIT_CONFIG_*` entries. Only names go in the
+/// Docker argv; the values ride in `env`, since one holds the run token.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn append_git_config(
+    args: &mut Vec<OsString>,
+    env: &mut Vec<(String, String)>,
+    pairs: &[(String, String)],
+) {
+    let base = super::workspace::git_safe_directory("");
+    let Some(count) = args.iter().position(|arg| *arg == *base[0]) else {
+        return;
+    };
+    if pairs.is_empty() {
+        return;
+    }
+    // git_safe_directory sets one entry: index 0.
+    args[count] = "GIT_CONFIG_COUNT".into();
+    env.push(("GIT_CONFIG_COUNT".into(), (1 + pairs.len()).to_string()));
+    let mut options: Vec<OsString> = Vec::new();
+    for (offset, (key, value)) in pairs.iter().enumerate() {
+        let index = offset + 1;
+        for (name, value) in [("KEY", key), ("VALUE", value)] {
+            let name = format!("GIT_CONFIG_{name}_{index}");
+            options.extend(["-e".into(), name.clone().into()]);
+            env.push((name, value.clone()));
+        }
+    }
+    args.splice(1..1, options);
 }
 
 fn docker_run_command(args: &[OsString], clipboard_url: Option<&str>) -> Command {

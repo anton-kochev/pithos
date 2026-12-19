@@ -132,6 +132,7 @@ pub(crate) fn run_run(
     // The host guard keeps Pi, and the browser it drives, off the host except
     // these ports (plus Pithos's own per-run ports for Pi).
     let host_access = pithos::config::host_access(inputs.yaml).expect("validated config");
+    let github_policy = pithos::config::github(inputs.yaml).expect("validated config");
     let browser_run = match inputs.browser.mode() {
         Some(browser_mode) => {
             match pithos::browser::BrowserRun::start(
@@ -293,6 +294,7 @@ pub(crate) fn run_run(
             clipboard_url: clipboard_url.as_deref(),
             clipboard_shim: clipboard_bridge.as_ref().map(|bridge| bridge.shim_path()),
             browser: browser_run.as_ref(),
+            github_push_branches: Some(&github_policy.push_branches),
         },
         clone: clone_mount,
         command: effective_cmd,

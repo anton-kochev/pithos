@@ -1,5 +1,7 @@
 mod error;
 mod extras;
+mod github;
+pub use github::{DEFAULT_PUSH_BRANCHES, GithubPolicy, github};
 mod host_access;
 pub use host_access::{HostAccess, host_access};
 mod pi;
@@ -95,5 +97,6 @@ pub fn load(bytes: &[u8]) -> Result<YamlOwned, ConfigError> {
     }
     session_storage(&doc)?;
     host_access(&doc)?;
+    github(&doc)?;
     Ok(doc)
 }
