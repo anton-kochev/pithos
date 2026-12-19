@@ -256,6 +256,114 @@ When the broker is on, startup deletes old tokens from the project volume
 (`~/.config/gh/hosts.yml`, `~/.git-credentials`). Deleting the file doesn't
 revoke the token: revoke old ones on GitHub.
 
+### LLM broker
+
+Without it, Pi stores OAuth credentials (`openai`, `openai-codex`,
+`google-ai-ultra`) in `~/.pi/agent/auth.json` inside each project's volume,
+where any command in the container can read and exfiltrate the access tokens,
+refresh tokens, and Google's DPoP private key. With the broker, the real
+credentials stay on your Mac under `~/.config/pithos/llm/auth.json` (`0700`
+directory, `0600` file, outside every container bind mount). The container holds
+only synthetic placeholder entries (year-2100 expiry, no real tokens or DPoP
+key), and Pi reaches the configured LLM APIs through a per-run host HTTPS proxy
+that refreshes expired tokens on the Mac behind a file lock and injects the real
+credentials upstream.
+
+macOS (Docker Desktop) only for now; on Linux, Pithos says the broker is
+unavailable and Pi uses the project volume as before. Without
+`~/.config/pithos/llm/auth.json`, behavior is unchanged.
+
+**Setup.** If you have already logged in inside a Pithos project, import those
+credentials to your Mac:
+
+```bash
+pithos auth import --from-project                        # read from pithos-home-<project> (base image only)
+pithos auth import --from-project --provider openai      # import one specific provider
+pithos auth import [path] [--provider <name>] [--yes]    # import from a local file (~/.pi/agent/auth.json by default)
+
+pithos auth status                                       # check stored providers and expiry (never prints tokens)
+pithos auth logout <provider>                            # remove one provider from host storage
+```
+
+By default, `pithos auth import` selects only new or changed supported entries
+(or only the providers named with `--provider`), prints each token's non-secret
+account identity (email / `accountId`, or public DPoP key thumbprint for Google
+AI Ultra), warns loudly if a provider's identity changed from the entry already
+stored on your Mac, and asks for confirmation before writing
+`~/.config/pithos/llm/auth.json` (pass `--yes` for non-interactive scripts).
+When importing `google-ai-ultra`, it also reads Pi's public Google Desktop OAuth
+client ID and secret from `client-identity.js` (`--network none --read-only`),
+trying the current project image (`pithos:<project>`) first and falling back to
+the base image, prints which image they came from, and stores them on the host
+alongside the `google-ai-ultra` entry (they never enter the container). If
+`pithos auth status` or a refresh reports missing Google client config, re-run
+`pithos auth import`.
+
+Supported providers: `openai`, `openai-codex`, and `google-ai-ultra`. On the
+next `pithos` start, startup removes only the brokered providers' real entries
+from the project volume's `~/.pi/agent/auth.json` (and legacy `oauth.json`),
+merges placeholder entries, preserves any unbrokered providers, and reminds you
+to revoke old tokens if they were exposed. If you later disable the broker
+(with `pithos auth logout` or by removing `~/.config/pithos/llm/auth.json`),
+project volumes still contain those placeholder entries until you run `/login`
+inside Pi or restore host credentials; container startup prints a warning when
+placeholders remain while the broker is off.
+
+**Re-login flow** (for example when Google AI Ultra's 7-day grant expires):
+
+1. Run `/login` inside Pi.
+2. Immediately run `pithos auth import --from-project --provider <provider>` on
+   your Mac and verify the printed account identity before confirming
+   (placeholders and unchanged entries for other providers are skipped, so
+   existing host logins stay intact).
+3. Restart `pithos` so startup cleanup retires the volume copy.
+
+**Account-swap risk on `--from-project`:** because `--from-project` reads from
+the Pi-writable project volume, a prompt-injected Pi could overwrite
+`~/.pi/agent/auth.json` right after `/login` with an attacker's own tokens so
+future prompts and code would go to the attacker's account. Always check the
+printed email / `accountId` (or re-login from a fresh session) before confirming
+an import, and prefer `--provider <name>` so only the provider you just logged
+into can change. The import helper always runs the trusted base image, never
+the project image.
+
+**What Pi may do:**
+
+- Only the exact inference endpoints for configured providers receive host
+  credentials: `POST api.openai.com/v1/responses`,
+  `POST chatgpt.com/backend-api/codex/responses`, and
+  `POST generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota`.
+  All other paths and methods on those hosts are refused (`403`).
+- OpenAI Codex WebSocket upgrades (`Upgrade: websocket`) are answered locally
+  with `426` so Pi falls back immediately to zstd-compressed SSE.
+- Other `:443` HTTPS traffic (such as `pi.dev` model catalog refreshes, `/login`
+  token exchanges, and package registries from Pi's `bash` tool) is
+  blind-tunneled without TLS interception or secrets, only after verifying every
+  resolved IP is public (private, loopback, link-local, and metadata ranges stay
+  blocked, matching `host_guard`), under a separate 256-connection cap so
+  package installs cannot starve LLM calls.
+
+**Trade-offs and caveats:**
+
+- **Brief volume exposure on `/login`:** running `/login` inside Pi writes real
+  tokens into the project volume until the next `pithos` start retires them. Run
+  `pithos auth import --from-project` and restart right after `/login`.
+- **Live-run calls:** while a run is live, code in the container can still make
+  model calls through the per-run proxy using your subscription—it just cannot
+  read or steal the tokens or DPoP key (same trade-off as the GitHub broker).
+- **Pi upgrade coupling:** the broker mirrors Pi's OAuth client identities and
+  refresh flows for `openai`, `openai-codex`, and `google-ai-ultra`, so a Pi
+  upgrade that changes those contracts can break host-side refresh until Pithos
+  is updated.
+- **Proxy URL userinfo and non-443 HTTPS in `bash` tools:** `pi-launch` sets
+  `HTTPS_PROXY=http://pithos:<token>@host.docker.internal:<port>` for Pi, which
+  Pi's `bash` tool inherits (`git` and `gh` override it for GitHub, and
+  `NO_PROXY` bypasses loopback/`host.docker.internal`). Because the proxy only
+  tunnels port `443`, HTTPS requests to **non-443 ports** from Pi's `bash` tool
+  get `403` from the broker instead of connecting directly. Likewise, if a CLI
+  tool inside `bash` rejects userinfo in `HTTPS_PROXY`, bypass the proxy for
+  that non-LLM command with `env -u HTTPS_PROXY -u https_proxy <command>`.
+
 ### Per-project Node.js
 
 Declare `node` under `toolchains` to select the Node.js runtime used by project
@@ -437,10 +545,11 @@ stepping on each other's working tree, and keeps your host checkout untouched
   `--continue` or `--resume` in `--clone` mode resumes the **conversation**
   only; the working tree is always a fresh clone from `HEAD`. Reattaching to an
   old clone volume is out of scope.
-- **Known limitation for parallel runs:** parallel runs on the same project
-  still share `pithos-home-<project>` (so you don't have to `/login` for every
-  clone). Concurrent OAuth token refreshes writing `~/.pi/agent/auth.json` can
-  race; Pithos does not serialize Pi's internal `auth.json` writes.
+- **Parallel OAuth refreshes:** parallel runs on the same project share
+  `pithos-home-<project>`. With the [LLM broker](#llm-broker) enabled,
+  host-side OAuth refreshes are serialized behind a lockfile so parallel runs do
+  not race on rotating refresh tokens. Without the LLM broker, concurrent Pi
+  refreshes writing `~/.pi/agent/auth.json` inside the volume can still race.
 
 ### Observing the agent (`--tmux`)
 

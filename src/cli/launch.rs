@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use pithos::browser::BrowserSelection;
 use pithos::output::{Style, narrate};
 
-use super::args::{RejectKind, Subcommand, USAGE};
+use super::args::{AuthAction, RejectKind, Subcommand, USAGE};
+use super::cmd::auth::run_auth;
 use super::cmd::build::run_build;
 use super::cmd::clean::run_clean;
 use super::cmd::info::run_info;
@@ -53,6 +54,23 @@ pub(crate) fn launch(subcommand: Subcommand) -> ExitCode {
     // Host-only: no daemon, no `.pithos`, no Dockerfile.
     if let Subcommand::WorktreeTrust { trust } = subcommand {
         return run_worktree_trust(trust, style);
+    }
+
+    // Auth management short-circuits before `.pithos` / Dockerfile emission;
+    // only `--from-project` talks to the Docker daemon.
+    if let Subcommand::Auth(action) = subcommand {
+        if matches!(
+            action,
+            AuthAction::Import {
+                from_project: true,
+                ..
+            }
+        ) {
+            if let Err(code) = require_daemon(style) {
+                return code;
+            }
+        }
+        return run_auth(action, style);
     }
 
     // Clean needs the daemon but neither cwd resolution nor Dockerfile emit —
@@ -169,7 +187,10 @@ pub(crate) fn launch(subcommand: Subcommand) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Subcommand::Clean { .. } | Subcommand::RebuildBase | Subcommand::WorktreeTrust { .. } => {
+        Subcommand::Auth(_)
+        | Subcommand::Clean { .. }
+        | Subcommand::RebuildBase
+        | Subcommand::WorktreeTrust { .. } => {
             unreachable!("handled by short-circuit above")
         }
         Subcommand::Help | Subcommand::Version => {

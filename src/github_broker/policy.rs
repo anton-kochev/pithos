@@ -43,17 +43,7 @@ pub(crate) enum GitRoute {
     ReceivePack,
 }
 
-/// Classify a request to `github.com`. Only Git smart HTTP is allowed; the
-/// web UI, archives and LFS are not.
-/// An origin-form request target (`/path?query`): nothing that could turn
-/// `{base}{target}` into a different host once the token is attached.
-pub(crate) fn origin_form(target: &str) -> bool {
-    target.starts_with('/')
-        && !target.starts_with("//")
-        && target
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
-}
+pub(crate) use crate::https_broker::http::origin_form;
 
 pub(crate) fn git_route(method: &str, target: &str) -> Result<GitRoute, String> {
     let deny = || {

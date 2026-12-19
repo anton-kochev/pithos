@@ -82,7 +82,10 @@ fn launches_do_not_automatically_import_workspace_env() {
                 environment.iter().all(|value| {
                     matches!(
                         *value,
-                        "COLORTERM=truecolor" | "PITHOS_CLIPBOARD_URL" | "PITHOS_GITHUB_STATUS"
+                        "COLORTERM=truecolor"
+                            | "PITHOS_CLIPBOARD_URL"
+                            | "PITHOS_GITHUB_STATUS"
+                            | "PITHOS_LLM_STATUS"
                     ) || (!arguments.contains(&"app") && *value == "PITHOS_WEB_SEARCH_STATUS")
                         || *value == sessions
                         || trust.contains(&value.to_string())

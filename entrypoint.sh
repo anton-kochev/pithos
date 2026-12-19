@@ -6,7 +6,9 @@
 #      (no-clobber except the image-owned pithos-instructions.ts extension)
 #   2. Set git identity from GIT_USER_NAME / GIT_USER_EMAIL env vars
 #   3. With the host GitHub broker ready, delete old in-container tokens
-#   4. exec the command passed to docker run (default: `sleep infinity`)
+#   4. With the host LLM broker ready, retire brokered provider tokens in
+#      ~/.pi/agent/auth.json (and legacy oauth.json) and install placeholders
+#   5. exec the command passed to docker run (default: `sleep infinity`)
 #
 # Pi version is determined at image build time: from `pi.version` in
 # `.pithos` if set, otherwise the base image's floor. The entrypoint no
@@ -56,6 +58,18 @@ write_settings_atomically() (
   else
     chmod 0644 "$staged" || return 1
   fi
+  mv -fT -- "$staged" "$target"
+)
+
+write_auth_atomically() (
+  local target="$1"
+  local dir base staged
+  dir=$(dirname -- "$target")
+  base=$(basename -- "$target")
+  staged=$(mktemp "$dir/.${base}.XXXXXX") || return 1
+  trap 'rm -f -- "$staged"' EXIT
+  chmod 0600 "$staged" || return 1
+  cat > "$staged" || return 1
   mv -fT -- "$staged" "$target"
 )
 
@@ -246,6 +260,79 @@ JSON
         | map(sub("^npm:"; "") | sub("(?<=.)@[^@]*$"; ""))
         | .[]
       ' "$settings" 2>/dev/null)
+    fi
+  fi
+
+  # ─── Job 4: retire brokered LLM tokens and install placeholders ─────
+  # Serialized under the startup lock because parallel runs share
+  # pithos-home-<project>. Only brokered providers are retired and replaced;
+  # any unbrokered provider entries stay intact.
+  LLM_DUMMY_AUTH="/run/pithos-llm/auth.json"
+  if [[ "${PITHOS_LLM_STATUS:-}" == "ready" && -r "$LLM_DUMMY_AUTH" ]]; then
+    auth_file="$PI_AGENT_DIR/auth.json"
+    oauth_file="$PI_AGENT_DIR/oauth.json"
+    retired_llm=()
+
+    existing_auth="{}"
+    if [[ -f "$auth_file" && ! -L "$auth_file" ]]; then
+      if parsed_auth=$(jq -ce 'if type == "object" then . else error("not object") end' "$auth_file" 2>/dev/null); then
+        existing_auth="$parsed_auth"
+      fi
+    fi
+
+    while IFS= read -r provider; do
+      [[ -n "$provider" ]] && retired_llm+=("$provider")
+    done < <(jq -rn --argjson existing "$existing_auth" --slurpfile dummy "$LLM_DUMMY_AUTH" '
+      ($dummy[0] // {}) as $d
+      | ($d | keys[]) as $k
+      | select(($existing | has($k)) and ($existing[$k] != $d[$k]) and (($existing[$k].refresh // "") != "pithos-broker"))
+      | $k
+    ' 2>/dev/null)
+
+    merged_auth=$(jq -n --argjson existing "$existing_auth" --slurpfile dummy "$LLM_DUMMY_AUTH" '
+      $existing + ($dummy[0] // {})
+    ' 2>/dev/null)
+    if [[ -n "$merged_auth" ]]; then
+      if [[ ! -f "$auth_file" || -L "$auth_file" ]] || ! jq -ne --argjson a "$existing_auth" --argjson b "$merged_auth" '$a == $b' >/dev/null 2>&1; then
+        printf '%s\n' "$merged_auth" | write_auth_atomically "$auth_file"
+      fi
+    fi
+
+    if [[ -f "$oauth_file" && ! -L "$oauth_file" ]]; then
+      if existing_oauth=$(jq -ce 'if type == "object" then . else error("not object") end' "$oauth_file" 2>/dev/null); then
+        while IFS= read -r provider; do
+          [[ -n "$provider" ]] && retired_llm+=("$provider")
+        done < <(jq -rn --argjson existing "$existing_oauth" --slurpfile dummy "$LLM_DUMMY_AUTH" '
+          (($dummy[0] // {}) | keys[]) as $k
+          | select($existing | has($k))
+          | $k
+        ' 2>/dev/null)
+        stripped_oauth=$(jq -n --argjson existing "$existing_oauth" --slurpfile dummy "$LLM_DUMMY_AUTH" '
+          reduce (($dummy[0] // {}) | keys[]) as $k ($existing; del(.[$k]))
+        ' 2>/dev/null)
+        if [[ "$stripped_oauth" == "{}" ]]; then
+          rm -f -- "$oauth_file"
+        elif [[ -n "$stripped_oauth" && "$stripped_oauth" != "$existing_oauth" ]]; then
+          printf '%s\n' "$stripped_oauth" | write_auth_atomically "$oauth_file"
+        fi
+      fi
+    elif [[ -L "$oauth_file" ]]; then
+      rm -f -- "$oauth_file"
+    fi
+
+    if (( ${#retired_llm[@]} > 0 )); then
+      unique_retired=$(printf '%s\n' "${retired_llm[@]}" | sort -u | awk 'NR>1{printf ", "} {printf "%s", $0}')
+      echo "pithos: removed old LLM tokens from this project's volume (${unique_retired}). Revoke them on the provider if exposed: deleting the file does not." >&2
+    fi
+  elif [[ -f "$PI_AGENT_DIR/auth.json" && ! -L "$PI_AGENT_DIR/auth.json" ]]; then
+    stale_placeholders=$(jq -r '
+      if type == "object" then
+        [to_entries[] | select((.value | type == "object") and ((.value.refresh // "") == "pithos-broker")) | .key]
+        | sort | join(", ")
+      else "" end
+    ' "$PI_AGENT_DIR/auth.json" 2>/dev/null || echo "")
+    if [[ -n "$stale_placeholders" ]]; then
+      echo "pithos: warning: ~/.pi/agent/auth.json still holds Pithos broker placeholders (${stale_placeholders}) while host LLM credentials are off. Run /login inside Pi, or restore host credentials with \`pithos auth import\`." >&2
     fi
   fi
 ) 9>"$LOCK_FILE"

@@ -33,5 +33,6 @@ ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 url = "=2.5.8"
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 rcgen = { version = "=0.14.7", default-features = false, features = ["ring", "pem"] }
+ring = "=0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 httparse = "=1.10.1"

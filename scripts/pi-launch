@@ -44,6 +44,16 @@ prepare_commit_resources() (
 )
 prepare_commit_resources || exit 1
 
+# With host-held LLM credentials ready, route Pi's HTTPS traffic through the
+# per-run host proxy and trust its host-constrained CA. Keep HTTP_PROXY unset
+# and bypass local/host loopback destinations via NO_PROXY.
+if [ "${PITHOS_LLM_STATUS:-}" = "ready" ] && [ -n "${PITHOS_LLM_PROXY:-}" ]; then
+  export HTTPS_PROXY="$PITHOS_LLM_PROXY" https_proxy="$PITHOS_LLM_PROXY"
+  export NO_PROXY="localhost,127.0.0.1,::1,host.docker.internal"
+  export no_proxy="$NO_PROXY"
+  export NODE_EXTRA_CA_CERTS="/run/pithos-llm/ca.pem"
+fi
+
 runtime=/opt/pi-guild-runtime
 stock_marker="$HOME/.pi/agent/pithos-stock-runtime"
 if [ -f "$runtime/active" ] && [ ! -e "$stock_marker" ]; then

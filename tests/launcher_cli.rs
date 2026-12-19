@@ -121,7 +121,7 @@ fn fake_docker_records_invocations_even_without_home() {
     assert_eq!(fs::read_to_string(log).unwrap(), "info fixture-canary\n");
 }
 
-const USAGE_LINE: &str = "» usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]\n";
+const USAGE_LINE: &str = "» usage: pithos [run | build | info | auth | sessions | worktree | clean | rebuild-base | help | version] [options]\n";
 
 /// Any option pithos does not own in the run prefix (including the removed
 /// `--broker` and Pi options without `--pi`) is an unknown flag: exit 2

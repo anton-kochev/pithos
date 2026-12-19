@@ -40,7 +40,21 @@ pub(crate) enum RunTarget {
 }
 
 // Short usage line for fail-fast reject paths. `pithos help` prints the full usage.
-pub(crate) const USAGE: &str = "usage: pithos [run | build | info | sessions | worktree | clean | rebuild-base | help | version] [options]";
+pub(crate) const USAGE: &str = "usage: pithos [run | build | info | auth | sessions | worktree | clean | rebuild-base | help | version] [options]";
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) enum AuthAction {
+    Import {
+        from_project: bool,
+        path: Option<String>,
+        providers: Vec<String>,
+        yes: bool,
+    },
+    Status,
+    Logout {
+        provider: String,
+    },
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Subcommand {
@@ -56,6 +70,7 @@ pub(crate) enum Subcommand {
         clone: bool,
     },
     Info,
+    Auth(AuthAction),
     SessionsMigrate {
         merge: bool,
     },
@@ -131,6 +146,7 @@ impl Subcommand {
                     value: extra.clone(),
                 },
             },
+            Some("auth") => Self::parse_auth(&args[2..]),
             Some("sessions") => {
                 if args.get(2).map(String::as_str) != Some("migrate") {
                     return Self::Reject {
@@ -270,6 +286,98 @@ impl Subcommand {
         }
     }
 
+    fn parse_auth(rest: &[String]) -> Self {
+        const AUTH_USAGE: &str = "usage: pithos auth import [path | --from-project] [--provider <name>]... [--yes] | status | logout <provider>";
+        const IMPORT_USAGE: &str =
+            "usage: pithos auth import [path | --from-project] [--provider <name>]... [--yes]";
+        match rest.first().map(String::as_str) {
+            Some("import") => {
+                let mut from_project = false;
+                let mut path: Option<String> = None;
+                let mut providers = Vec::new();
+                let mut yes = false;
+                let mut i = 1;
+                while i < rest.len() {
+                    if let Some(name) = rest[i].strip_prefix("--provider=") {
+                        if name.is_empty() {
+                            return Self::Reject {
+                                kind: RejectKind::Usage,
+                                value: IMPORT_USAGE.into(),
+                            };
+                        }
+                        providers.push(name.to_owned());
+                        i += 1;
+                        continue;
+                    }
+                    match rest[i].as_str() {
+                        "--from-project" => {
+                            if path.is_some() {
+                                return Self::Reject {
+                                    kind: RejectKind::Usage,
+                                    value: IMPORT_USAGE.into(),
+                                };
+                            }
+                            from_project = true;
+                        }
+                        "--yes" => yes = true,
+                        "--provider" => {
+                            let Some(name) = rest.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                                return Self::Reject {
+                                    kind: RejectKind::Usage,
+                                    value: IMPORT_USAGE.into(),
+                                };
+                            };
+                            providers.push(name.clone());
+                            i += 1;
+                        }
+                        s if s.starts_with('-') => {
+                            return Self::Reject {
+                                kind: RejectKind::Flag,
+                                value: s.to_owned(),
+                            };
+                        }
+                        positional => {
+                            if from_project || path.is_some() {
+                                return Self::Reject {
+                                    kind: RejectKind::Usage,
+                                    value: IMPORT_USAGE.into(),
+                                };
+                            }
+                            path = Some(positional.to_owned());
+                        }
+                    }
+                    i += 1;
+                }
+                Self::Auth(AuthAction::Import {
+                    from_project,
+                    path,
+                    providers,
+                    yes,
+                })
+            }
+            Some("status") => match &rest[1..] {
+                [] => Self::Auth(AuthAction::Status),
+                [extra, ..] => Self::Reject {
+                    kind: RejectKind::Flag,
+                    value: extra.clone(),
+                },
+            },
+            Some("logout") => match &rest[1..] {
+                [provider] if !provider.starts_with('-') => Self::Auth(AuthAction::Logout {
+                    provider: provider.clone(),
+                }),
+                _ => Self::Reject {
+                    kind: RejectKind::Usage,
+                    value: "usage: pithos auth logout <provider>".into(),
+                },
+            },
+            _ => Self::Reject {
+                kind: RejectKind::Usage,
+                value: AUTH_USAGE.into(),
+            },
+        }
+    }
+
     pub(crate) fn requires_daemon(&self) -> bool {
         matches!(
             self,
@@ -278,6 +386,10 @@ impl Subcommand {
                 | Self::Clean { .. }
                 | Self::RebuildBase
                 | Self::SessionsMigrate { .. }
+                | Self::Auth(AuthAction::Import {
+                    from_project: true,
+                    ..
+                })
         )
     }
 
@@ -1142,5 +1254,79 @@ mod tests {
                 clone: false,
             }
         );
+    }
+
+    #[test]
+    fn from_args_auth_subcommands() {
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "auth", "import"])),
+            Subcommand::Auth(AuthAction::Import {
+                from_project: false,
+                path: None,
+                providers: vec![],
+                yes: false,
+            })
+        );
+        assert_eq!(
+            Subcommand::from_args(&args(&[
+                "pithos",
+                "auth",
+                "import",
+                "--from-project",
+                "--provider",
+                "google-ai-ultra",
+                "--provider=openai",
+                "--yes",
+            ])),
+            Subcommand::Auth(AuthAction::Import {
+                from_project: true,
+                path: None,
+                providers: vec!["google-ai-ultra".into(), "openai".into()],
+                yes: true,
+            })
+        );
+        assert!(
+            Subcommand::from_args(&args(&["pithos", "auth", "import", "--from-project"]))
+                .requires_daemon()
+        );
+        assert!(!Subcommand::from_args(&args(&["pithos", "auth", "import"])).requires_daemon());
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "auth", "import", "/tmp/auth.json"])),
+            Subcommand::Auth(AuthAction::Import {
+                from_project: false,
+                path: Some("/tmp/auth.json".into()),
+                providers: vec![],
+                yes: false,
+            })
+        );
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "auth", "status"])),
+            Subcommand::Auth(AuthAction::Status)
+        );
+        assert_eq!(
+            Subcommand::from_args(&args(&["pithos", "auth", "logout", "openai"])),
+            Subcommand::Auth(AuthAction::Logout {
+                provider: "openai".into(),
+            })
+        );
+        for bad in [
+            &["pithos", "auth"][..],
+            &["pithos", "auth", "login", "openai"],
+            &["pithos", "auth", "import", "--from-project", "/tmp/a"],
+            &["pithos", "auth", "import", "--provider"],
+            &["pithos", "auth", "import", "--provider="],
+            &["pithos", "auth", "logout"],
+        ] {
+            assert!(
+                matches!(
+                    Subcommand::from_args(&args(bad)),
+                    Subcommand::Reject {
+                        kind: RejectKind::Usage,
+                        ..
+                    }
+                ),
+                "{bad:?}"
+            );
+        }
     }
 }

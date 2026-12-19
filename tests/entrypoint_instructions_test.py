@@ -35,11 +35,13 @@ class EntrypointStartupTests(unittest.TestCase):
         self.bundled.write_text("current bundled instructions\n")
         self.target = self.agent / "extensions" / NAME
         script = (ROOT / "entrypoint.sh").read_text()
+        self.llm_dummy = self.root / "llm-auth.json"
         for old, new in [("/home/pi/.pi/agent", self.agent),
                          ("/opt/pi-defaults", self.defaults),
                          ("/etc/pithos/extensions.list", self.root / "absent-manifest"),
                          ("/home/pi/.config/gh", self.root / "gh"),
-                         ("/home/pi/.git-credentials", self.root / "git-credentials")]:
+                         ("/home/pi/.git-credentials", self.root / "git-credentials"),
+                         ("/run/pithos-llm/auth.json", self.llm_dummy)]:
             script = script.replace(old, str(new))
         self.script = self.root / "entrypoint.sh"
         self.script.write_text(script)
@@ -48,7 +50,7 @@ class EntrypointStartupTests(unittest.TestCase):
         return subprocess.run(
             ["bash", str(self.script), "bash", "-c", "printf startup-complete"],
             env={**os.environ, "GIT_USER_NAME": "", "GIT_USER_EMAIL": "",
-                 "PITHOS_GITHUB_STATUS": "", **env},
+                 "PITHOS_GITHUB_STATUS": "", "PITHOS_LLM_STATUS": "", **env},
             capture_output=True, text=True)
 
     def old_tokens(self):
@@ -304,6 +306,97 @@ class EntrypointStartupTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("refusing symlinked startup lock", result.stderr)
         self.assertEqual(outside.read_text(), "keep-me\n")
+
+    def write_llm_dummies(self):
+        dummies = {
+            "openai": {
+                "type": "oauth",
+                "access": "pithos-broker-openai",
+                "refresh": "pithos-broker",
+                "expires": 4102444800000,
+                "clientId": "pithos-broker",
+                "scopes": ["chatgpt.tokens.use.direct"],
+            },
+            "google-ai-ultra": {
+                "type": "oauth",
+                "access": "pithos-broker-google-ai-ultra",
+                "refresh": "pithos-broker",
+                "expires": 4102444800000,
+            },
+        }
+        self.llm_dummy.write_text(json.dumps(dummies))
+        return dummies
+
+    def test_ready_llm_broker_retires_brokered_providers_and_preserves_others(self):
+        dummies = self.write_llm_dummies()
+        self.agent.mkdir()
+        auth_path = self.agent / "auth.json"
+        auth_path.write_text(json.dumps({
+            "openai": {
+                "type": "oauth",
+                "access": "REAL_OPENAI_SECRET",
+                "refresh": "REAL_OPENAI_REFRESH",
+                "expires": 1800000000000,
+                "clientId": "cid",
+            },
+            "google-ai-ultra": {
+                "type": "oauth",
+                "access": "REAL_GOOGLE_SECRET",
+                "refresh": "REAL_GOOGLE_REFRESH",
+                "expires": 1800000000000,
+                "dpopKey": {"kty": "EC", "crv": "P-256", "x": "a", "y": "b", "d": "REAL_DPOP_D"},
+            },
+            "anthropic": {
+                "type": "api_key",
+                "key": "unbrokered-stays",
+            },
+        }))
+        oauth_path = self.agent / "oauth.json"
+        oauth_path.write_text(json.dumps({"openai": {"refresh": "LEGACY_SECRET"}}))
+
+        result = self.start(PITHOS_LLM_STATUS="ready")
+        self.assert_started(result)
+        self.assertIn("google-ai-ultra, openai", result.stderr)
+        self.assertIn("Revoke them on the provider", result.stderr)
+        for secret in ("REAL_OPENAI_SECRET", "REAL_GOOGLE_SECRET", "REAL_DPOP_D", "LEGACY_SECRET"):
+            self.assertNotIn(secret, result.stderr)
+            self.assertNotIn(secret, auth_path.read_text())
+
+        merged = json.loads(auth_path.read_text())
+        self.assertEqual(merged["openai"], dummies["openai"])
+        self.assertEqual(merged["google-ai-ultra"], dummies["google-ai-ultra"])
+        self.assertEqual(merged["anthropic"], {"type": "api_key", "key": "unbrokered-stays"})
+        self.assertEqual(stat.S_IMODE(auth_path.stat().st_mode), 0o600)
+        self.assertFalse(oauth_path.exists())
+
+        # Second run with placeholders already installed is quiet and idempotent.
+        again = self.start(PITHOS_LLM_STATUS="ready")
+        self.assert_started(again)
+        self.assertNotIn("Revoke", again.stderr)
+
+    def test_llm_auth_is_untouched_without_ready_broker(self):
+        self.write_llm_dummies()
+        self.agent.mkdir()
+        auth_path = self.agent / "auth.json"
+        original = json.dumps({"openai": {"type": "oauth", "access": "keep", "refresh": "keep", "expires": 1}})
+        auth_path.write_text(original)
+        for status in ("", "unconfigured", "unavailable"):
+            result = self.start(PITHOS_LLM_STATUS=status)
+            self.assert_started(result)
+            self.assertNotIn("Revoke", result.stderr)
+            self.assertNotIn("placeholders", result.stderr)
+        self.assertEqual(auth_path.read_text(), original)
+
+    def test_stale_llm_placeholders_warn_when_broker_is_off(self):
+        dummies = self.write_llm_dummies()
+        self.agent.mkdir()
+        (self.agent / "auth.json").write_text(json.dumps(dummies))
+        for status in ("", "unconfigured", "unavailable"):
+            result = self.start(PITHOS_LLM_STATUS=status)
+            self.assert_started(result)
+            self.assertIn("google-ai-ultra, openai", result.stderr)
+            self.assertIn("Run /login inside Pi", result.stderr)
+            self.assertIn("pithos auth import", result.stderr)
 
 
 if __name__ == "__main__":
