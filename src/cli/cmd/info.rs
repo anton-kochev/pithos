@@ -175,9 +175,35 @@ pub(crate) fn run_info(
         status,
     );
     print!("{rendered}");
+    println!("egress:       {}", format_egress_status(yaml));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     println!("llm auth:     {}", format_llm_status());
     ExitCode::SUCCESS
+}
+
+fn format_egress_status(yaml: &YamlOwned) -> String {
+    let config = pithos::config::egress(yaml).expect("validated config");
+    format_egress_status_for(config.as_ref(), cfg!(target_os = "macos"))
+}
+
+fn format_egress_status_for(config: Option<&pithos::config::EgressConfig>, macos: bool) -> String {
+    let Some(config) = config else {
+        return "unrestricted (default)".into();
+    };
+    if !macos {
+        return "allowlist configured (macOS only; launch refused on this OS)".into();
+    }
+    let custom: Vec<String> = config.allow.iter().map(ToString::to_string).collect();
+    match (config.defaults, custom.is_empty()) {
+        (true, true) => "allowlist (defaults only)".into(),
+        (true, false) => format!(
+            "allowlist (defaults + {} custom: {})",
+            custom.len(),
+            custom.join(", ")
+        ),
+        (false, true) => "allowlist (custom only: none)".into(),
+        (false, false) => format!("allowlist (custom only: {})", custom.join(", ")),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -382,5 +408,57 @@ mod tests {
         );
         assert!(out.contains("status:       unavailable"), "{out}");
         assert!(!out.contains("image id:"), "{out}");
+    }
+
+    #[test]
+    fn format_egress_status_describes_off_macos_and_non_macos_modes() {
+        assert_eq!(
+            format_egress_status_for(None, true),
+            "unrestricted (default)"
+        );
+        assert_eq!(
+            format_egress_status_for(None, false),
+            "unrestricted (default)"
+        );
+
+        let defaults_only = pithos::config::EgressConfig::default();
+        assert_eq!(
+            format_egress_status_for(Some(&defaults_only), true),
+            "allowlist (defaults only)"
+        );
+        assert_eq!(
+            format_egress_status_for(Some(&defaults_only), false),
+            "allowlist configured (macOS only; launch refused on this OS)"
+        );
+
+        let with_custom = pithos::config::EgressConfig {
+            defaults: true,
+            allow: vec![
+                pithos::config::DomainPattern::parse("docs.rs").unwrap(),
+                pithos::config::DomainPattern::parse("*.example.com").unwrap(),
+            ],
+        };
+        assert_eq!(
+            format_egress_status_for(Some(&with_custom), true),
+            "allowlist (defaults + 2 custom: docs.rs, *.example.com)"
+        );
+
+        let custom_only_empty = pithos::config::EgressConfig {
+            defaults: false,
+            allow: vec![],
+        };
+        assert_eq!(
+            format_egress_status_for(Some(&custom_only_empty), true),
+            "allowlist (custom only: none)"
+        );
+
+        let custom_only = pithos::config::EgressConfig {
+            defaults: false,
+            allow: vec![pithos::config::DomainPattern::parse("docs.rs").unwrap()],
+        };
+        assert_eq!(
+            format_egress_status_for(Some(&custom_only), true),
+            "allowlist (custom only: docs.rs)"
+        );
     }
 }
