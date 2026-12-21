@@ -335,6 +335,34 @@ fn codex_websocket_upgrade_returns_426_and_disallowed_paths_return_403() {
     assert!(nothing_sent(&seen));
 }
 
+/// A client that sends its whole body before it reads must still get the whole
+/// answer, even when the broker rejects the request without reading that body.
+#[test]
+fn rejection_reaches_a_client_that_is_still_sending_its_body() {
+    const BODY_BYTES: usize = 8 * 1024 * 1024;
+    let (base, seen) = fake_api_server();
+    let (_dir, broker) = start_broker(far_future_creds(), base.clone(), base, None, 32, 256);
+
+    let host = "generativelanguage.googleapis.com";
+    let mut request = format!(
+        "POST /v1beta/files HTTP/1.1\r\nHost: {host}\r\nContent-Length: {BODY_BYTES}\r\n\r\n"
+    )
+    .into_bytes();
+    request.resize(request.len() + BODY_BYTES, b'x');
+
+    let resp = exchange(&broker, host, &request);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    let (head, body) = resp.split_once("\r\n\r\n").expect("complete response head");
+    let declared: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .expect("Content-Length")
+        .parse()
+        .unwrap();
+    assert_eq!(body.len(), declared, "{resp}");
+    assert!(nothing_sent(&seen));
+}
+
 #[test]
 fn sse_chunks_stream_incrementally_before_upstream_finishes() {
     let (base, release) = streaming_sse_server();
