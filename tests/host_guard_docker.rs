@@ -74,6 +74,7 @@ fn the_host_is_out_of_reach_except_allowed_ports() {
         network_options,
         labels: vec![("dev.pithos.host-guard-test".into(), "1".into())],
         allowed_ports: BTreeSet::from([allowed_port]),
+        egress_restricted: false,
     })
     .unwrap();
     assert!(exists(&name));
@@ -135,6 +136,7 @@ fn an_image_without_iptables_is_refused_and_leaves_nothing_behind() {
         network_options: vec![],
         labels: vec![],
         allowed_ports: BTreeSet::new(),
+        egress_restricted: false,
     })
     .unwrap_err();
     assert!(
@@ -173,6 +175,7 @@ fn a_peer_reaches_the_guarded_container_through_the_holders_alias() {
             .to_vec(),
         labels: vec![],
         allowed_ports: BTreeSet::new(),
+        egress_restricted: false,
     });
     let server = format!("pithos-guard-server-{id}");
     let result = guard.as_ref().map(|guard| {

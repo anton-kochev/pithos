@@ -119,6 +119,7 @@ def discover():
         'nameservers': nameservers(),
         'gateways': gateways(),
         'subnets': subnets(),
+        'has_ipv6': os.path.exists('/proc/net/if_inet6'),
     }, sys.stdout)
 
 
@@ -161,7 +162,10 @@ def probe():
             continue
         connection.close()
         reached.append([host, port])
-    json.dump({'reached': reached}, sys.stdout)
+    unresolved = [
+        name for name in request.get('require_hosts', []) if not addresses(name)
+    ]
+    json.dump({'reached': reached, 'unresolved': unresolved}, sys.stdout)
 
 
 MODES = {'discover': discover, 'apply': apply, 'probe': probe}

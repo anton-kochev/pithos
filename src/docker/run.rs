@@ -382,6 +382,7 @@ fn run_inner(
                 network_options,
                 labels: vec![(GUARD_LABEL.into(), request.project.into())],
                 allowed_ports: ports,
+                egress_restricted: false,
             },
         };
         super::host_guard::HostGuard::start(&spec)?

@@ -434,6 +434,7 @@ impl BrowserRun {
                     ]),
                     labels: vec![(LABEL.into(), run.owned.id.clone())],
                     allowed_ports: host_ports.clone(),
+                    egress_restricted: false,
                 },
             )?;
             let network = guard.network();
@@ -669,6 +670,7 @@ impl BrowserRun {
             network_options,
             labels: vec![(LABEL.into(), self.owned.id.clone())],
             allowed_ports: ports,
+            egress_restricted: false,
         }
     }
     fn helper_args(&self, mut values: Vec<OsString>) -> Vec<OsString> {
