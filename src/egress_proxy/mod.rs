@@ -19,6 +19,9 @@ use std::{
 
 const CONTAINER_HOST: &str = "host.docker.internal";
 const NO_PROXY_VALUE: &str = "localhost,127.0.0.1,::1,host.docker.internal";
+/// Tells in-container tools that egress mode is on and `HTTPS_PROXY` is the
+/// Pithos host proxy (`@pithos-kit/web` routes `web_fetch` through it).
+const STATUS_ENV: &str = "PITHOS_EGRESS_STATUS";
 const DENIED_LOG_FILE: &str = "egress-denied.log";
 
 #[derive(Debug, thiserror::Error)]
@@ -169,8 +172,8 @@ impl EgressSession {
         self.proxy.is_some()
     }
 
-    /// Container proxy env vars. Values ride in Docker's client environment,
-    /// never its argv. Pass `shared_proxy_url` when `llm_broker` owns the port.
+    /// Container proxy env vars plus the `PITHOS_EGRESS_STATUS=ready` marker.
+    /// Values ride in Docker's client environment, never its argv. Pass `shared_proxy_url` when `llm_broker` owns the port.
     pub(crate) fn environment(&self, shared_proxy_url: Option<&str>) -> Vec<(String, String)> {
         let url = match (&self.proxy, shared_proxy_url) {
             (Some(proxy), _) => format!(
@@ -187,6 +190,7 @@ impl EgressSession {
             ("https_proxy".into(), url),
             ("NO_PROXY".into(), NO_PROXY_VALUE.into()),
             ("no_proxy".into(), NO_PROXY_VALUE.into()),
+            (STATUS_ENV.into(), "ready".into()),
         ]
     }
 

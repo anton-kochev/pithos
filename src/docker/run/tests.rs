@@ -972,6 +972,11 @@ fn llm_and_egress_combinations_select_single_port_or_standalone_cleanly() {
     assert!(standalone_env.iter().any(|(k, v)| {
         k == "HTTPS_PROXY" && v.ends_with(&format!("@host.docker.internal:{standalone_port}"))
     }));
+    assert!(
+        standalone_env
+            .iter()
+            .any(|(k, v)| k == "PITHOS_EGRESS_STATUS" && v == "ready")
+    );
 
     // (LLM=on, Egress=on): shared with LLM broker -> no second port; env uses
     // the LLM broker's proxy URL.
@@ -992,5 +997,10 @@ fn llm_and_egress_combinations_select_single_port_or_standalone_cleanly() {
         shared_env
             .iter()
             .any(|(k, v)| k == "NO_PROXY" && v.contains("host.docker.internal"))
+    );
+    assert!(
+        shared_env
+            .iter()
+            .any(|(k, v)| k == "PITHOS_EGRESS_STATUS" && v == "ready")
     );
 }

@@ -571,9 +571,12 @@ When `egress:` is absent, behavior is unchanged. When present:
 - **Standalone Node scripts & `web_fetch`:** Pi itself honors `HTTPS_PROXY`,
   but standalone Node 24 scripts using built-in `fetch` ignore `HTTPS_PROXY`
   unless `NODE_USE_ENV_PROXY=1` is set (left unset by default because Node 22
-  prints an experimental warning). The `@pithos-kit/web` `web_fetch` tool
-  resolves DNS directly and fails closed under egress mode (`web_search` and
-  the clipboard bridge keep working).
+  prints an experimental warning). Pithos also sets
+  `PITHOS_EGRESS_STATUS=ready` in the container. `@pithos-kit/web` releases
+  after 0.4.0 read it and send `web_fetch` through the host proxy, so it works
+  for allowed `https://` hosts; 0.4.0 and older resolve DNS directly and fail
+  closed. `web_search` runs on the host and is not limited by `egress.allow`.
+  The clipboard bridge keeps working.
 - **Threat-model limits:** See
   [ADR 0010](docs/adr/0010-opt-in-egress-allowlist.md) for what egress
   filtering does not stop (including exfiltration through allowed hosts or
