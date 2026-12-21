@@ -1,0 +1,19 @@
+# gitleaks' built-in rules, plus Google OAuth client values. GitHub push
+# protection blocks both; gitleaks' defaults miss the client ID and a client
+# secret that is not assigned to a secret-looking name.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "google-oauth-client-secret"
+description = "Google OAuth client secret"
+regex = '''GOCSPX-[A-Za-z0-9_-]{28}'''
+# Lets a docs placeholder such as GOCSPX-xxxx... through.
+entropy = 3
+keywords = ["gocspx-"]
+
+[[rules]]
+id = "google-oauth-client-id"
+description = "Google OAuth client ID"
+regex = '''[0-9]{6,}-[a-z0-9]{32}\.apps\.googleusercontent\.com'''
+keywords = ["apps.googleusercontent.com"]

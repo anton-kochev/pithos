@@ -244,7 +244,6 @@ Troubleshooting:
 
 Run `cargo test --locked -- --test-threads=1`,
 `cargo clippy --locked --all-targets -- -D warnings`, and `cargo fmt --check`.
-This environment needs a writable `CARGO_HOME` (for example `/tmp/pithos-cargo`).
 From `browser/`, run `npm ci --ignore-scripts --no-audit --no-fund` then `npm test`.
 Run `python3 tests/browser_skill_mount_test.py` for the home-mount filesystem
 checks. Tests use fake Docker/loopback services, never public accounts. The earlier isolated

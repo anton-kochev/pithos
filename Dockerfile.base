@@ -10,12 +10,16 @@ ARG NODE_VERSION=24
 ARG BUN_VERSION=1.4.5
 ARG PI_VERSION=1.2.0
 
+# The Rust toolchain lives in /opt (root-owned, installed by rust-install.sh).
+# CARGO_HOME is in the project volume so the pi user can download crates and
+# the cache survives restarts. Its bin directory is last on PATH so a
+# `cargo install`ed tool can never shadow a system one.
 ENV DEBIAN_FRONTEND=noninteractive \
   LANG=C.UTF-8 \
   LC_ALL=C.UTF-8 \
-  CARGO_HOME=/opt/cargo \
+  CARGO_HOME=/home/pi/.cargo \
   RUSTUP_HOME=/opt/rustup \
-  PATH=/opt/pi-npm/bin:/opt/cargo/bin:/usr/local/go/bin:$PATH
+  PATH=/opt/pi-npm/bin:/opt/cargo/bin:/usr/local/go/bin:$PATH:/home/pi/.cargo/bin
 
 # --- System packages ---
 # tini: PID 1 zombie reaper
@@ -41,6 +45,22 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   > /etc/apt/sources.list.d/github-cli.list \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
+
+# --- gitleaks (secret scanner, used by pre-commit hooks) ---
+# Debian bookworm has no package, so this is the pinned release binary with a
+# checksum per architecture. Bump the version and both checksums together.
+RUN version=8.30.1 \
+  && case "$(dpkg --print-architecture)" in \
+    amd64) asset=x64; sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;; \
+    arm64) asset=arm64; sum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;; \
+    *) echo "gitleaks: unsupported architecture" >&2; exit 1 ;; \
+  esac \
+  && curl -fsSL -o /tmp/gitleaks.tar.gz \
+    "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_${asset}.tar.gz" \
+  && echo "${sum}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+  && tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin --no-same-owner gitleaks \
+  && rm /tmp/gitleaks.tar.gz \
+  && gitleaks version
 
 # --- Node.js ${NODE_VERSION} via NodeSource (required by pi itself) ---
 RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \

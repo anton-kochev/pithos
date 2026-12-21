@@ -40,9 +40,11 @@ chmod -R a+rX "$CARGO_HOME" "$RUSTUP_HOME"
 mkdir -p /opt/pithos-versions
 "$CARGO_HOME/bin/rustc" --version | awk '{print $2}' > /opt/pithos-versions/rust
 
+# At run time the toolchain stays in /opt (read-only for the pi user), but
+# CARGO_HOME points into the project volume so cargo can download crates.
 cat > /etc/profile.d/pithos-rust.sh <<'EOF'
-export CARGO_HOME=/opt/cargo
+export CARGO_HOME=/home/pi/.cargo
 export RUSTUP_HOME=/opt/rustup
-export PATH="/opt/cargo/bin:$PATH"
+export PATH="/opt/cargo/bin:$PATH:/home/pi/.cargo/bin"
 EOF
 chmod 0644 /etc/profile.d/pithos-rust.sh
