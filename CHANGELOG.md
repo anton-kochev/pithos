@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `registry.npmjs.org`, `api.nuget.org`, `proxy.golang.org` / `sum.golang.org`,
   PyPI, `pi.dev`), single-port sharing with the LLM broker (auto-allowing
   configured providers' `/login` hosts), a live host-only denied-hosts log
-  (removed at exit) plus exit summary, and an `egress:` line in `pithos info`.
+  (removed at exit) plus exit summary, an `egress:` line in `pithos info`, and
+  a `PITHOS_EGRESS_STATUS=ready` marker in the container so tools such as
+  `@pithos-kit/web`'s `web_fetch` can route through the host proxy.
   Off by default; fails closed on Linux and refuses `--browser` + `egress:`
   combinations in v1.
 

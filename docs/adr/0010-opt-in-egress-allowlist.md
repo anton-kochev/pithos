@@ -88,6 +88,11 @@ constraints that shaped the design:
   - Proxy env vars (`HTTPS_PROXY`, `https_proxy`, `NO_PROXY`, `no_proxy`) are
     passed via Docker's client environment (`-e NAME` only, never token values
     in argv) so `entrypoint.sh`, Pi, and `pithos run -- <cmd>` all inherit them.
+  - `PITHOS_EGRESS_STATUS=ready` is set next to them, in both the standalone
+    and the LLM-shared mode. It tells in-container tools that `HTTPS_PROXY` is
+    the Pithos host proxy and not an arbitrary one. `@pithos-kit/web` gates its
+    `web_fetch` proxy mode on it, so a corporate `HTTPS_PROXY` outside Pithos
+    never replaces that tool's own resolve, vet and pin checks.
 - **Tamper protection on `.pithos`:** Pithos reads the host `.pithos` before
   image build, `--clone` init, or container start, verifies it is a regular
   unlinked file (`O_NOFOLLOW`, `nlink == 1`), mounts it read-only at
@@ -129,7 +134,10 @@ constraints that shaped the design:
   branches, `gh` issues/PRs), LLM inference endpoints, and auto-allowed `/login`
   hosts can still carry outbound data.
 - **Exfiltration via `web_search` queries:** When host web search is configured,
-  queries run on the host; run with `--pi --offline` or `PI_OFFLINE=1` to
+  queries run on the host and are not limited by `egress.allow`. Removing the
+  web extension does not close this path: the host search broker still starts
+  and its port and token stay in the container's environment. Run with
+  `--pi --offline` or `PI_OFFLINE=1`, or remove the host search config, to
   disable it.
 - **No TLS inspection on blind tunnels:** For non-brokered allowed hosts, the
   proxy checks only the `CONNECT` target (`host:443`); TLS SNI, URL paths, HTTP
@@ -154,14 +162,34 @@ constraints that shaped the design:
 
 ## Verification status
 
-**Verified live on macOS Docker Desktop (scratch project, standalone proxy):**
-allowed host `200`, wildcard match + bare domain blocked, denied hosts `403`,
-direct IP refused in ~6 ms, raw IP and port `80` via proxy `403`, DNS lookup
-fails, direct UDP DNS blocked (including `127.0.0.11` DNAT on a user-defined
-network), `host.docker.internal` resolves, unallowed host port unreachable,
-`.pithos` write/rm/mv fail (`EROFS`/`EBUSY`), `pip download` works, `--browser`
-+ `egress:` exits `2`, startup line and exit summary match, and rebuild after an
-`egress.allow` edit takes ~5 s total (cache hits).
+**Verified live on macOS Docker Desktop (scratch projects, standalone proxy,
+default bridge network, no LLM or GitHub broker):**
+
+- Allowlist: allowed host `200`, wildcard match with the bare domain blocked,
+  denied hosts `403`, raw IP and port `80` via the proxy `403`.
+- Firewall: direct IP connect refused in ~6 ms, DNS lookup fails, direct UDP
+  DNS to a public resolver blocked, `host.docker.internal` resolves, a host
+  port that is not allowed is unreachable.
+- `.pithos`: write, `rm` and `mv` fail (`EROFS`/`EBUSY`) in normal and
+  `--clone` runs.
+- Package managers through the proxy: `pip download`, `npm install`,
+  `cargo fetch`, `dotnet new` / `dotnet add package` / `dotnet restore` (the
+  `.NET` `407` Basic challenge-response retry works), and `go get` via
+  `proxy.golang.org`. `.NET` telemetry to `dc.services.visualstudio.com` is
+  blocked and `dotnet` carries on.
+- `--clone` + `egress:` end to end (allowed `200`, denied `403`, direct connect
+  refused).
+- `git clone` from `github.com` without the GitHub broker: `403`.
+- `web_fetch` from the `@pithos-kit/web` branch that reads
+  `PITHOS_EGRESS_STATUS`: allowed host `200` in ~320 ms, denied host and raw IP
+  refused with the proxy's `403`, plain `http://` refused.
+- `--browser` + `egress:` exits `2`; the startup line and exit summary match;
+  a rebuild after an `egress.allow` edit takes ~5 s in total (cache hits).
+
+**Verified by the daemon-backed test only** (`tests/host_guard_docker.rs`,
+`egress_restricted_blocks_dns_and_direct_outbound_on_bridge_and_custom_network`):
+Docker's embedded DNS at `127.0.0.11` is blocked on a user-defined network. The
+test fails when the earlier `--dport 53` rule is put back.
 
 **Not verified live yet:**
 - IPv6-enabled networks (ICMPv6 Neighbor Discovery rules types 133–136 are
@@ -171,9 +199,10 @@ network), `host.docker.internal` resolves, unallowed host port unreachable,
 - GitHub broker + egress together (`git`/`gh` via GitHub broker,
   `github.com`/`api.github.com` force-blocked on egress,
   `codeload.github.com`/`objects.githubusercontent.com` via normal allowlist).
-- `npm`, `cargo`, `dotnet restore` (`.NET` `407` Basic challenge-response
-  retry), and `go mod download` through the proxy.
-- `--clone` + `egress:` end-to-end.
+- `web_search` and the clipboard bridge under egress (expected to keep working
+  from the code: both use host ports that `host_guard` allows).
+- A released `@pithos-kit/web` with the `web_fetch` proxy mode (0.4.0 does not
+  have it).
 
 ## Future work
 
