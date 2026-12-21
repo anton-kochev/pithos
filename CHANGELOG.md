@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The base image now includes `gitleaks`, so a project's pre-commit hook can
+  scan Pi's commits for secrets inside the container.
+
 ### Fixed
 
 - Rust projects: `cargo` can now download crates inside the container.

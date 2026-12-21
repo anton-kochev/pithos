@@ -96,11 +96,12 @@ jobs:
             --volume "$MANIFEST:/etc/pithos/extensions.list:ro" \
             "$IMAGE" \
             bash -euc '
-              for bin in tini node bun uv gh rg fdfind jq fzf python3 git pi xclip; do
+              for bin in tini node bun uv gh rg fdfind jq fzf python3 git pi xclip gitleaks; do
                 command -v "$bin" >/dev/null || { echo "MISSING: $bin" >&2; exit 1; }
               done
               [ "$(id -u)" = "501" ] || { echo "UID != 501: $(id -u)" >&2; exit 1; }
               [ "$(id -g)" = "20" ] || { echo "GID != 20: $(id -g)" >&2; exit 1; }
+              [ "$(stat -c %U /usr/local/bin/gitleaks)" = "root" ] || { echo "gitleaks is not root-owned" >&2; exit 1; }
               mkdir -p "$CARGO_HOME" && [ -w "$CARGO_HOME" ] || { echo "CARGO_HOME is not writable: $CARGO_HOME" >&2; exit 1; }
               [ "$(pi --version)" = "$EXPECTED_PI_VERSION" ] || {
                 echo "Pi $(pi --version) != labelled $EXPECTED_PI_VERSION" >&2

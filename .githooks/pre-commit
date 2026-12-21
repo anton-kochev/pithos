@@ -1,0 +1,16 @@
+#!/bin/sh
+# Blocks a commit that adds a secret. Rules: .gitleaks.toml.
+# Enable once per clone:  git config core.hooksPath .githooks
+#
+# A missing gitleaks fails the commit instead of skipping the scan. Git itself
+# skips this hook on a branch that has no .githooks/ directory.
+
+# GUI git clients on macOS often run hooks without Homebrew on PATH.
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks not found, so this commit was not scanned for secrets." >&2
+  echo "Install it and commit again (macOS: brew install gitleaks; Pithos: it ships in the base image)." >&2
+  exit 1
+fi
+# --verbose names the file, line and rule; --redact keeps the value out of the log.
+exec gitleaks git --pre-commit --staged --redact --verbose --no-banner

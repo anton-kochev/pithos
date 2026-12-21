@@ -762,6 +762,12 @@ With a `toolchains.rust` declaration, the toolchain is installed read-only under
 `/opt/cargo` and `/opt/rustup`, while `CARGO_HOME` is `/home/pi/.cargo` in the
 project volume. Downloaded crates and `cargo install` tools persist there.
 
+The base image also ships `gitleaks`. This repository uses it in
+`.githooks/pre-commit` to block commits that add secrets; enable the hook once
+per clone with `git config core.hooksPath .githooks` (on macOS, first
+`brew install gitleaks`). It does not cover `--clone` runs, which commit in a
+fresh clone without that setting, or branches that predate `.githooks/`.
+
 Stock Pi uses Bun's native worker-thread support, available in the bundled
 Bun 1.4.5. If an older base lacks that support, the project build stops with
 an error. Refresh the published base or run `pithos rebuild-base` for a local

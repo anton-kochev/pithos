@@ -46,6 +46,22 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
+# --- gitleaks (secret scanner, used by pre-commit hooks) ---
+# Debian bookworm has no package, so this is the pinned release binary with a
+# checksum per architecture. Bump the version and both checksums together.
+RUN version=8.30.1 \
+  && case "$(dpkg --print-architecture)" in \
+    amd64) asset=x64; sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;; \
+    arm64) asset=arm64; sum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;; \
+    *) echo "gitleaks: unsupported architecture" >&2; exit 1 ;; \
+  esac \
+  && curl -fsSL -o /tmp/gitleaks.tar.gz \
+    "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_${asset}.tar.gz" \
+  && echo "${sum}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+  && tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin --no-same-owner gitleaks \
+  && rm /tmp/gitleaks.tar.gz \
+  && gitleaks version
+
 # --- Node.js ${NODE_VERSION} via NodeSource (required by pi itself) ---
 RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \
   && apt-get install -y --no-install-recommends nodejs \
