@@ -4,14 +4,14 @@
 
 use super::http::{self, Head};
 use std::{
-    io::{self, BufReader, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
+    io::{self, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) const PROXY_USER: &str = "pithos";
@@ -19,6 +19,10 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub(crate) const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// After an answer, how long to wait for more request bytes before closing,
+/// and the most time to spend discarding them.
+const LINGER_IDLE: Duration = Duration::from_secs(2);
+const LINGER_TOTAL: Duration = Duration::from_secs(30);
 
 pub(crate) type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
 
@@ -150,7 +154,8 @@ pub(crate) fn read_connect(
 
 /// Send `200 Connection Established`, perform the TLS handshake with `server`,
 /// read one HTTP/1.1 request head under `HEAD_TIMEOUT`, then switch the socket
-/// to `IDLE_TIMEOUT` and run `serve`.
+/// to `IDLE_TIMEOUT` and run `serve`. Closes with [`linger`], so an answer
+/// sent before the request body was read still arrives whole.
 pub(crate) fn intercept_one<F>(
     mut socket: TcpStream,
     server: Arc<rustls::ServerConfig>,
@@ -171,7 +176,36 @@ where
     let stream = tls.get_mut();
     stream.conn.send_close_notify();
     let _ = stream.flush();
+    linger(&mut stream.sock);
     result
+}
+
+/// End our side, then discard what the client still sends until it closes.
+/// Closing with request bytes unread resets the connection, and a reset can
+/// destroy an answer the client has not read yet. The bytes are discarded
+/// undecrypted.
+fn linger(socket: &mut TcpStream) {
+    let deadline = Instant::now() + LINGER_TOTAL;
+    if socket.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let mut discard = [0_u8; 16 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero()
+            || socket
+                .set_read_timeout(Some(left.min(LINGER_IDLE)))
+                .is_err()
+        {
+            return;
+        }
+        match socket.read(&mut discard) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 pub(crate) fn send_continue(tls: &mut BufReader<Tls>, head: &Head) -> io::Result<()> {
@@ -309,11 +343,11 @@ pub(crate) fn tunnel(
         .name(thread_name.into())
         .spawn(move || {
             let _ = io::copy(&mut client_read, &mut upstream_write);
-            let _ = upstream_write.shutdown(std::net::Shutdown::Write);
+            let _ = upstream_write.shutdown(Shutdown::Write);
         })?;
     let mut upstream_read = upstream;
     let _ = io::copy(&mut upstream_read, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = client.shutdown(Shutdown::Write);
     let _ = outbound.join();
     Ok(())
 }

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Host LLM proxy errors now reach Pi whole when the request is large. Before,
+  a rejected request with a big prompt showed `Response body length does not
+  match content-length header` in place of the real message, such as the hint
+  to sign in again after a failed token refresh.
 - Rust projects: `cargo` can now download crates inside the container.
   `CARGO_HOME` moved from the read-only `/opt/cargo` to `/home/pi/.cargo` in the
   project volume, so the crate cache also survives restarts, and tools from
