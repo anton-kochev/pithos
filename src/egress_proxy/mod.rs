@@ -5,7 +5,6 @@
 pub(crate) mod policy;
 pub(crate) mod proxy;
 
-#[allow(unused_imports)] // Re-exported for llm_broker and docker::run in commit 4.
 pub(crate) use policy::EgressPolicy;
 
 use crate::config::{DomainPattern, EgressConfig};
@@ -32,7 +31,6 @@ pub enum EgressError {
 
 /// Prepared policy and private host-only denied log before deciding whether
 /// traffic flows through `llm_broker` (shared) or a standalone `Proxy`.
-#[allow(dead_code)] // Wired into launcher in commit 4.
 pub(crate) struct PreparedEgress {
     policy: Arc<EgressPolicy>,
     run_dir: tempfile::TempDir,
@@ -41,7 +39,6 @@ pub(crate) struct PreparedEgress {
     custom: Vec<String>,
 }
 
-#[allow(dead_code)] // Wired into launcher in commit 4.
 impl PreparedEgress {
     /// Fail closed on non-macOS, create the private host-only denied-hosts log
     /// under `~/.pithos-run-files/run-.../egress-denied.log`, and assemble the
@@ -64,6 +61,23 @@ impl PreparedEgress {
             workspace,
         )
         .map_err(EgressError::Io)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_for_test(
+        config: &EgressConfig,
+        default_hosts: &[DomainPattern],
+        llm_login_hosts: &[&str],
+        github_broker_active: bool,
+        workspace: &Path,
+    ) -> io::Result<Self> {
+        Self::prepare_unchecked(
+            config,
+            default_hosts,
+            llm_login_hosts,
+            github_broker_active,
+            workspace,
+        )
     }
 
     fn prepare_unchecked(
@@ -137,7 +151,6 @@ impl PreparedEgress {
     }
 }
 
-#[allow(dead_code)] // Wired into launcher in commit 4.
 pub(crate) struct EgressSession {
     policy: Arc<EgressPolicy>,
     proxy: Option<proxy::Proxy>,
@@ -147,7 +160,6 @@ pub(crate) struct EgressSession {
     custom: Vec<String>,
 }
 
-#[allow(dead_code)] // Wired into launcher in commit 4.
 impl EgressSession {
     pub(crate) fn host_port(&self) -> Option<u16> {
         self.proxy.as_ref().map(proxy::Proxy::port)
@@ -190,7 +202,7 @@ impl EgressSession {
             (false, false) => format!("custom only: {}", self.custom.join(", ")),
         };
         format!(
-            "deny-by-default active ({mode}; direct outbound & DNS blocked; denied log: {})",
+            "deny-by-default active ({mode}; direct outbound & DNS blocked; live denied log: {}, removed at exit)",
             self.log_path.display()
         )
     }

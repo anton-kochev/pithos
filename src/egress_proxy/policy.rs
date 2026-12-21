@@ -156,7 +156,6 @@ impl EgressPolicy {
         }
     }
 
-    #[allow(dead_code)] // Wired into run exit summary in commit 4.
     pub(crate) fn summary_lines(&self) -> Vec<String> {
         self.denied
             .lock()

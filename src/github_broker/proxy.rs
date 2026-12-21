@@ -214,7 +214,8 @@ fn handle(socket: TcpStream, shared: &Shared) -> io::Result<()> {
             false,
             ERROR_PREFIX,
             "pithos-github-tunnel",
-        ),
+        )
+        .map(|_| ()),
         _ => refuse_host(&mut socket),
     }
 }

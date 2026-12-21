@@ -19,6 +19,9 @@ pub enum RunError {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[error(transparent)]
     LlmConfig(#[from] crate::llm_broker::LlmConfigError),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error(transparent)]
+    Egress(#[from] crate::egress_proxy::EgressError),
     #[error("cannot initialize home volume {volume}: {detail}")]
     InitializeHome { volume: String, detail: String },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -43,6 +46,10 @@ pub struct RunEnvironment<'a> {
     /// Branch patterns the GitHub broker lets Pi push (`github.push_branches`
     /// in `.pithos`). `None` means the default, `pithos-clone-*`.
     pub github_push_branches: Option<&'a [String]>,
+    /// Optional deny-by-default outbound egress config from `.pithos`.
+    pub egress: Option<&'a crate::config::EgressConfig>,
+    /// Default hosts derived from `.pithos` toolchains and npm extensions.
+    pub egress_defaults: &'a [crate::config::DomainPattern],
 }
 
 /// Inputs for launching a project container.
@@ -348,7 +355,26 @@ fn run_inner(
         vars
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let llm_session = llm_config.start(&workspace);
+    let (llm_session, egress_session) = if let Some(egress_cfg) = request.environment.egress {
+        verify_pithos_file_regular(&workspace.join(".pithos"))?;
+        let prepared = crate::egress_proxy::PreparedEgress::prepare(
+            egress_cfg,
+            request.environment.egress_defaults,
+            &llm_config.login_hosts(),
+            github_session.is_ready(),
+            &workspace,
+        )?;
+        let llm = llm_config.start(&workspace, Some(prepared.policy()));
+        let egress = if llm.is_ready() {
+            prepared.into_shared_with_llm()
+        } else {
+            prepared.start_standalone()?
+        };
+        eprintln!("» egress: {}", egress.startup_message());
+        (llm, Some(egress))
+    } else {
+        (llm_config.start(&workspace, None), None)
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let llm_env = {
         let mut options = Vec::new();
@@ -365,6 +391,14 @@ fn run_inner(
         vars
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let egress_env = if let Some(egress) = &egress_session {
+        let vars = egress.environment(llm_session.proxy_url().as_deref());
+        attach_env_names(&mut args, &vars);
+        vars
+    } else {
+        Vec::new()
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let guard = {
         let mut ports: std::collections::BTreeSet<u16> =
             request.environment.host_ports.iter().copied().collect();
@@ -373,6 +407,7 @@ fn run_inner(
         }
         ports.extend(github_session.host_port());
         ports.extend(llm_session.host_port());
+        ports.extend(egress_session.as_ref().and_then(|e| e.host_port()));
         let network_options = holder_network_options(request.project, request.environment);
         let spec = match request.environment.browser {
             Some(browser) => browser.dev_guard(request.image_tag, network_options, ports),
@@ -382,7 +417,7 @@ fn run_inner(
                 network_options,
                 labels: vec![(GUARD_LABEL.into(), request.project.into())],
                 allowed_ports: ports,
-                egress_restricted: false,
+                egress_restricted: egress_session.is_some(),
             },
         };
         super::host_guard::HostGuard::start(&spec)?
@@ -397,7 +432,11 @@ fn run_inner(
     // accidentally swallow the user's TTY.
     let mut command = docker_run_command(&args, request.environment.clipboard_url);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    command.envs(web_env).envs(github_env).envs(llm_env);
+    command
+        .envs(web_env)
+        .envs(github_env)
+        .envs(llm_env)
+        .envs(egress_env);
     command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -408,7 +447,7 @@ fn run_inner(
         loop {
             if let Some(status) = child.try_wait()? {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                drop((web_session, github_session, llm_session));
+                drop((web_session, github_session, llm_session, egress_session));
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 drop(guard);
                 return Ok(status);
@@ -437,6 +476,10 @@ fn run_inner(
             (search_ready, "search"),
             (github_session.is_ready(), "GitHub access"),
             (llm_session.is_ready(), "LLM credentials"),
+            (
+                egress_session.as_ref().is_some_and(|e| e.is_standalone()),
+                "egress proxy",
+            ),
             (request.clone.is_some(), "clone export"),
         ]
         .into_iter()
@@ -447,7 +490,11 @@ fn run_inner(
         }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    drop((web_session, github_session, llm_session));
+    if let Some(egress) = &egress_session {
+        egress.print_denial_summary();
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    drop((web_session, github_session, llm_session, egress_session));
     // Pi's container is gone (or detached and waited for above); its holder
     // goes last.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -814,6 +861,37 @@ fn initialize_home_args(image_tag: &str, volume: &str) -> Vec<OsString> {
     .collect()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn attach_env_names(args: &mut Vec<OsString>, vars: &[(String, String)]) {
+    let mut options = Vec::with_capacity(vars.len() * 2);
+    for (key, _) in vars {
+        options.extend(["-e".into(), key.into()]);
+    }
+    args.splice(1..1, options);
+}
+
+/// Ensure `<workspace>/.pithos` is a regular, unlinked file before mounting it
+/// read-only into the container under egress mode.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_pithos_file_regular(path: &Path) -> Result<(), RunError> {
+    use std::{
+        fs::OpenOptions,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(std::io::Error::other(
+            "egress: .pithos must be a regular file with no hard links",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Append `pairs` to the run's `GIT_CONFIG_*` entries. Only names go in the
 /// Docker argv; the values ride in `env`, since one holds the run token.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1039,6 +1117,15 @@ fn render_run_args(
         "--mount".into(),
         workspace_mount,
     ]);
+    if environment.egress.is_some() {
+        // Protect `.pithos` from in-container edits (both bind-mount and
+        // `--clone` runs) so injected code cannot append to `egress.allow`.
+        let pithos_file = format!("{workdir}/.pithos");
+        args.extend([
+            "--mount".into(),
+            super::workspace::mount_readonly(&pithos_file, &pithos_file),
+        ]);
+    }
     if let Some(common) = shared_git {
         // Same-path, read-write: the worktree's `.git` pointer names this path.
         args.extend(["--mount".into(), super::workspace::mount(common)]);

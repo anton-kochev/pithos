@@ -62,6 +62,15 @@ impl ProviderId {
         }
     }
 
+    /// OAuth token/device host contacted from inside the container during
+    /// `/login` (verified against Pi 1.10.0's OAuth modules).
+    pub(crate) fn login_host(self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::OpenAiCodex => "auth.openai.com",
+            Self::GoogleAiUltra => "oauth2.googleapis.com",
+        }
+    }
+
     pub(crate) fn from_api_host(host: &str) -> Option<Self> {
         Self::ALL
             .into_iter()

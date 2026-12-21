@@ -99,6 +99,20 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> u8 {
     status.code().unwrap_or(1) as u8
 }
 
+/// Refuse `--browser` combined with `egress:` in v1 so the browser cannot
+/// bypass the container's egress allowlist.
+fn check_browser_egress_compat(
+    browser: BrowserSelection,
+    egress: Option<&pithos::config::EgressConfig>,
+) -> Result<(), &'static str> {
+    if browser.mode().is_some() && egress.is_some() {
+        return Err(
+            "egress: --browser cannot be combined with egress in .pithos yet; run without --browser or remove egress",
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_run(
     inputs: ProjectInputs<'_>,
     mode: RunMode,
@@ -108,6 +122,16 @@ pub(crate) fn run_run(
     style: Style,
 ) -> ExitCode {
     let cwd = inputs.cwd;
+    let egress_config = pithos::config::egress(inputs.yaml).expect("validated config");
+    if let Err(msg) = check_browser_egress_compat(inputs.browser, egress_config.as_ref()) {
+        narrate(style, "» ERROR:", msg);
+        return ExitCode::from(2);
+    }
+    let egress_defaults = if egress_config.is_some() {
+        pithos::config::default_egress_hosts(inputs.yaml)
+    } else {
+        Vec::new()
+    };
     // Validate local Git source (including linked-worktree trust) before
     // building images or starting browser/host services.
     let local_clone_source = if clone {
@@ -295,6 +319,8 @@ pub(crate) fn run_run(
             clipboard_shim: clipboard_bridge.as_ref().map(|bridge| bridge.shim_path()),
             browser: browser_run.as_ref(),
             github_push_branches: Some(&github_policy.push_branches),
+            egress: egress_config.as_ref(),
+            egress_defaults: &egress_defaults,
         },
         clone: clone_mount,
         command: effective_cmd,
@@ -508,6 +534,22 @@ mod tests {
                 !cmd.iter().any(|a| a == "clone-a7f3c91b"),
                 "unexpected auto-name in {cmd:?}"
             );
+        }
+    }
+
+    #[test]
+    fn browser_combined_with_egress_is_refused() {
+        let egress = pithos::config::EgressConfig::default();
+        assert!(check_browser_egress_compat(BrowserSelection::Disabled, Some(&egress)).is_ok());
+        assert!(
+            check_browser_egress_compat(BrowserSelection::Enabled(BrowserMode::Headless), None)
+                .is_ok()
+        );
+        for mode in [BrowserMode::Headless, BrowserMode::Host] {
+            let err = check_browser_egress_compat(BrowserSelection::Enabled(mode), Some(&egress))
+                .unwrap_err();
+            assert!(err.contains("--browser"), "{err}");
+            assert!(err.contains("egress"), "{err}");
         }
     }
 }

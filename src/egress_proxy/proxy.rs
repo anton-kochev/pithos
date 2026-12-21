@@ -5,7 +5,7 @@
 
 use super::policy::EgressPolicy;
 use crate::https_broker::{
-    connect::{self, ConnectRequest, POLL_INTERVAL, Slots},
+    connect::{self, ConnectRequest, POLL_INTERVAL, Slots, TunnelOutcome},
     http,
 };
 use std::{
@@ -37,7 +37,6 @@ pub(crate) struct Proxy {
 }
 
 impl Proxy {
-    #[allow(dead_code)] // Wired into launcher in commit 4.
     pub(crate) fn start(policy: Arc<EgressPolicy>) -> io::Result<Self> {
         Self::start_with(policy, None, MAX_TUNNEL_CONNECTIONS)
     }
@@ -70,7 +69,6 @@ impl Proxy {
         })
     }
 
-    #[allow(dead_code)] // Wired into launcher in commit 4.
     pub(crate) fn token(&self) -> &str {
         &self.token
     }
@@ -140,14 +138,18 @@ fn handle(socket: TcpStream, shared: &Shared) -> io::Result<()> {
             b"pithos egress: too many concurrent HTTPS tunnels\n",
         );
     };
-    connect::tunnel(
+    if connect::tunnel(
         socket,
         &host,
         shared.tunnel_override,
         true,
         ERROR_PREFIX,
         "pithos-egress-tunnel",
-    )
+    )? == TunnelOutcome::NonPublicRefused
+    {
+        shared.policy.record_denial(&host, "non-public IP");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -242,23 +244,30 @@ mod tests {
     }
 
     #[test]
-    fn proxy_refuses_allowed_host_resolving_to_non_public_ip() {
+    fn proxy_refuses_allowed_host_resolving_to_non_public_ip_and_records_denial() {
+        // Bypass DomainPattern::parse so `localhost` passes the allowlist check
+        // and reaches tunnel DNS resolution deterministically on every host.
         let policy = Arc::new(EgressPolicy::new(
-            vec![DomainPattern::parse("localhost.localdomain").unwrap()],
+            vec![DomainPattern::Exact("localhost".into())],
             false,
             None,
         ));
-        let proxy = Proxy::start_with(policy, None, 4).unwrap();
+        let proxy = Proxy::start_with(Arc::clone(&policy), None, 4).unwrap();
         let auth = connect::proxy_credentials(proxy.token());
         let reply = send(
             proxy.port(),
             &format!(
-                "CONNECT localhost.localdomain:443 HTTP/1.1\r\nHost: localhost.localdomain:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+                "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
             ),
         );
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
         assert!(
-            reply.starts_with("HTTP/1.1 403 ") || reply.starts_with("HTTP/1.1 502 "),
-            "{reply}"
+            policy
+                .summary_lines()
+                .iter()
+                .any(|l| l.contains("localhost (1x)")),
+            "{:?}",
+            policy.summary_lines()
         );
     }
 }

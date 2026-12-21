@@ -281,6 +281,15 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
     true
 }
 
+/// Outcome of [`tunnel`]. Callers that enforce an egress policy can record
+/// [`TunnelOutcome::NonPublicRefused`] in their denial log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelOutcome {
+    Tunneled,
+    NonPublicRefused,
+    Unreachable,
+}
+
 /// Blind TCP tunnel for `:443`. When `public_ip_only` is true (and no test
 /// `override_addr` is supplied), every resolved address must pass
 /// [`is_public_ip`] before connecting.
@@ -291,7 +300,7 @@ pub(crate) fn tunnel(
     public_ip_only: bool,
     error_prefix: &str,
     thread_name: &str,
-) -> io::Result<()> {
+) -> io::Result<TunnelOutcome> {
     let addresses: Vec<SocketAddr> = match override_addr {
         Some(address) => vec![address],
         None => {
@@ -301,23 +310,25 @@ pub(crate) fn tunnel(
                 .and_then(|s| s.strip_suffix(']'))
                 .unwrap_or(host);
             let Ok(iter) = (bare, 443).to_socket_addrs() else {
-                return http::respond(
+                http::respond(
                     &mut client,
                     502,
                     &[],
                     format!("{error_prefix}: host unreachable\n").as_bytes(),
-                );
+                )?;
+                return Ok(TunnelOutcome::Unreachable);
             };
             let resolved: Vec<SocketAddr> = iter.collect();
             if public_ip_only
                 && (resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())))
             {
-                return http::respond(
+                http::respond(
                     &mut client,
                     403,
                     &[],
                     format!("{error_prefix}: non-public destination refused\n").as_bytes(),
-                );
+                )?;
+                return Ok(TunnelOutcome::NonPublicRefused);
             }
             resolved
         }
@@ -326,12 +337,13 @@ pub(crate) fn tunnel(
         .iter()
         .find_map(|address| TcpStream::connect_timeout(address, CONNECT_TIMEOUT).ok())
     else {
-        return http::respond(
+        http::respond(
             &mut client,
             502,
             &[],
             format!("{error_prefix}: host unreachable\n").as_bytes(),
-        );
+        )?;
+        return Ok(TunnelOutcome::Unreachable);
     };
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     for socket in [&client, &upstream] {
@@ -349,7 +361,7 @@ pub(crate) fn tunnel(
     let _ = io::copy(&mut upstream_read, &mut client);
     let _ = client.shutdown(Shutdown::Write);
     let _ = outbound.join();
-    Ok(())
+    Ok(TunnelOutcome::Tunneled)
 }
 
 #[cfg(test)]

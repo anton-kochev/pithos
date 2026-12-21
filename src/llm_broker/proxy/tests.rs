@@ -157,6 +157,26 @@ fn start_broker(
     intercepted_cap: usize,
     tunnel_cap: usize,
 ) -> (tempfile::TempDir, Broker) {
+    start_broker_with_egress(
+        creds,
+        api_base,
+        refresh_url,
+        tunnel_override,
+        intercepted_cap,
+        tunnel_cap,
+        None,
+    )
+}
+
+fn start_broker_with_egress(
+    creds: serde_json::Value,
+    api_base: String,
+    refresh_url: String,
+    tunnel_override: Option<SocketAddr>,
+    intercepted_cap: usize,
+    tunnel_cap: usize,
+    egress_policy: Option<Arc<crate::egress_proxy::EgressPolicy>>,
+) -> (tempfile::TempDir, Broker) {
     let (dir, store) = temp_store(creds);
     let broker = Broker::start_with(
         store,
@@ -175,6 +195,7 @@ fn start_broker(
         },
         intercepted_cap,
         tunnel_cap,
+        egress_policy,
     )
     .unwrap();
     (dir, broker)
@@ -754,4 +775,63 @@ fn container_artifacts_never_contain_google_client_or_secrets() {
             "container env/mounts leaked {secret}"
         );
     }
+}
+
+#[test]
+fn llm_broker_enforces_egress_policy_on_blind_tunnels_while_keeping_llm_and_login_hosts() {
+    let (base, _) = fake_api_server();
+    let echo = echo_server();
+    let policy = Arc::new(crate::egress_proxy::EgressPolicy::new(
+        vec![
+            crate::config::DomainPattern::parse("docs.rs").unwrap(),
+            crate::config::DomainPattern::parse("auth.openai.com").unwrap(),
+        ],
+        true,
+        None,
+    ));
+    let (_dir, broker) = start_broker_with_egress(
+        far_future_creds(),
+        base.clone(),
+        base,
+        Some(echo),
+        8,
+        8,
+        Some(Arc::clone(&policy)),
+    );
+    let auth = proxy_auth(&broker);
+
+    // Intercepted LLM inference endpoint still works.
+    let ok = exchange(
+        &broker,
+        "api.openai.com",
+        b"POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+    // Disallowed path on LLM host still gets LLM broker 403 (not blind-tunneled).
+    let llm_403 = exchange(
+        &broker,
+        "api.openai.com",
+        b"GET /v1/models HTTP/1.1\r\nHost: api.openai.com\r\n\r\n",
+    );
+    assert!(llm_403.starts_with("HTTP/1.1 403"), "{llm_403}");
+
+    // Allowlisted host and LLM /login host blind-tunnel cleanly.
+    for host in ["docs.rs:443", "auth.openai.com:443"] {
+        let (mut s, status, _) = connect(&broker, host, Some(&auth));
+        assert_eq!(status, "HTTP/1.1 200 Connection Established", "{host}");
+        s.write_all(b"hello").unwrap();
+        let mut buf = [0; 5];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+    }
+
+    // Unlisted host and GitHub-brokered host are denied with 403 and recorded.
+    for blocked in ["evil.example:443", "github.com:443"] {
+        let (_, status, _) = connect(&broker, blocked, Some(&auth));
+        assert!(status.starts_with("HTTP/1.1 403"), "{blocked}: {status}");
+    }
+    let summary = policy.summary_lines().join("\n");
+    assert!(summary.contains("evil.example (1x)"), "{summary}");
+    assert!(summary.contains("github.com (1x)"), "{summary}");
 }
