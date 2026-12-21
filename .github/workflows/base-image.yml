@@ -101,6 +101,7 @@ jobs:
               done
               [ "$(id -u)" = "501" ] || { echo "UID != 501: $(id -u)" >&2; exit 1; }
               [ "$(id -g)" = "20" ] || { echo "GID != 20: $(id -g)" >&2; exit 1; }
+              mkdir -p "$CARGO_HOME" && [ -w "$CARGO_HOME" ] || { echo "CARGO_HOME is not writable: $CARGO_HOME" >&2; exit 1; }
               [ "$(pi --version)" = "$EXPECTED_PI_VERSION" ] || {
                 echo "Pi $(pi --version) != labelled $EXPECTED_PI_VERSION" >&2
                 exit 1

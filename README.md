@@ -758,6 +758,10 @@ docker inspect \
   ghcr.io/anton-kochev/pithos:base
 ```
 
+With a `toolchains.rust` declaration, the toolchain is installed read-only under
+`/opt/cargo` and `/opt/rustup`, while `CARGO_HOME` is `/home/pi/.cargo` in the
+project volume. Downloaded crates and `cargo install` tools persist there.
+
 Stock Pi uses Bun's native worker-thread support, available in the bundled
 Bun 1.4.5. If an older base lacks that support, the project build stops with
 an error. Refresh the published base or run `pithos rebuild-base` for a local

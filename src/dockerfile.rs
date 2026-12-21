@@ -368,6 +368,15 @@ mod tests {
     }
 
     #[test]
+    fn base_image_puts_cargo_home_in_the_writable_project_volume() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Dockerfile.base");
+        let body = std::fs::read_to_string(&p).expect("Dockerfile.base must be readable");
+        assert!(body.contains("CARGO_HOME=/home/pi/.cargo"));
+        assert!(!body.contains("CARGO_HOME=/opt/cargo"));
+        assert!(body.contains("$PATH:/home/pi/.cargo/bin"));
+    }
+
+    #[test]
     fn rust_install_sh_contains_required_install_markers() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchains/rust-install.sh");
         let body = std::fs::read_to_string(&p).expect("rust-install.sh must be readable");
@@ -379,6 +388,11 @@ mod tests {
             "chmod -R a+rX",
             "sh.rustup.rs",
             "/etc/profile.d/pithos-rust.sh",
+            // The install itself must target /opt: a toolchain installed into
+            // /home/pi would be hidden by the volume mounted there.
+            "export CARGO_HOME=/opt/cargo",
+            // The pi user can't write /opt/cargo, so crates go to the volume.
+            "export CARGO_HOME=/home/pi/.cargo",
             // Story 4.4: record resolved version under /opt/pithos-versions/<tc>.
             "mkdir -p /opt/pithos-versions",
             // Pin the full version-recording pipeline, not just `--version`,

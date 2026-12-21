@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Rust projects: `cargo` can now download crates inside the container.
+  `CARGO_HOME` moved from the read-only `/opt/cargo` to `/home/pi/.cargo` in the
+  project volume, so the crate cache also survives restarts, and tools from
+  `cargo install` are on `PATH`. The next launch picks this up with the
+  refreshed base image; run `pithos rebuild-base` if you use a local base.
+
 ## [0.41.0] - 2026-12-19
 
 ### Added
