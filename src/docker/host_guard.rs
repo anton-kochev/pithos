@@ -126,16 +126,17 @@ impl HostGuard {
         } else {
             BTreeSet::new()
         };
+        let nameservers = facts.nameservers();
         let rules = render_with_egress(
             &blocked,
             &spec.allowed_ports,
-            &facts.nameservers(),
+            &nameservers,
             &local_subnets,
             spec.egress_restricted,
             facts.has_ipv6,
         );
         guard.apply(&spec.image, &rules)?;
-        guard.prove(&host, &blocked, spec.egress_restricted)?;
+        guard.prove(&host, &blocked, &nameservers, spec.egress_restricted)?;
         Ok(guard)
     }
 
@@ -206,12 +207,18 @@ impl HostGuard {
     }
 
     /// A canary on the host must stay unreachable on every blocked address.
-    /// When `egress_restricted` is true, also verify `host.docker.internal`
-    /// still resolves from `/etc/hosts` now that DNS is blocked.
+    /// When `egress_restricted` is true, also verify:
+    /// - discovered nameservers and Docker's embedded DNS (`127.0.0.11:53`) are
+    ///   unreachable;
+    /// - a direct outbound connect to a non-local address (`198.51.100.1:443`)
+    ///   fails fast with a rejection (not a connection or timeout), which works
+    ///   even on offline hosts;
+    /// - `host.docker.internal` still resolves from `/etc/hosts`.
     fn prove(
         &self,
         host: &[IpAddr],
         blocked: &BTreeSet<IpAddr>,
+        nameservers: &BTreeSet<IpAddr>,
         egress_restricted: bool,
     ) -> Result<(), GuardError> {
         let canary = Canary::bind(host)?;
@@ -220,13 +227,23 @@ impl HostGuard {
             .map(|address| (address.to_string(), canary.port))
             .collect();
         targets.push((HOST_NAME.into(), canary.port));
-        let require_hosts: Vec<&str> = if egress_restricted {
-            vec![HOST_NAME]
-        } else {
-            Vec::new()
-        };
+        let mut reject_targets: Vec<(&str, u16)> = Vec::new();
+        let mut require_hosts: Vec<&str> = Vec::new();
+        if egress_restricted {
+            for ns in nameservers {
+                targets.push((ns.to_string(), 53));
+            }
+            if !nameservers.contains(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11))) {
+                targets.push(("127.0.0.11".into(), 53));
+            }
+            // RFC 5737 TEST-NET-2: non-local public address that hits our
+            // catch-all REJECT --reject-with tcp-reset rule offline or online.
+            reject_targets.push(("198.51.100.1", 443));
+            require_hosts.push(HOST_NAME);
+        }
         let input = serde_json::json!({
             "targets": targets,
+            "reject_targets": reject_targets,
             "require_hosts": require_hosts,
         })
         .to_string();
@@ -243,6 +260,9 @@ impl HostGuard {
         let reply: Probe = serde_json::from_slice(&output.stdout)
             .map_err(|_| GuardError::Failed("unexpected probe result from the container"))?;
         if let Some((address, _)) = reply.reached.first() {
+            return Err(GuardError::Reachable(address.clone()));
+        }
+        if let Some((address, _)) = reply.unrejected.first() {
             return Err(GuardError::Reachable(address.clone()));
         }
         if !reply.unresolved.is_empty() {
@@ -431,6 +451,8 @@ fn parse_all<'a>(values: impl IntoIterator<Item = &'a String>) -> Vec<IpAddr> {
 struct Probe {
     reached: Vec<(String, u16)>,
     #[serde(default)]
+    unrejected: Vec<(String, u16)>,
+    #[serde(default)]
     unresolved: Vec<String>,
 }
 
@@ -502,19 +524,33 @@ pub(crate) fn render_with_egress(
         let mut text = format!(
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT {policy} [0:0]\n"
         );
-        // Defense-in-depth against Docker's embedded DNS on user-defined
-        // networks, which listens on loopback (127.0.0.11:53).
+        // Block Docker's embedded DNS on user-defined networks (`127.0.0.11`).
+        // Docker's nat OUTPUT chain DNATs `127.0.0.11:53` to a random ephemeral
+        // port before filter OUTPUT sees the packet, so we must reject all
+        // ports/protocols to `127.0.0.11/32` before `-o lo -j ACCEPT`.
+        // Synthesized TCP RSTs for blocked outbound sockets are addressed to
+        // the socket's own source IP (not `127.0.0.11`), so they still hit
+        // `-o lo -j ACCEPT` below.
         if egress_restricted && !v6 {
-            text.push_str("-A OUTPUT -d 127.0.0.11/32 -p udp --dport 53 -j REJECT\n");
-            text.push_str(
-                "-A OUTPUT -d 127.0.0.11/32 -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n",
-            );
+            text.push_str("-A OUTPUT -d 127.0.0.11/32 -p tcp -j REJECT --reject-with tcp-reset\n");
+            text.push_str("-A OUTPUT -d 127.0.0.11/32 -j REJECT\n");
         }
         // Accept loopback-routed traffic first: `REJECT --reject-with tcp-reset`
         // re-enters OUTPUT with a synthesized RST addressed to our own eth0 IP
         // (e.g. 172.17.x.y), which would otherwise hit the 172.16.0.0/12 block
         // and leave blocked connections timing out instead of resetting.
         text.push_str("-A OUTPUT -o lo -j ACCEPT\n");
+        // On IPv6, Neighbor Discovery (ICMPv6 types 133-136, RFC 4890) replaces
+        // ARP; allow it so allowed IPv6 host ports still resolve link-layer
+        // addresses. NDP packets are link-local (hop limit 255) and never route
+        // off the local bridge.
+        if egress_restricted && v6 {
+            for icmp_type in 133..=136 {
+                text.push_str(&format!(
+                    "-A OUTPUT -p icmpv6 --icmpv6-type {icmp_type} -j ACCEPT\n"
+                ));
+            }
+        }
         let prefix = if v6 { 128 } else { 32 };
         // 1. Allow DNS to any runtime-discovered nameserver when egress is
         //    unrestricted. Restricted mode blocks all DNS to stop DNS exfil.
@@ -1120,8 +1156,8 @@ mod tests {
         assert_eq!(
             rules.v4,
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT DROP [0:0]\n\
-             -A OUTPUT -d 127.0.0.11/32 -p udp --dport 53 -j REJECT\n\
-             -A OUTPUT -d 127.0.0.11/32 -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 127.0.0.11/32 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 127.0.0.11/32 -j REJECT\n\
              -A OUTPUT -o lo -j ACCEPT\n\
              -A OUTPUT -d 192.168.65.254/32 -p tcp --dport 49152 -j ACCEPT\n\
              -A OUTPUT -d 192.168.65.254/32 -p tcp -j REJECT --reject-with tcp-reset\n\
@@ -1134,6 +1170,10 @@ mod tests {
             rules.v6,
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT DROP [0:0]\n\
              -A OUTPUT -o lo -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 133 -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 134 -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 135 -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 136 -j ACCEPT\n\
              -A OUTPUT -p tcp -j REJECT --reject-with tcp-reset\n\
              -A OUTPUT -j REJECT\n\
              COMMIT\n"

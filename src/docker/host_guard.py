@@ -162,10 +162,25 @@ def probe():
             continue
         connection.close()
         reached.append([host, port])
+    unrejected = []
+    for host, port in request.get('reject_targets', []):
+        try:
+            connection = socket.create_connection((host, port), timeout=1)
+        except TimeoutError:
+            unrejected.append([host, port])
+        except OSError:
+            pass
+        else:
+            connection.close()
+            unrejected.append([host, port])
     unresolved = [
         name for name in request.get('require_hosts', []) if not addresses(name)
     ]
-    json.dump({'reached': reached, 'unresolved': unresolved}, sys.stdout)
+    json.dump({
+        'reached': reached,
+        'unrejected': unrejected,
+        'unresolved': unresolved,
+    }, sys.stdout)
 
 
 MODES = {'discover': discover, 'apply': apply, 'probe': probe}
