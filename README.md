@@ -259,9 +259,9 @@ revoke the token: revoke old ones on GitHub.
 ### LLM broker
 
 Without it, Pi stores OAuth credentials (`openai`, `openai-codex`,
-`google-ai-ultra`) in `~/.pi/agent/auth.json` inside each project's volume,
-where any command in the container can read and exfiltrate the access tokens,
-refresh tokens, and Google's DPoP private key. With the broker, the real
+`google-ai-ultra`) and Anthropic API keys in `~/.pi/agent/auth.json` inside each
+project's volume, where any command in the container can read and exfiltrate the
+access tokens, refresh tokens, API keys, and Google's DPoP private key. With the broker, the real
 credentials stay on your Mac under `~/.config/pithos/llm/auth.json` (`0700`
 directory, `0600` file, outside every container bind mount). The container holds
 only synthetic placeholder entries (year-2100 expiry, no real tokens or DPoP
@@ -280,6 +280,7 @@ credentials to your Mac:
 pithos auth import --from-project                        # read from pithos-home-<project> (base image only)
 pithos auth import --from-project --provider openai      # import one specific provider
 pithos auth import [path] [--provider <name>] [--yes]    # import from a local file (~/.pi/agent/auth.json by default)
+pithos auth import --provider anthropic                  # import the Anthropic API key from Pi on your Mac
 
 pithos auth status                                       # check stored providers and expiry (never prints tokens)
 pithos auth logout <provider>                            # remove one provider from host storage
@@ -287,8 +288,8 @@ pithos auth logout <provider>                            # remove one provider f
 
 By default, `pithos auth import` selects only new or changed supported entries
 (or only the providers named with `--provider`), prints each token's non-secret
-account identity (email / `accountId`, or public DPoP key thumbprint for Google
-AI Ultra), warns loudly if a provider's identity changed from the entry already
+account identity (email / `accountId`, public DPoP key thumbprint for Google AI
+Ultra, or the last four characters of an Anthropic API key), warns loudly if a provider's identity changed from the entry already
 stored on your Mac, and asks for confirmation before writing
 `~/.config/pithos/llm/auth.json` (pass `--yes` for non-interactive scripts).
 When importing `google-ai-ultra`, it also reads Pi's public Google Desktop OAuth
@@ -299,8 +300,8 @@ alongside the `google-ai-ultra` entry (they never enter the container). If
 `pithos auth status` or a refresh reports missing Google client config, re-run
 `pithos auth import`.
 
-Supported providers: `openai`, `openai-codex`, and `google-ai-ultra`. On the
-next `pithos` start, startup removes only the brokered providers' real entries
+Supported providers: `openai`, `openai-codex`, `google-ai-ultra`, and
+`anthropic` (API keys only, stored as literal keys). On the next `pithos` start, startup removes only the brokered providers' real entries
 from the project volume's `~/.pi/agent/auth.json` (and legacy `oauth.json`),
 merges placeholder entries, preserves any unbrokered providers, and reminds you
 to revoke old tokens if they were exposed. If you later disable the broker
@@ -308,6 +309,19 @@ to revoke old tokens if they were exposed. If you later disable the broker
 project volumes still contain those placeholder entries until you run `/login`
 inside Pi or restore host credentials; container startup prints a warning when
 placeholders remain while the broker is off.
+
+**Anthropic API keys:** once imported, the key applies to every project.
+
+- All calls to `api.anthropic.com` from any container use it, even from a tool
+  or app that sends its own key.
+- Claude Pro/Max logins are not brokered. If a project's volume holds one, the
+  next start replaces it with the placeholder, so that project moves from your
+  subscription to paid API usage. To go back, run `pithos auth logout anthropic`,
+  restart, and run `/login` inside Pi.
+- API keys don't refresh. If Anthropic rejects one, import a new key; running
+  containers pick it up after the next rejected request.
+- A key scoped to your whole organization needs an `anthropic-workspace-id`
+  header, which Pi must send. A key scoped to one workspace doesn't.
 
 **Re-login flow** (for example when Google AI Ultra's 7-day grant expires):
 
@@ -331,8 +345,9 @@ the project image.
 
 - The exact inference endpoints for configured providers receive host
   credentials: `POST api.openai.com/v1/responses`,
-  `POST chatgpt.com/backend-api/codex/responses`, and
-  `POST generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota`.
+  `POST chatgpt.com/backend-api/codex/responses`,
+  `POST generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota`,
+  and `POST api.anthropic.com/v1/messages`.
   Two read-only usage endpoints do too, so quota meters such as
   `@pithos-kit/context-bar` work: `GET chatgpt.com/backend-api/wham/usage` and
   `GET generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota`. Code in
@@ -353,8 +368,8 @@ the project image.
   tokens into the project volume until the next `pithos` start retires them. Run
   `pithos auth import --from-project` and restart right after `/login`.
 - **Live-run calls:** while a run is live, code in the container can still make
-  model calls through the per-run proxy using your subscription—it just cannot
-  read or steal the tokens or DPoP key (same trade-off as the GitHub broker).
+  model calls through the per-run proxy using your subscription or API key—it
+  just cannot read or steal the tokens, keys, or DPoP key (same trade-off as the GitHub broker).
 - **Pi upgrade coupling:** the broker mirrors Pi's OAuth client identities and
   refresh flows for `openai`, `openai-codex`, and `google-ai-ultra`, so a Pi
   upgrade that changes those contracts can break host-side refresh until Pithos

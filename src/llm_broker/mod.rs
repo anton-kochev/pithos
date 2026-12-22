@@ -90,7 +90,8 @@ impl LlmConfig {
         let Setup::Configured { credentials, .. } = &self.0 else {
             return Vec::new();
         };
-        let mut hosts: Vec<&'static str> = credentials.keys().map(|p| p.login_host()).collect();
+        let mut hosts: Vec<&'static str> =
+            credentials.keys().filter_map(|p| p.login_host()).collect();
         hosts.sort_unstable();
         hosts.dedup();
         hosts
@@ -272,9 +273,13 @@ pub struct ImportPlan {
 /// Expiry classification for `pithos auth status` (never carries token values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenExpiryState {
-    Valid { remaining_minutes: i64 },
+    Valid {
+        remaining_minutes: i64,
+    },
     ExpiringSoon,
     Expired,
+    /// API keys: Pithos cannot see whether or when they expire.
+    NoExpiry,
 }
 
 /// Safe metadata for one host-stored provider credential.
@@ -472,8 +477,14 @@ fn prepare_import_from_bytes_in(
         if !filter.is_empty() && !filter.contains(&provider) {
             continue;
         }
-        let mut cred: store::OAuthCredential = serde_json::from_value(value)
-            .map_err(|_| format!("{provider}: malformed OAuth credential"))?;
+        if provider == ProviderId::Anthropic
+            && filter.is_empty()
+            && value.get("type").and_then(|v| v.as_str()) == Some("oauth")
+        {
+            ignored_unsupported.push(format!("{key} (Claude Pro/Max login)"));
+            continue;
+        }
+        let mut cred = store::credential_from_value(provider, value)?;
         if store::is_placeholder(&cred) {
             skipped_placeholders.push(provider);
             continue;
@@ -577,9 +588,10 @@ fn apply_import_in(home: &Path, plan: &ImportPlan) -> Result<Vec<ProviderId>, St
     let imported: Vec<ProviderId> = plan.candidates.iter().map(|c| c.provider).collect();
     store::with_locked_auth_file(&auth_path, &lock_path, |map| {
         for candidate in &plan.candidates {
-            let value = serde_json::to_value(&candidate.credential)
-                .map_err(|_| io::Error::other("cannot serialize credential"))?;
-            map.insert(candidate.provider.as_str().to_owned(), value);
+            map.insert(
+                candidate.provider.as_str().to_owned(),
+                store::credential_to_value(&candidate.credential)?,
+            );
         }
         Ok(((), true))
     })
@@ -631,6 +643,15 @@ fn describe_identity(provider: ProviderId, cred: &store::OAuthCredential) -> Str
             format!(
                 "dpop pubkey={thumbprint} (Google access token is opaque; confirm you just signed in)"
             )
+        }
+        ProviderId::Anthropic => {
+            // Validated as ASCII. Short keys get no hint: four characters would
+            // be too much of them.
+            let hint = match cred.access.len() {
+                0..24 => "",
+                len => &cred.access[len - 4..],
+            };
+            format!("API key ending ...{hint}")
         }
     }
 }
@@ -743,7 +764,9 @@ fn host_status_in(home: &Path, now_ms: i64) -> HostStatus {
                 .into_iter()
                 .map(|(provider, cred)| {
                     let remaining_ms = cred.expires.saturating_sub(now_ms);
-                    let state = if remaining_ms <= 0 {
+                    let state = if provider == ProviderId::Anthropic {
+                        TokenExpiryState::NoExpiry
+                    } else if remaining_ms <= 0 {
                         TokenExpiryState::Expired
                     } else if remaining_ms <= refresh::REFRESH_MARGIN_MS {
                         TokenExpiryState::ExpiringSoon
@@ -807,7 +830,7 @@ mod tests {
                 "expires": future,
                 "accountId": "acct-99",
             },
-            "anthropic": {
+            "groq": {
                 "type": "api_key",
                 "key": "ignored-other",
             }
@@ -822,7 +845,7 @@ mod tests {
         assert_eq!(plan1.candidates[1].provider, ProviderId::OpenAiCodex);
         assert!(plan1.candidates[1].identity.contains("codex@example.com"));
         assert!(plan1.candidates[1].identity.contains("acct-99"));
-        assert_eq!(plan1.ignored_unsupported, vec!["anthropic"]);
+        assert_eq!(plan1.ignored_unsupported, vec!["groq"]);
 
         let imported1 = apply_import_in(home.path(), &plan1).unwrap();
         assert_eq!(imported1, vec![ProviderId::OpenAi, ProviderId::OpenAiCodex]);
@@ -979,6 +1002,56 @@ mod tests {
             panic!("expected Configured, got {after:?}");
         };
         assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn anthropic_import_takes_api_keys_flags_swaps_and_ignores_subscription_logins() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let only = [ProviderId::Anthropic];
+        let plan = |entry: serde_json::Value, filter: &[ProviderId]| {
+            let raw = serde_json::json!({ "anthropic": entry }).to_string();
+            prepare_import_from_bytes_in(home.path(), raw.as_bytes(), filter)
+        };
+        let key = |value: &str| serde_json::json!({ "type": "api_key", "key": value });
+        let first_key = "sk-ant-usr-SECRET-CANARY-aaaa";
+
+        let first = plan(key(first_key), &[]).unwrap();
+        assert_eq!(first.candidates.len(), 1);
+        assert_eq!(first.candidates[0].change, ImportChange::New);
+        assert_eq!(first.candidates[0].identity, "API key ending ...aaaa");
+        apply_import_in(home.path(), &first).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.path().join(ENV_DIR).join(store::AUTH_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["anthropic"], key(first_key));
+
+        assert_eq!(plan(key(first_key), &[]).unwrap().unchanged, only);
+        let swapped = plan(key("sk-ant-usr-SECRET-CANARY-bbbb"), &[]).unwrap();
+        assert!(swapped.candidates[0].identity_changed());
+
+        let placeholder = plan(key("pithos-broker-anthropic"), &[]).unwrap();
+        assert!(placeholder.candidates.is_empty());
+        assert_eq!(placeholder.skipped_placeholders, only);
+
+        let subscription = serde_json::json!({
+            "type": "oauth", "access": "sk-ant-oat01-x", "refresh": "r", "expires": 1,
+        });
+        let ignored = plan(subscription.clone(), &[]).unwrap();
+        assert!(ignored.candidates.is_empty());
+        assert_eq!(
+            ignored.ignored_unsupported,
+            ["anthropic (Claude Pro/Max login)"]
+        );
+        let error = plan(subscription, &only).unwrap_err();
+        assert!(error.contains("only API keys are supported"), "{error}");
+
+        let HostStatus::Configured(entries) = host_status_in(home.path(), i64::MAX) else {
+            panic!("expected Configured");
+        };
+        assert_eq!(entries[0].state, TokenExpiryState::NoExpiry);
     }
 
     #[test]

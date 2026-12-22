@@ -327,7 +327,7 @@ JSON
   elif [[ -f "$PI_AGENT_DIR/auth.json" && ! -L "$PI_AGENT_DIR/auth.json" ]]; then
     stale_placeholders=$(jq -r '
       if type == "object" then
-        [to_entries[] | select((.value | type == "object") and ((.value.refresh // "") == "pithos-broker")) | .key]
+        [to_entries[] | select((.value | type == "object") and ((.value.refresh // "") == "pithos-broker" or ((.value.key // "") | tostring | startswith("pithos-broker")))) | .key]
         | sort | join(", ")
       else "" end
     ' "$PI_AGENT_DIR/auth.json" 2>/dev/null || echo "")

@@ -42,6 +42,7 @@ pub(crate) struct Upstream {
     pub(crate) openai: String,
     pub(crate) openai_codex: String,
     pub(crate) google_ai_ultra: String,
+    pub(crate) anthropic: String,
     pub(crate) refresh: RefreshEndpoints,
     pub(crate) tunnel_override: Option<SocketAddr>,
     pub(crate) https_only: bool,
@@ -53,6 +54,7 @@ impl Upstream {
             openai: "https://api.openai.com".into(),
             openai_codex: "https://chatgpt.com".into(),
             google_ai_ultra: "https://generativelanguage.googleapis.com".into(),
+            anthropic: "https://api.anthropic.com".into(),
             refresh: RefreshEndpoints::production(),
             tunnel_override: None,
             https_only: true,
@@ -64,6 +66,7 @@ impl Upstream {
             ProviderId::OpenAi => &self.openai,
             ProviderId::OpenAiCodex => &self.openai_codex,
             ProviderId::GoogleAiUltra => &self.google_ai_ultra,
+            ProviderId::Anthropic => &self.anthropic,
         }
     }
 }
@@ -364,6 +367,8 @@ fn dropped_request_header(provider: ProviderId, name: &str) -> bool {
         .iter()
         .any(|drop| name.eq_ignore_ascii_case(drop))
         || (provider == ProviderId::OpenAiCodex && name.eq_ignore_ascii_case("chatgpt-account-id"))
+        // Pi sends its placeholder key here; the real one goes in `authorization`.
+        || (provider == ProviderId::Anthropic && name.eq_ignore_ascii_case("x-api-key"))
 }
 
 fn send_upstream(
