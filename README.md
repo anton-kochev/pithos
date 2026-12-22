@@ -329,10 +329,14 @@ the project image.
 
 **What Pi may do:**
 
-- Only the exact inference endpoints for configured providers receive host
+- The exact inference endpoints for configured providers receive host
   credentials: `POST api.openai.com/v1/responses`,
   `POST chatgpt.com/backend-api/codex/responses`, and
   `POST generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota`.
+  Two read-only usage endpoints do too, so quota meters such as
+  `@pithos-kit/context-bar` work: `GET chatgpt.com/backend-api/wham/usage` and
+  `GET generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota`. Code in
+  the container can therefore read the account's usage responses.
   All other paths and methods on those hosts are refused (`403`).
 - OpenAI Codex WebSocket upgrades (`Upgrade: websocket`) are answered locally
   with `426` so Pi falls back immediately to zstd-compressed SSE.

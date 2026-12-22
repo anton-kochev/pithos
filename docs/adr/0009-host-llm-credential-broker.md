@@ -60,7 +60,10 @@ Inspecting Pi 1.10.0 (`@earendil-works/pi-coding-agent` and
   `CONTROL_DIRS`). Intercept only the configured providers' exact inference
   endpoints (`POST /v1/responses`, `POST /backend-api/codex/responses`,
   `POST /v1beta/interactions:createPerUserQuota`) and stream SSE responses
-  chunk-by-chunk.
+  chunk-by-chunk. Two read-only usage endpoints (`GET /backend-api/wham/usage`,
+  `GET /v1alpha:getUsagePerUserQuota`) are also forwarded so quota meters keep
+  working (added 2026-12-22). They change nothing upstream, but code in the
+  container can read whatever account details those responses contain.
 - **Host-side refresh behind `flock`:** Place synthetic placeholder entries with
   year-2100 expiry (`4102444800000`) and no `dpopKey` or `client` in the
   container so Pi never attempts a refresh. Refresh expiring tokens on the host
