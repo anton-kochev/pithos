@@ -28,3 +28,4 @@
 __pycache__/
 /.pi/plans
 /.pi/logs
+/.pi/telos/sessions
