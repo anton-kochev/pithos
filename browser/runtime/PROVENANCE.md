@@ -19,10 +19,10 @@ and integrity-locked `browser/package-lock.json` using `npm ci --ignore-scripts`
   headless shell; `channel: chromium, headless: true` uses genuine headless mode
   in the full browser and permits `chrome://sandbox` diagnostics.
 - noVNC **1.7.0**, `ws` **8.21.3**. noVNC serves only its core/vendor JavaScript.
-- Official `node:24.20.0-bookworm-slim` multi-platform index:
-  `sha256:ba849c60be29959425b8734d57b8b4b7d56f98edd9504c9af091d5281095a71e`.
+- Official `node:26.15.1-bookworm-slim` multi-platform index:
+  `sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214`.
   The registry index contains native Linux ARM64 manifest
-  `sha256:e9b5516b06baeaea9a8e65a7aec6a85fbb960a30b52b66968f2c8092b3e2a3eb`.
+  `sha256:d1aff197736cf157bfd9c3a3a652e2d6b96e1c2bb00f4294343db14884f266ed`.
   These were read from Docker Hub's registry, not verified by running the image.
 - Debian browser libraries, Xvfb, Openbox, x11vnc, x11-utils and Tini resolve from
   Debian's repositories at build time. Their package notices remain in the image

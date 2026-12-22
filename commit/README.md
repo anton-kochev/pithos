@@ -10,7 +10,7 @@ The Pithos source and image integration are implemented. The current installed l
 
 Both launch paths use `scripts/pi-launch`, which exposes the bundle through `~/.pi/agent/extensions/pithos-commit` and `~/.agents/skills/conventional-commit`. These are image-owned resource links, not copies of the implementation in the persistent home. The launcher does not rewrite settings, inject resource arguments or overwrite conflicting user entries. Pi selects the resources using its normal discovery and tool filters on startup and reload.
 
-Run the local tests with Node 24:
+Run the local tests with Node 26:
 
 ```sh
 npm --prefix commit/extension test

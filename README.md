@@ -388,7 +388,7 @@ Run `pithos build --rebuild` to re-resolve a partial version after a newer relea
 The selected archive supplies `node` and that release's bundled npm tooling
 (such as `npm`, `npx`, and, where included, `corepack`).
 
-The base image's Node 24 remains installed separately for Pithos-owned package
+The base image's Node 26 remains installed separately for Pithos-owned package
 maintenance. The configured project Node takes precedence for project commands,
 while the default Pi session continues to run with Pithos's pinned Bun runtime.
 Pithos does not inspect `.nvmrc`, `.node-version`, or `package.json`; `.pithos`
@@ -569,7 +569,7 @@ When `egress:` is absent, behavior is unchanged. When present:
   fingerprint, so editing `egress.allow` triggers a BuildKit cache-hit rebuild
   (about 5 s total including launch on a toolchain-free project).
 - **Standalone Node scripts & `web_fetch`:** Pi itself honors `HTTPS_PROXY`,
-  but standalone Node 24 scripts using built-in `fetch` ignore `HTTPS_PROXY`
+  but standalone Node 26 scripts using built-in `fetch` ignore `HTTPS_PROXY`
   unless `NODE_USE_ENV_PROXY=1` is set (left unset by default because Node 22
   prints an experimental warning). Pithos also sets
   `PITHOS_EGRESS_STATUS=ready` in the container. `@pithos-kit/web` releases
@@ -830,7 +830,7 @@ extension diagnostics, see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 ## What's in the container
 
-The base image bundles Node 24 for Pithos infrastructure and the Pi coding agent,
+The base image bundles Node 26 for Pithos infrastructure and the Pi coding agent,
 but no Pi packages. A project's `toolchains.node` declaration overrides the
 project-facing Node runtime without removing that infrastructure installation.
 Pi and Bun are pinned by the `PI_VERSION` and `BUN_VERSION` build arguments in

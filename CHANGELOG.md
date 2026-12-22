@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Off by default; fails closed on Linux and refuses `--browser` + `egress:`
   combinations in v1.
 
+### Changed
+
+- The base image and headless browser sidecar now bundle Node 26 LTS instead of
+  Node 24. Projects without a `toolchains.node` declaration now use Node 26 by
+  default; declare `toolchains.node: "24"` in `.pithos` if a project still
+  needs Node 24.
+
 ### Fixed
 
 - Quota meters (such as `@pithos-kit/context-bar`) showed "usage unavailable"
