@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Quota meters (such as `@pithos-kit/context-bar`) showed "usage unavailable"
+  behind the LLM broker. It now forwards the two read-only usage endpoints for
+  OpenAI Codex and Google AI Ultra.
 - Host LLM proxy errors now reach Pi whole when the request is large. Before,
   a rejected request with a big prompt showed `Response body length does not
   match content-length header` in place of the real message, such as the hint

@@ -1,6 +1,7 @@
 //! Pure request policy for intercepted LLM provider API hosts.
-//! Only the exact model inference endpoints Pi uses may carry host credentials;
-//! everything else on those hosts is refused.
+//! Only the exact model inference endpoints Pi uses, plus the read-only usage
+//! endpoints its quota meter polls, may carry host credentials; everything else
+//! on those hosts is refused.
 
 use super::store::ProviderId;
 use crate::https_broker::http::{Head, origin_form};
@@ -38,6 +39,11 @@ pub(crate) fn route(
         }
         (ProviderId::GoogleAiUltra, "POST", "/v1beta/interactions:createPerUserQuota") => {
             Ok(LlmRoute::Forward(ProviderId::GoogleAiUltra))
+        }
+        // Read-only quota usage for `@pithos-kit/context-bar`.
+        (ProviderId::OpenAiCodex, "GET", "/backend-api/wham/usage")
+        | (ProviderId::GoogleAiUltra, "GET", "/v1alpha:getUsagePerUserQuota") => {
+            Ok(LlmRoute::Forward(provider))
         }
         _ => {
             let path = target.split_once('?').map_or(target, |(p, _)| p);
@@ -86,6 +92,35 @@ mod tests {
             ),
             Ok(LlmRoute::Forward(ProviderId::GoogleAiUltra))
         );
+    }
+
+    #[test]
+    fn usage_endpoints_are_read_only_and_bound_to_their_provider() {
+        const CODEX: &str = "/backend-api/wham/usage";
+        const GOOGLE: &str = "/v1alpha:getUsagePerUserQuota";
+        for (provider, target) in [
+            (ProviderId::OpenAiCodex, CODEX),
+            (ProviderId::GoogleAiUltra, GOOGLE),
+        ] {
+            assert_eq!(
+                route(provider, "GET", target, false),
+                Ok(LlmRoute::Forward(provider))
+            );
+            for method in ["POST", "PUT", "PATCH", "DELETE", "HEAD"] {
+                assert!(route(provider, method, target, false).is_err(), "{method}");
+            }
+            for suffix in ["?key=x", "/", "/../me"] {
+                assert!(route(provider, "GET", &format!("{target}{suffix}"), false).is_err());
+            }
+        }
+        for (provider, target) in [
+            (ProviderId::OpenAi, CODEX),
+            (ProviderId::OpenAi, GOOGLE),
+            (ProviderId::OpenAiCodex, GOOGLE),
+            (ProviderId::GoogleAiUltra, CODEX),
+        ] {
+            assert!(route(provider, "GET", target, false).is_err());
+        }
     }
 
     #[test]

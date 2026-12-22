@@ -304,6 +304,48 @@ fn all_three_providers_inject_real_headers_and_preserve_codex_zstd() {
 }
 
 #[test]
+fn usage_requests_get_real_credentials_in_place_of_the_placeholders() {
+    let (api, seen) = fake_api_server();
+    let (_dir, broker) = start_broker(far_future_creds(), api, "http://unused".into(), None, 8, 8);
+    for (host, target, access, account) in [
+        (
+            "generativelanguage.googleapis.com",
+            "/v1alpha:getUsagePerUserQuota",
+            "REAL_GOOGLE_ACCESS".to_owned(),
+            None,
+        ),
+        (
+            "chatgpt.com",
+            "/backend-api/wham/usage",
+            fake_codex_jwt("real-acct-42"),
+            Some("real-acct-42"),
+        ),
+    ] {
+        let account_header = account.map_or("", |_| "chatgpt-account-id: pithos-broker\r\n");
+        let reply = exchange(
+            &broker,
+            host,
+            format!(
+                "GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nAuthorization: Bearer placeholder\r\n{account_header}\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        let request = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            (request.method.as_str(), request.target.as_str()),
+            ("GET", target)
+        );
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {access}"))
+        );
+        assert_eq!(request.header("chatgpt-account-id").as_deref(), account);
+        assert!(request.body.is_empty());
+    }
+}
+
+#[test]
 fn codex_websocket_upgrade_returns_426_and_disallowed_paths_return_403() {
     let (base, seen) = fake_api_server();
     let (_dir, broker) = start_broker(far_future_creds(), base.clone(), base, None, 32, 256);
