@@ -145,7 +145,8 @@ fn far_future_creds() -> serde_json::Value {
             "expires": future,
             "dpopKey": test_dpop_key(),
             "client": test_google_client(),
-        }
+        },
+        "anthropic": { "type": "api_key", "key": "REAL_ANTHROPIC_KEY" }
     })
 }
 
@@ -183,7 +184,8 @@ fn start_broker_with_egress(
         Upstream {
             openai: api_base.clone(),
             openai_codex: api_base.clone(),
-            google_ai_ultra: api_base,
+            google_ai_ultra: api_base.clone(),
+            anthropic: api_base,
             refresh: RefreshEndpoints {
                 openai: refresh_url.clone(),
                 openai_codex: refresh_url.clone(),
@@ -386,6 +388,10 @@ fn codex_websocket_upgrade_returns_426_and_disallowed_paths_return_403() {
         (
             "chatgpt.com",
             b"GET /backend-api/me HTTP/1.1\r\nHost: chatgpt.com\r\n\r\n",
+        ),
+        (
+            "api.anthropic.com",
+            b"GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
         ),
         (
             "generativelanguage.googleapis.com",
@@ -728,6 +734,85 @@ fn upstream_401_marks_token_stale_so_next_request_refreshes() {
 }
 
 #[test]
+fn anthropic_requests_swap_the_placeholder_key_for_one_real_bearer_header() {
+    let (base, seen) = fake_api_server();
+    let (_dir, broker) = start_broker(far_future_creds(), base.clone(), base, None, 32, 256);
+    let resp = exchange(
+        &broker,
+        "api.anthropic.com",
+        b"POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Api-Key: pithos-broker-anthropic\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: some-beta\r\nanthropic-workspace-id: wrkspc_1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (req.method.as_str(), req.target.as_str()),
+        ("POST", "/v1/messages?beta=true")
+    );
+    assert_eq!(
+        req.header("authorization").as_deref(),
+        Some("Bearer REAL_ANTHROPIC_KEY")
+    );
+    assert_eq!(req.header("x-api-key"), None);
+    for (name, value) in [
+        ("anthropic-version", "2023-06-01"),
+        ("anthropic-beta", "some-beta"),
+        ("anthropic-workspace-id", "wrkspc_1"),
+    ] {
+        assert_eq!(req.header(name).as_deref(), Some(value));
+    }
+}
+
+#[test]
+fn rejected_anthropic_key_relays_upstream_401_until_the_host_file_has_a_new_key() {
+    // Accepts only NEW_KEY; anything else gets Anthropic's own 401.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let mut reader = BufReader::new(socket);
+            let Ok(Some(head)) = http::read_head(&mut reader) else {
+                continue;
+            };
+            let framing = head.body_framing().unwrap();
+            let _ = http::read_body(&mut BodyReader::new(&mut reader, framing), 65536);
+            let (status, body) = match head.header("authorization") {
+                Some(b"Bearer NEW_KEY") => (200, "ok"),
+                _ => (401, "invalid api key"),
+            };
+            let _ = http::respond(reader.get_mut(), status, &[], body.as_bytes());
+        }
+    });
+    let creds = |key: &str| serde_json::json!({ "anthropic": { "type": "api_key", "key": key } });
+    let (dir, broker) = start_broker(
+        creds("OLD_KEY"),
+        base,
+        "http://127.0.0.1:1/never-called".into(),
+        None,
+        8,
+        8,
+    );
+    let send = || {
+        exchange(
+            &broker,
+            "api.anthropic.com",
+            b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n{}",
+        )
+    };
+    let auth_path = dir.path().join(AUTH_FILE);
+    let before = fs::read(&auth_path).unwrap();
+    for _ in 0..2 {
+        let resp = send();
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        assert!(resp.contains("invalid api key"), "{resp}");
+    }
+    assert_eq!(fs::read(&auth_path).unwrap(), before);
+
+    fs::write(&auth_path, creds("NEW_KEY").to_string()).unwrap();
+    let resp = send();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+}
+
+#[test]
 fn container_artifacts_never_contain_google_client_or_secrets() {
     let (base, _) = fake_api_server();
     let (_dir, broker) = start_broker(far_future_creds(), base.clone(), base, None, 32, 256);
@@ -769,6 +854,7 @@ fn container_artifacts_never_contain_google_client_or_secrets() {
         "real-acct-42",
         "REAL_GOOGLE_ACCESS",
         "REAL_GOOGLE_REFRESH",
+        "REAL_ANTHROPIC_KEY",
     ] {
         assert!(
             !exposed.contains(secret),

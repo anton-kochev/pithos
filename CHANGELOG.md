@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@pithos-kit/web`'s `web_fetch` can route through the host proxy.
   Off by default; fails closed on Linux and refuses `--browser` + `egress:`
   combinations in v1.
+- The LLM broker now supports Anthropic API keys (macOS). Run
+  `pithos auth import --provider anthropic` once to use the key from Pi on your
+  Mac in every project; containers only see a placeholder. The key then applies
+  to all `api.anthropic.com` calls from containers, and replaces any Claude
+  Pro/Max login stored in a project, which moves that project to paid API usage.
 
 ### Changed
 

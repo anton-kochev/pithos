@@ -40,6 +40,10 @@ pub(crate) fn route(
         (ProviderId::GoogleAiUltra, "POST", "/v1beta/interactions:createPerUserQuota") => {
             Ok(LlmRoute::Forward(ProviderId::GoogleAiUltra))
         }
+        // Pi's SDK calls the beta form; the plain form is the same endpoint.
+        (ProviderId::Anthropic, "POST", "/v1/messages" | "/v1/messages?beta=true") => {
+            Ok(LlmRoute::Forward(ProviderId::Anthropic))
+        }
         // Read-only quota usage for `@pithos-kit/context-bar`.
         (ProviderId::OpenAiCodex, "GET", "/backend-api/wham/usage")
         | (ProviderId::GoogleAiUltra, "GET", "/v1alpha:getUsagePerUserQuota") => {
@@ -92,6 +96,12 @@ mod tests {
             ),
             Ok(LlmRoute::Forward(ProviderId::GoogleAiUltra))
         );
+        for target in ["/v1/messages", "/v1/messages?beta=true"] {
+            assert_eq!(
+                route(ProviderId::Anthropic, "POST", target, false),
+                Ok(LlmRoute::Forward(ProviderId::Anthropic))
+            );
+        }
     }
 
     #[test]
@@ -165,6 +175,35 @@ mod tests {
                 ProviderId::GoogleAiUltra,
                 "GET",
                 "/v1beta/interactions:createPerUserQuota",
+                false,
+            ),
+            (ProviderId::Anthropic, "GET", "/v1/messages", false),
+            (
+                ProviderId::Anthropic,
+                "POST",
+                "/v1/messages?beta=false",
+                false,
+            ),
+            (
+                ProviderId::Anthropic,
+                "POST",
+                "/v1/messages?beta=true&x=1",
+                false,
+            ),
+            (ProviderId::Anthropic, "POST", "/v1/messages/", false),
+            (ProviderId::Anthropic, "POST", "/v1/messages/batches", false),
+            (
+                ProviderId::Anthropic,
+                "POST",
+                "/v1/messages/count_tokens",
+                false,
+            ),
+            (ProviderId::Anthropic, "GET", "/v1/models", false),
+            (ProviderId::Anthropic, "GET", "/v1/files", false),
+            (
+                ProviderId::Anthropic,
+                "GET",
+                "/v1/organizations/api_keys",
                 false,
             ),
             (ProviderId::GoogleAiUltra, "POST", "/v1beta/files", false),

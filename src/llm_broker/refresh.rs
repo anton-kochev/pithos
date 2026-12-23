@@ -7,8 +7,8 @@
 //! these constants.
 
 use super::store::{
-    CredentialStore, DpopKey, GoogleClient, OAuthCredential, ProviderId, extract_codex_account_id,
-    validate_dpop_key, validate_google_client,
+    CredentialStore, DpopKey, GoogleClient, OAuthCredential, ProviderId, credential_from_value,
+    credential_to_value, extract_codex_account_id, validate_dpop_key, validate_google_client,
 };
 use crate::https_broker::http;
 use ring::{
@@ -52,14 +52,6 @@ impl RefreshEndpoints {
             openai_codex: CODEX_TOKEN_URL.into(),
             google_ai_ultra: GOOGLE_TOKEN_URL.into(),
             https_only: true,
-        }
-    }
-
-    fn url(&self, provider: ProviderId) -> &str {
-        match provider {
-            ProviderId::OpenAi => &self.openai,
-            ProviderId::OpenAiCodex => &self.openai_codex,
-            ProviderId::GoogleAiUltra => &self.google_ai_ultra,
         }
     }
 }
@@ -156,7 +148,7 @@ pub(crate) fn ensure_fresh_at(
                 false,
             ));
         };
-        let current: OAuthCredential = match serde_json::from_value(raw) {
+        let current = match credential_from_value(provider, raw) {
             Ok(cred) => cred,
             Err(_) => {
                 return Ok((
@@ -170,16 +162,17 @@ pub(crate) fn ensure_fresh_at(
         };
         // Re-check under the cross-process lock: another parallel Pithos run
         // may have already rotated the refresh token and persisted a fresh one.
-        let revoked = stale_access.as_deref() == Some(current.access.as_str());
+        // API keys cannot be refreshed: use whatever the host file holds now and
+        // let the provider's own error reach Pi.
+        let revoked = provider != ProviderId::Anthropic
+            && stale_access.as_deref() == Some(current.access.as_str());
         if !revoked && !needs_refresh(&current, now) {
             refreshed = Some(current.clone());
             return Ok((Ok(current), false));
         }
         match refresh_provider(&agent, provider, &current, endpoints, now) {
             Ok(next) => {
-                let value = serde_json::to_value(&next)
-                    .map_err(|_| std::io::Error::other("cannot serialize refreshed credential"))?;
-                map.insert(provider.as_str().to_owned(), value);
+                map.insert(provider.as_str().to_owned(), credential_to_value(&next)?);
                 refreshed = Some(next.clone());
                 Ok((Ok(next), true))
             }
@@ -220,11 +213,15 @@ fn refresh_provider(
     endpoints: &RefreshEndpoints,
     now: i64,
 ) -> Result<OAuthCredential, RefreshError> {
-    let url = endpoints.url(provider);
     match provider {
-        ProviderId::OpenAi => refresh_openai(agent, url, current, now),
-        ProviderId::OpenAiCodex => refresh_openai_codex(agent, url, current, now),
-        ProviderId::GoogleAiUltra => refresh_google_ai_ultra(agent, url, current, now),
+        ProviderId::OpenAi => refresh_openai(agent, &endpoints.openai, current, now),
+        ProviderId::OpenAiCodex => {
+            refresh_openai_codex(agent, &endpoints.openai_codex, current, now)
+        }
+        ProviderId::GoogleAiUltra => {
+            refresh_google_ai_ultra(agent, &endpoints.google_ai_ultra, current, now)
+        }
+        ProviderId::Anthropic => Ok(current.clone()),
     }
 }
 

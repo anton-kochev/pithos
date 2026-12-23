@@ -50,7 +50,8 @@ fn run_import(
                 style,
                 "» ERROR:",
                 &format!(
-                    "auth import: unknown provider {name:?} (expected one of: openai, openai-codex, google-ai-ultra)"
+                    "auth import: unknown provider {name:?} (expected one of: {})",
+                    ProviderId::names()
                 ),
             );
             return ExitCode::from(2);
@@ -101,7 +102,10 @@ fn run_import(
         narrate(
             style,
             "» ERROR:",
-            "auth import: no new or changed supported logins found (openai, openai-codex, google-ai-ultra)",
+            &format!(
+                "auth import: no new or changed supported logins found ({})",
+                ProviderId::names()
+            ),
         );
         return ExitCode::from(1);
     }
@@ -476,13 +480,21 @@ fn run_status(style: Style) -> ExitCode {
                         "expiring soon (will refresh on next request)".into()
                     }
                     TokenExpiryState::Expired => "expired (will refresh on next request)".into(),
+                    TokenExpiryState::NoExpiry => "stored".into(),
                 };
                 let suffix = if entry.missing_client {
                     " — missing Google client config; re-run `pithos auth import`"
                 } else {
                     ""
                 };
-                println!("  {:<18} oauth  {state}{suffix}", entry.provider.as_str());
+                let kind = match entry.state {
+                    TokenExpiryState::NoExpiry => "api_key",
+                    _ => "oauth",
+                };
+                println!(
+                    "  {:<18} {kind:<7}  {state}{suffix}",
+                    entry.provider.as_str()
+                );
             }
             if !cfg!(target_os = "macos") {
                 println!("Note: the LLM broker currently runs on macOS only.");
@@ -499,7 +511,8 @@ fn run_logout(provider_name: &str, style: Style) -> ExitCode {
             style,
             "» ERROR:",
             &format!(
-                "auth logout: unknown provider {provider_name:?} (expected one of: openai, openai-codex, google-ai-ultra)"
+                "auth logout: unknown provider {provider_name:?} (expected one of: {})",
+                pithos::llm_broker::ProviderId::names()
             ),
         );
         return ExitCode::from(2);

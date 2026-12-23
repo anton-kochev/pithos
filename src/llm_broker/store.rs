@@ -1,4 +1,4 @@
-//! Host-owned OAuth credential store (`~/.config/pithos/llm/auth.json`),
+//! Host-owned LLM credential store (`~/.config/pithos/llm/auth.json`),
 //! cross-process `flock` serialization, and container placeholder synthesis.
 //!
 //! Real token values and DPoP private keys are never logged or included in
@@ -24,6 +24,7 @@ pub(crate) const MAX_AUTH_BYTES: u64 = 128 * 1024;
 /// in the future that Pi in the container never attempts an OAuth refresh.
 pub(crate) const DUMMY_EXPIRES_MS: i64 = 4_102_444_800_000;
 pub(crate) const PLACEHOLDER_PREFIX: &str = "pithos-broker";
+const API_KEY_KIND: &str = "api_key";
 const CODEX_JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 
 /// Providers managed by the LLM broker.
@@ -32,16 +33,29 @@ pub enum ProviderId {
     OpenAi,
     OpenAiCodex,
     GoogleAiUltra,
+    /// API keys only; Claude Pro/Max OAuth logins are not brokered.
+    Anthropic,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 3] = [Self::OpenAi, Self::OpenAiCodex, Self::GoogleAiUltra];
+    pub const ALL: [Self; 4] = [
+        Self::OpenAi,
+        Self::OpenAiCodex,
+        Self::GoogleAiUltra,
+        Self::Anthropic,
+    ];
+
+    /// Comma-separated provider names for usage and error messages.
+    pub fn names() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
             Self::OpenAiCodex => "openai-codex",
             Self::GoogleAiUltra => "google-ai-ultra",
+            Self::Anthropic => "anthropic",
         }
     }
 
@@ -50,6 +64,7 @@ impl ProviderId {
             "openai" => Some(Self::OpenAi),
             "openai-codex" => Some(Self::OpenAiCodex),
             "google-ai-ultra" => Some(Self::GoogleAiUltra),
+            "anthropic" => Some(Self::Anthropic),
             _ => None,
         }
     }
@@ -59,15 +74,18 @@ impl ProviderId {
             Self::OpenAi => "api.openai.com",
             Self::OpenAiCodex => "chatgpt.com",
             Self::GoogleAiUltra => "generativelanguage.googleapis.com",
+            Self::Anthropic => "api.anthropic.com",
         }
     }
 
     /// OAuth token/device host contacted from inside the container during
-    /// `/login` (verified against Pi 1.10.0's OAuth modules).
-    pub(crate) fn login_host(self) -> &'static str {
+    /// `/login` (verified against Pi 1.10.0's OAuth modules). API-key logins
+    /// contact no host.
+    pub(crate) fn login_host(self) -> Option<&'static str> {
         match self {
-            Self::OpenAi | Self::OpenAiCodex => "auth.openai.com",
-            Self::GoogleAiUltra => "oauth2.googleapis.com",
+            Self::OpenAi | Self::OpenAiCodex => Some("auth.openai.com"),
+            Self::GoogleAiUltra => Some("oauth2.googleapis.com"),
+            Self::Anthropic => None,
         }
     }
 
@@ -122,7 +140,12 @@ impl fmt::Debug for GoogleClient {
     }
 }
 
-/// One OAuth provider entry in `auth.json`, matching Pi 1.10.0's schema.
+/// One provider entry in `auth.json`, matching Pi 1.10.0's OAuth schema.
+///
+/// API keys (`anthropic`) reuse this shape in memory: `kind` is `api_key`,
+/// `access` holds the key, `refresh` is empty, and `expires` never elapses. Go
+/// through [`credential_from_value`] and [`credential_to_value`] so the file
+/// keeps Pi's `{"type":"api_key","key":"..."}` form.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OAuthCredential {
     #[serde(rename = "type")]
@@ -161,6 +184,44 @@ impl fmt::Debug for OAuthCredential {
             .field("has_client", &self.client.is_some())
             .finish()
     }
+}
+
+/// Read one `auth.json` entry. Never includes secret values in errors.
+pub(crate) fn credential_from_value(
+    provider: ProviderId,
+    value: serde_json::Value,
+) -> Result<OAuthCredential, String> {
+    if provider != ProviderId::Anthropic {
+        return serde_json::from_value(value)
+            .map_err(|_| format!("{provider}: malformed OAuth credential"));
+    }
+    let field = |name: &str| value.get(name).and_then(|v| v.as_str());
+    let (Some(API_KEY_KIND), Some(key)) = (field("type"), field("key")) else {
+        return Err(format!(
+            "{provider}: expected an API key entry; only API keys are supported"
+        ));
+    };
+    Ok(OAuthCredential {
+        kind: API_KEY_KIND.into(),
+        access: key.into(),
+        refresh: String::new(),
+        expires: i64::MAX,
+        client_id: None,
+        scopes: None,
+        account_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
+        client: None,
+        extra: BTreeMap::new(),
+    })
+}
+
+/// Inverse of [`credential_from_value`].
+pub(crate) fn credential_to_value(cred: &OAuthCredential) -> io::Result<serde_json::Value> {
+    if cred.kind == API_KEY_KIND {
+        return Ok(serde_json::json!({ "type": API_KEY_KIND, "key": cred.access }));
+    }
+    serde_json::to_value(cred).map_err(|_| io::Error::other("cannot serialize credential"))
 }
 
 fn deserialize_expires_ms<'de, D>(deserializer: D) -> Result<i64, D::Error>
@@ -230,6 +291,9 @@ pub(crate) fn validate_credential(
     provider: ProviderId,
     cred: &OAuthCredential,
 ) -> Result<(), String> {
+    if provider == ProviderId::Anthropic {
+        return validate_anthropic_key(&cred.access);
+    }
     if cred.kind != "oauth" {
         return Err(format!("{provider}: expected type \"oauth\""));
     }
@@ -270,8 +334,27 @@ pub(crate) fn validate_credential(
                 validate_google_client(client)?;
             }
         }
+        ProviderId::Anthropic => {}
     }
     Ok(())
+}
+
+/// Key prefixes vary by key type, so refuse only what is known not to work.
+fn validate_anthropic_key(key: &str) -> Result<(), String> {
+    let reason = if key.starts_with(PLACEHOLDER_PREFIX) {
+        "entry is a Pithos placeholder, not a real key"
+    } else if key.starts_with('!') || key.contains('$') {
+        "key is a command or environment reference; store the literal API key"
+    } else if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        "malformed API key"
+    } else if key.starts_with("sk-ant-oat") {
+        "only API keys are supported, not OAuth tokens"
+    } else if key.starts_with("sk-ant-admin") {
+        "Admin API keys cannot call models; use a regular API key"
+    } else {
+        return Ok(());
+    };
+    Err(format!("anthropic: {reason}"))
 }
 
 pub(crate) fn validate_google_client(client: &GoogleClient) -> Result<(), String> {
@@ -318,8 +401,7 @@ pub(crate) fn parse_auth_json(
         let Some(provider) = ProviderId::parse(&key) else {
             continue;
         };
-        let mut cred: OAuthCredential = serde_json::from_value(value)
-            .map_err(|_| format!("{provider}: malformed OAuth credential"))?;
+        let mut cred = credential_from_value(provider, value)?;
         validate_credential(provider, &cred)?;
         if provider == ProviderId::OpenAiCodex
             && cred
@@ -361,6 +443,10 @@ pub(crate) fn dummy_auth_json(providers: &[ProviderId]) -> String {
                 "access": format!("{PLACEHOLDER_PREFIX}-google-ai-ultra"),
                 "refresh": PLACEHOLDER_PREFIX,
                 "expires": DUMMY_EXPIRES_MS,
+            }),
+            ProviderId::Anthropic => serde_json::json!({
+                "type": API_KEY_KIND,
+                "key": format!("{PLACEHOLDER_PREFIX}-anthropic"),
             }),
         };
         map.insert(provider.as_str().to_owned(), entry);
@@ -611,8 +697,48 @@ pub(crate) mod tests {
         assert!(google.get("dpopNonce").is_none());
         assert!(google.get("client").is_none());
 
+        let anthropic = parsed.get("anthropic").unwrap();
+        assert_eq!(
+            *anthropic,
+            serde_json::json!({ "type": "api_key", "key": "pithos-broker-anthropic" })
+        );
+
         // Dummy entries must be rejected as real credentials during validation.
-        assert!(parse_auth_json(raw.as_bytes()).is_err());
+        for (name, entry) in parsed.as_object().unwrap() {
+            let single = serde_json::json!({ name: entry }).to_string();
+            assert!(parse_auth_json(single.as_bytes()).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn anthropic_api_key_round_trips_in_pi_shape_and_unusable_keys_are_refused() {
+        // Personal, service-account, and legacy keys have different prefixes.
+        for key in ["sk-ant-usr-CANARY", "sk-ant-api03-CANARY"] {
+            let entry = serde_json::json!({ "type": "api_key", "key": key });
+            let raw = serde_json::json!({ "anthropic": entry }).to_string();
+            let parsed = parse_auth_json(raw.as_bytes()).unwrap();
+            let cred = &parsed[&ProviderId::Anthropic];
+            assert_eq!(cred.access, key);
+            assert_eq!(credential_to_value(cred).unwrap(), entry);
+            assert!(!format!("{cred:?}").contains("CANARY"));
+        }
+
+        for entry in [
+            serde_json::json!({ "type": "api_key", "key": "" }),
+            serde_json::json!({ "type": "api_key", "key": "sk-ant-usr-CANARY x" }),
+            serde_json::json!({ "type": "api_key", "key": "sk-ant-usr-CANARY\r\nx: y" }),
+            serde_json::json!({ "type": "api_key", "key": "!op read CANARY" }),
+            serde_json::json!({ "type": "api_key", "key": "${CANARY}" }),
+            serde_json::json!({ "type": "api_key", "key": "sk-ant-oat01-CANARY" }),
+            serde_json::json!({ "type": "api_key", "key": "sk-ant-admin01-CANARY" }),
+            serde_json::json!({ "type": "api_key" }),
+            serde_json::json!({ "type": "oauth", "access": "CANARY", "refresh": "r", "expires": 1 }),
+        ] {
+            let raw = serde_json::json!({ "anthropic": entry }).to_string();
+            let error = parse_auth_json(raw.as_bytes()).unwrap_err();
+            assert!(error.starts_with("anthropic: "), "{error}");
+            assert!(!error.contains("CANARY"), "{error}");
+        }
     }
 
     #[test]

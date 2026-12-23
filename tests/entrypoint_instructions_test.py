@@ -374,6 +374,30 @@ class EntrypointStartupTests(unittest.TestCase):
         self.assert_started(again)
         self.assertNotIn("Revoke", again.stderr)
 
+    def test_anthropic_api_key_is_swapped_for_placeholder_and_warned_about_when_off(self):
+        placeholder = {"anthropic": {"type": "api_key", "key": "pithos-broker-anthropic"}}
+        self.llm_dummy.write_text(json.dumps(placeholder))
+        self.agent.mkdir()
+        auth_path = self.agent / "auth.json"
+        for real in (
+            {"type": "api_key", "key": "REAL_ANTHROPIC_KEY"},
+            {"type": "oauth", "access": "REAL_MAX_ACCESS", "refresh": "REAL_MAX_REFRESH", "expires": 1},
+        ):
+            auth_path.write_text(json.dumps({"anthropic": real}))
+            result = self.start(PITHOS_LLM_STATUS="ready")
+            self.assert_started(result)
+            self.assertIn("removed old LLM tokens from this project's volume (anthropic)", result.stderr)
+            self.assertNotIn("REAL_", result.stderr)
+            self.assertEqual(json.loads(auth_path.read_text()), placeholder)
+
+        again = self.start(PITHOS_LLM_STATUS="ready")
+        self.assert_started(again)
+        self.assertNotIn("Revoke", again.stderr)
+
+        off = self.start(PITHOS_LLM_STATUS="unconfigured")
+        self.assert_started(off)
+        self.assertIn("broker placeholders (anthropic)", off.stderr)
+
     def test_llm_auth_is_untouched_without_ready_broker(self):
         self.write_llm_dummies()
         self.agent.mkdir()
