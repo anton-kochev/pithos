@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The base image now includes `gitleaks`, so a project's pre-commit hook can
-  scan Pi's commits for secrets inside the container.
 - Opt-in deny-by-default outbound egress allowlist (macOS): add an `egress:`
   block (`defaults: true|false`, `allow: [...]`) in `.pithos` to restrict
   container outbound traffic to allowlisted `:443` domains through a host
@@ -32,6 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default; declare `toolchains.node: "24"` in `.pithos` if a project still
   needs Node 24.
 
+### Security
+
+- With `egress:` enabled, `.pithos` is mounted read-only inside the container
+  (in both normal and `--clone` runs), custom allowed hosts are printed on
+  every startup, `github.com` and `api.github.com` are force-blocked on the
+  egress path when the GitHub broker is active, and non-public IP resolutions
+  at the tunnel stage are refused and logged.
+
+## [0.41.1] - 2026-12-22
+
+### Added
+
+- The base image now includes `gitleaks`, so a project's pre-commit hook can
+  scan Pi's commits for secrets inside the container.
+
 ### Fixed
 
 - Quota meters (such as `@pithos-kit/context-bar`) showed "usage unavailable"
@@ -46,14 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project volume, so the crate cache also survives restarts, and tools from
   `cargo install` are on `PATH`. The next launch picks this up with the
   refreshed base image; run `pithos rebuild-base` if you use a local base.
-
-### Security
-
-- With `egress:` enabled, `.pithos` is mounted read-only inside the container
-  (in both normal and `--clone` runs), custom allowed hosts are printed on
-  every startup, `github.com` and `api.github.com` are force-blocked on the
-  egress path when the GitHub broker is active, and non-public IP resolutions
-  at the tunnel stage are refused and logged.
 
 ## [0.41.0] - 2026-12-19
 
@@ -292,7 +297,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Linux is not verified yet for the host guard; `--browser=host` is
   macOS only.
 
-[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.41.0...HEAD
+[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.41.1...HEAD
+[0.41.1]: https://github.com/anton-kochev/pithos/compare/v0.41.0...v0.41.1
 [0.41.0]: https://github.com/anton-kochev/pithos/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/anton-kochev/pithos/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/anton-kochev/pithos/compare/v0.38.0...v0.39.0
