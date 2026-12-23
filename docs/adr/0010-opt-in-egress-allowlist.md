@@ -197,14 +197,19 @@ included, without `api.anthropic.com` in `egress.allow`. A host that is not
 allowed (`example.com`) gets `403` and shows up in the exit summary. This ran on
 the branch that adds Anthropic API keys to the broker.
 
+**Verified live with the GitHub broker (invalid token, with and without the LLM
+broker):** `git` and `gh` reach GitHub through the broker (GitHub itself answered
+`401`). `github.com` and `api.github.com` get `403` on the egress path even with
+`github.com` in `egress.allow`, and connecting directly fails.
+`codeload.github.com` works when allowed; `objects.githubusercontent.com` is
+blocked when not.
+
 **Not verified live yet:**
 - IPv6-enabled networks (ICMPv6 Neighbor Discovery rules types 133–136 are
   unit-tested only).
 - LLM broker + egress for OpenAI and Google: inference calls, and the
   auto-allowed `/login` hosts `auth.openai.com` / `oauth2.googleapis.com`.
-- GitHub broker + egress together (`git`/`gh` via GitHub broker,
-  `github.com`/`api.github.com` force-blocked on egress,
-  `codeload.github.com`/`objects.githubusercontent.com` via normal allowlist).
+- GitHub broker + egress with a valid token: an authenticated fetch and push.
 - `web_search` and the clipboard bridge under egress (expected to keep working
   from the code: both use host ports that `host_guard` allows).
 - A released `@pithos-kit/web` with the `web_fetch` proxy mode (0.4.0 does not
