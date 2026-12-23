@@ -495,6 +495,7 @@ fn assemble_run_args_inherits_clipboard_bridge_url_without_exposing_value() {
             clipboard_shim: Some(Path::new("/tmp/pithos-xclip")),
             browser: None,
             github_push_branches: None,
+            ..RunEnvironment::default()
         },
         &[],
     );
@@ -845,4 +846,161 @@ fn git_config_values_stay_out_of_the_docker_argv() {
     let mut untouched = args.clone();
     append_git_config(&mut untouched, &mut env, &[]);
     assert_eq!(untouched, args);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn egress_mounts_pithos_readonly_in_bind_and_clone_modes_and_keeps_tokens_out_of_argv() {
+    let egress = crate::config::EgressConfig::default();
+    let env_with_egress = RunEnvironment {
+        egress: Some(&egress),
+        ..RunEnvironment::default()
+    };
+
+    // Normal bind-mount mode: workspace bind followed by readonly .pithos bind.
+    let bind_args = render_run_args(
+        "pithos:demo",
+        "demo",
+        Path::new("/src/demo"),
+        1,
+        &[],
+        env_with_egress,
+        &[],
+        Some("pithos-demo-1-net"),
+        None,
+        None,
+    );
+    let ro_mount = "type=bind,\"source=/src/demo/.pithos\",\"target=/src/demo/.pithos\",readonly";
+    assert!(
+        bind_args
+            .windows(2)
+            .any(|w| w[0] == "--mount" && w[1] == ro_mount),
+        "missing readonly .pithos mount in bind mode: {bind_args:?}"
+    );
+
+    // Clone mode: clone volume mount followed by readonly host .pithos bind.
+    let clone = crate::docker::clone::CloneMount {
+        id: "a7f3c91b",
+        volume: "pithos-clone-demo-a7f3c91b",
+    };
+    let clone_args = render_run_args(
+        "pithos:demo",
+        "demo",
+        Path::new("/src/demo"),
+        1,
+        &[],
+        env_with_egress,
+        &[],
+        Some("pithos-demo-clone-a7f3c91b-net"),
+        None,
+        Some(clone),
+    );
+    assert!(
+        clone_args
+            .windows(2)
+            .any(|w| w[0] == "--mount" && w[1] == ro_mount),
+        "missing readonly .pithos mount in clone mode: {clone_args:?}"
+    );
+
+    // Mode off: no .pithos readonly mount.
+    let off_args = render_run_args(
+        "pithos:demo",
+        "demo",
+        Path::new("/src/demo"),
+        1,
+        &[],
+        RunEnvironment::default(),
+        &[],
+        Some("pithos-demo-1-net"),
+        None,
+        None,
+    );
+    assert!(
+        !off_args.iter().any(|a| a == ro_mount),
+        "unexpected .pithos mount when egress is off: {off_args:?}"
+    );
+
+    // Egress env attachment passes only variable names in docker argv, never
+    // proxy tokens, across both standalone and LLM-shared modes.
+    let mut args = vec![OsString::from("run"), OsString::from("img")];
+    let vars = vec![
+        (
+            "HTTPS_PROXY".to_string(),
+            "http://pithos:SECRET_TOKEN_CANARY@host.docker.internal:12345".to_string(),
+        ),
+        (
+            "https_proxy".to_string(),
+            "http://pithos:SECRET_TOKEN_CANARY@host.docker.internal:12345".to_string(),
+        ),
+        (
+            "NO_PROXY".to_string(),
+            "localhost,127.0.0.1,::1,host.docker.internal".to_string(),
+        ),
+        (
+            "no_proxy".to_string(),
+            "localhost,127.0.0.1,::1,host.docker.internal".to_string(),
+        ),
+    ];
+    attach_env_names(&mut args, &vars);
+    assert!(
+        args.iter()
+            .all(|a| !a.to_string_lossy().contains("SECRET_TOKEN_CANARY")),
+        "proxy token leaked into docker argv: {args:?}"
+    );
+    for key in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] {
+        assert!(
+            args.windows(2).any(|w| w == ["-e", key]),
+            "missing -e {key} in {args:?}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn llm_and_egress_combinations_select_single_port_or_standalone_cleanly() {
+    use crate::egress_proxy::PreparedEgress;
+    let workspace = tempfile::tempdir().unwrap();
+    let cfg = crate::config::EgressConfig::default();
+
+    // (LLM=off, Egress=on): standalone proxy owns its own port and proxy URL.
+    let prepared_standalone =
+        PreparedEgress::prepare_for_test(&cfg, &[], &[], false, workspace.path()).unwrap();
+    let standalone = prepared_standalone.start_standalone().unwrap();
+    assert!(standalone.is_standalone());
+    let standalone_port = standalone.host_port().expect("standalone port");
+    let standalone_env = standalone.environment(None);
+    assert!(standalone_env.iter().any(|(k, v)| {
+        k == "HTTPS_PROXY" && v.ends_with(&format!("@host.docker.internal:{standalone_port}"))
+    }));
+    assert!(
+        standalone_env
+            .iter()
+            .any(|(k, v)| k == "PITHOS_EGRESS_STATUS" && v == "ready")
+    );
+
+    // (LLM=on, Egress=on): shared with LLM broker -> no second port; env uses
+    // the LLM broker's proxy URL.
+    let prepared_shared =
+        PreparedEgress::prepare_for_test(&cfg, &[], &["auth.openai.com"], false, workspace.path())
+            .unwrap();
+    let shared = prepared_shared.into_shared_with_llm();
+    assert!(!shared.is_standalone());
+    assert_eq!(shared.host_port(), None);
+    let llm_url = "http://pithos:LLM_TOKEN@host.docker.internal:55555";
+    let shared_env = shared.environment(Some(llm_url));
+    assert!(
+        shared_env
+            .iter()
+            .any(|(k, v)| k == "HTTPS_PROXY" && v == llm_url)
+    );
+    assert!(
+        shared_env
+            .iter()
+            .any(|(k, v)| k == "NO_PROXY" && v.contains("host.docker.internal"))
+    );
+    assert!(
+        shared_env
+            .iter()
+            .any(|(k, v)| k == "PITHOS_EGRESS_STATUS" && v == "ready")
+    );
 }

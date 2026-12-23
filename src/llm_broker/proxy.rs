@@ -8,8 +8,12 @@ use super::{
     refresh::{self, RefreshEndpoints},
     store::{CredentialStore, OAuthCredential, ProviderId},
 };
+use crate::egress_proxy::EgressPolicy;
 use crate::https_broker::{
-    connect::{self, CONNECT_TIMEOUT, ConnectRequest, IDLE_TIMEOUT, POLL_INTERVAL, Slots, Tls},
+    connect::{
+        self, CONNECT_TIMEOUT, ConnectRequest, IDLE_TIMEOUT, POLL_INTERVAL, Slots, Tls,
+        TunnelOutcome,
+    },
     http::{self, BodyReader, Framing, Head},
     tls,
 };
@@ -73,6 +77,7 @@ struct Shared {
     tls: Arc<rustls::ServerConfig>,
     agent: ureq::Agent,
     upstream: Upstream,
+    egress_policy: Option<Arc<EgressPolicy>>,
 }
 
 pub(crate) struct Broker {
@@ -84,12 +89,16 @@ pub(crate) struct Broker {
 }
 
 impl Broker {
-    pub(crate) fn start(store: CredentialStore) -> io::Result<Self> {
+    pub(crate) fn start(
+        store: CredentialStore,
+        egress_policy: Option<Arc<EgressPolicy>>,
+    ) -> io::Result<Self> {
         Self::start_with(
             store,
             Upstream::production(),
             MAX_INTERCEPTED_CONNECTIONS,
             MAX_TUNNEL_CONNECTIONS,
+            egress_policy,
         )
     }
 
@@ -98,6 +107,7 @@ impl Broker {
         upstream: Upstream,
         intercepted_cap: usize,
         tunnel_cap: usize,
+        egress_policy: Option<Arc<EgressPolicy>>,
     ) -> io::Result<Self> {
         let providers = store.providers();
         if providers.is_empty() {
@@ -133,6 +143,7 @@ impl Broker {
             tls: authority.server,
             agent,
             upstream,
+            egress_policy,
         });
         let stopped = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stopped);
@@ -234,6 +245,14 @@ fn handle(socket: TcpStream, shared: &Shared) -> io::Result<()> {
             serve_request(tls, head, provider, shared)
         });
     }
+    let tunnel_host = if let Some(policy) = &shared.egress_policy {
+        match policy.check_connect(&target) {
+            Ok(allowed_host) => allowed_host,
+            Err(message) => return http::respond(&mut socket, 403, &[], message.as_bytes()),
+        }
+    } else {
+        host.to_owned()
+    };
     let Some(_permit) = shared.tunnel_slots.try_acquire() else {
         return http::respond(
             &mut socket,
@@ -242,14 +261,20 @@ fn handle(socket: TcpStream, shared: &Shared) -> io::Result<()> {
             b"pithos llm broker: too many concurrent HTTPS tunnels\n",
         );
     };
-    connect::tunnel(
+    if connect::tunnel(
         socket,
-        host,
+        &tunnel_host,
         shared.upstream.tunnel_override,
         true,
         ERROR_PREFIX,
         "pithos-llm-tunnel",
-    )
+    )? == TunnelOutcome::NonPublicRefused
+    {
+        if let Some(policy) = &shared.egress_policy {
+            policy.record_denial(&tunnel_host, "non-public IP");
+        }
+    }
+    Ok(())
 }
 
 fn serve_request(

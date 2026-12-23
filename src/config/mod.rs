@@ -1,3 +1,5 @@
+mod egress;
+pub use egress::{DomainPattern, EgressConfig, default_egress_hosts, egress};
 mod error;
 mod extras;
 mod github;
@@ -98,5 +100,6 @@ pub fn load(bytes: &[u8]) -> Result<YamlOwned, ConfigError> {
     session_storage(&doc)?;
     host_access(&doc)?;
     github(&doc)?;
+    egress(&doc)?;
     Ok(doc)
 }

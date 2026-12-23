@@ -388,7 +388,7 @@ Run `pithos build --rebuild` to re-resolve a partial version after a newer relea
 The selected archive supplies `node` and that release's bundled npm tooling
 (such as `npm`, `npx`, and, where included, `corepack`).
 
-The base image's Node 24 remains installed separately for Pithos-owned package
+The base image's Node 26 remains installed separately for Pithos-owned package
 maintenance. The configured project Node takes precedence for project commands,
 while the default Pi session continues to run with Pithos's pinned Bun runtime.
 Pithos does not inspect `.nvmrc`, `.node-version`, or `package.json`; `.pithos`
@@ -500,6 +500,87 @@ Runs on other platforms are not guarded. Verified on Docker Desktop for macOS;
 native Linux is not verified yet. For the comparison with other Pi isolation
 options and the planned hardening roadmap, see
 [ADR 0007](docs/adr/0007-isolation-strategy-and-alternatives.md).
+
+### Outbound egress allowlist (opt-in)
+
+By default, Pi's container can reach the public internet. To restrict outbound
+traffic to an explicit domain allowlist (macOS with Docker Desktop), add an
+`egress:` block to `.pithos`:
+
+```yaml
+egress:
+  defaults: true # optional, default: true
+  allow:
+    - "docs.rs"
+    - "*.example.com"
+```
+
+When `egress:` is absent, behavior is unchanged. When present:
+
+- **Firewall & DNS:** `host_guard` switches `OUTPUT` to deny-by-default
+  (`DROP` with fast TCP-reset/`REJECT`), blocks all outbound DNS (including
+  Docker's embedded `127.0.0.11` resolver), and pins `host.docker.internal` in
+  `/etc/hosts` so Pithos's host proxy and bridges still resolve without DNS.
+- **Host `CONNECT` proxy (port `443` only):** Pithos exports `HTTPS_PROXY`,
+  `https_proxy`, `NO_PROXY`, and `no_proxy` into the container (leaving
+  `HTTP_PROXY` unset so local plain-HTTP services stay untouched). The proxy
+  does no TLS interception: it checks the requested `CONNECT` domain against
+  the allowlist, resolves it on your Mac, refuses any non-public IP, and
+  tunnels `:443`. Raw IP targets, non-443 ports, and plain-HTTP proxy requests
+  are refused.
+- **Wildcards & defaults:** `*.example.com` matches subdomains
+  (`a.example.com`, `a.b.example.com`) and **not** bare `example.com`. With
+  `defaults: true` (the default), Pithos automatically allows `pi.dev`,
+  `pypi.org`, `files.pythonhosted.org`, and the registries for your declared
+  `.pithos` toolchains (`crates.io` / `index.crates.io` / `static.crates.io`,
+  `registry.npmjs.org` for `node` or `npm:` `pi.extensions`, `api.nuget.org`,
+  and `proxy.golang.org` / `sum.golang.org`). Set `defaults: false` to allow
+  only `egress.allow`.
+  - Extensions installed with `git:` in `pi.extensions` need their Git host
+    added to `egress.allow` by hand (unless routed through the GitHub broker).
+  - Go's occasional `storage.googleapis.com` module redirect is intentionally
+    not in `defaults` because it hosts arbitrary multi-tenant buckets; add it
+    to `egress.allow` only if needed.
+- **Broker coexistence:** When the [LLM broker](#llm-broker) is active, it
+  enforces `egress.allow` on its blind-tunnel branch (one proxy port, no
+  bypass) and automatically allows your configured providers' `/login` hosts
+  (`auth.openai.com` / `oauth2.googleapis.com`). When the
+  [GitHub broker](#github-broker) is active, `github.com` and `api.github.com`
+  are force-blocked on the egress path so `git` and `gh` stay the only path;
+  token-free download hosts (`codeload.github.com`,
+  `objects.githubusercontent.com`) follow `egress.allow` normally.
+- **Tamper protection & visibility:** Pithos reads `.pithos` on the host before
+  starting the container, mounts it read-only inside the container (in both
+  normal and `--clone` runs), and prints your custom `egress.allow` entries at
+  launch. `pithos info` also shows the project's egress mode.
+- **Denied-hosts log:** Denials are appended live to a private host-only file
+  under `~/.pithos-run-files/run-.../egress-denied.log` (path printed at
+  startup). That file is live-only and **removed at exit**; a deduplicated
+  summary of blocked hosts prints to stderr when the run finishes.
+
+**Caveats:**
+
+- **macOS only (fail-closed on Linux):** If `.pithos` configures `egress:`,
+  launching on Linux fails closed with an error instead of silently running
+  unrestricted.
+- **`--browser` not yet supported with `egress:`:** Combining `--browser`
+  (`headless` or `host`) with `egress:` exits with code `2`.
+- **Rebuild cost on allowlist edits:** `.pithos` is part of the image
+  fingerprint, so editing `egress.allow` triggers a BuildKit cache-hit rebuild
+  (about 5 s total including launch on a toolchain-free project).
+- **Standalone Node scripts & `web_fetch`:** Pi itself honors `HTTPS_PROXY`,
+  but standalone Node 26 scripts using built-in `fetch` ignore `HTTPS_PROXY`
+  unless `NODE_USE_ENV_PROXY=1` is set (left unset by default because Node 22
+  prints an experimental warning). Pithos also sets
+  `PITHOS_EGRESS_STATUS=ready` in the container. `@pithos-kit/web` releases
+  after 0.4.0 read it and send `web_fetch` through the host proxy, so it works
+  for allowed `https://` hosts; 0.4.0 and older resolve DNS directly and fail
+  closed. `web_search` runs on the host and is not limited by `egress.allow`.
+  The clipboard bridge keeps working.
+- **Threat-model limits:** See
+  [ADR 0010](docs/adr/0010-opt-in-egress-allowlist.md) for what egress
+  filtering does not stop (including exfiltration through allowed hosts or
+  `.pithos` changes committed to Git and later merged on the host).
 
 ### Isolated clones and parallel agents (`--clone`)
 
@@ -749,7 +830,7 @@ extension diagnostics, see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 ## What's in the container
 
-The base image bundles Node 24 for Pithos infrastructure and the Pi coding agent,
+The base image bundles Node 26 for Pithos infrastructure and the Pi coding agent,
 but no Pi packages. A project's `toolchains.node` declaration overrides the
 project-facing Node runtime without removing that infrastructure installation.
 Pi and Bun are pinned by the `PI_VERSION` and `BUN_VERSION` build arguments in

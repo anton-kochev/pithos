@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in deny-by-default outbound egress allowlist (macOS): add an `egress:`
+  block (`defaults: true|false`, `allow: [...]`) in `.pithos` to restrict
+  container outbound traffic to allowlisted `:443` domains through a host
+  `CONNECT` proxy while blocking all other direct outbound connections and DNS.
+  Includes automatic registry defaults for declared toolchains (`crates.io`,
+  `registry.npmjs.org`, `api.nuget.org`, `proxy.golang.org` / `sum.golang.org`,
+  PyPI, `pi.dev`), single-port sharing with the LLM broker (auto-allowing
+  configured providers' `/login` hosts), a live host-only denied-hosts log
+  (removed at exit) plus exit summary, an `egress:` line in `pithos info`, and
+  a `PITHOS_EGRESS_STATUS=ready` marker in the container so tools such as
+  `@pithos-kit/web`'s `web_fetch` can route through the host proxy.
+  Off by default; fails closed on Linux and refuses `--browser` + `egress:`
+  combinations in v1.
+
+### Changed
+
+- The base image and headless browser sidecar now bundle Node 26 LTS instead of
+  Node 24. Projects without a `toolchains.node` declaration now use Node 26 by
+  default; declare `toolchains.node: "24"` in `.pithos` if a project still
+  needs Node 24.
+
+### Security
+
+- With `egress:` enabled, `.pithos` is mounted read-only inside the container
+  (in both normal and `--clone` runs), custom allowed hosts are printed on
+  every startup, `github.com` and `api.github.com` are force-blocked on the
+  egress path when the GitHub broker is active, and non-public IP resolutions
+  at the tunnel stage are refused and logged.
+
 ## [0.41.1] - 2026-12-22
 
 ### Added

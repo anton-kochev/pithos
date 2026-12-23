@@ -69,6 +69,8 @@ pub struct GuardSpec {
     pub labels: Vec<(String, String)>,
     /// Host TCP ports the guarded container may still reach.
     pub allowed_ports: BTreeSet<u16>,
+    /// Deny all direct outbound traffic and DNS (egress allowlist mode).
+    pub egress_restricted: bool,
 }
 
 /// A running holder whose namespace rejects traffic to the host.
@@ -124,14 +126,17 @@ impl HostGuard {
         } else {
             BTreeSet::new()
         };
-        let rules = render(
+        let nameservers = facts.nameservers();
+        let rules = render_with_egress(
             &blocked,
             &spec.allowed_ports,
-            &facts.nameservers(),
+            &nameservers,
             &local_subnets,
+            spec.egress_restricted,
+            facts.has_ipv6,
         );
         guard.apply(&spec.image, &rules)?;
-        guard.prove(&host, &blocked)?;
+        guard.prove(&host, &blocked, &nameservers, spec.egress_restricted)?;
         Ok(guard)
     }
 
@@ -202,14 +207,46 @@ impl HostGuard {
     }
 
     /// A canary on the host must stay unreachable on every blocked address.
-    fn prove(&self, host: &[IpAddr], blocked: &BTreeSet<IpAddr>) -> Result<(), GuardError> {
+    /// When `egress_restricted` is true, also verify:
+    /// - discovered nameservers and Docker's embedded DNS (`127.0.0.11:53`) are
+    ///   unreachable;
+    /// - a direct outbound connect to a non-local address (`198.51.100.1:443`)
+    ///   fails fast with a rejection (not a connection or timeout), which works
+    ///   even on offline hosts;
+    /// - `host.docker.internal` still resolves from `/etc/hosts`.
+    fn prove(
+        &self,
+        host: &[IpAddr],
+        blocked: &BTreeSet<IpAddr>,
+        nameservers: &BTreeSet<IpAddr>,
+        egress_restricted: bool,
+    ) -> Result<(), GuardError> {
         let canary = Canary::bind(host)?;
         let mut targets: Vec<(String, u16)> = blocked
             .iter()
             .map(|address| (address.to_string(), canary.port))
             .collect();
         targets.push((HOST_NAME.into(), canary.port));
-        let input = serde_json::json!({ "targets": targets }).to_string();
+        let mut reject_targets: Vec<(&str, u16)> = Vec::new();
+        let mut require_hosts: Vec<&str> = Vec::new();
+        if egress_restricted {
+            for ns in nameservers {
+                targets.push((ns.to_string(), 53));
+            }
+            if !nameservers.contains(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11))) {
+                targets.push(("127.0.0.11".into(), 53));
+            }
+            // RFC 5737 TEST-NET-2: non-local public address that hits our
+            // catch-all REJECT --reject-with tcp-reset rule offline or online.
+            reject_targets.push(("198.51.100.1", 443));
+            require_hosts.push(HOST_NAME);
+        }
+        let input = serde_json::json!({
+            "targets": targets,
+            "reject_targets": reject_targets,
+            "require_hosts": require_hosts,
+        })
+        .to_string();
         let output = run(
             &self.docker,
             exec_args(&self.name, "probe"),
@@ -224,6 +261,14 @@ impl HostGuard {
             .map_err(|_| GuardError::Failed("unexpected probe result from the container"))?;
         if let Some((address, _)) = reply.reached.first() {
             return Err(GuardError::Reachable(address.clone()));
+        }
+        if let Some((address, _)) = reply.unrejected.first() {
+            return Err(GuardError::Reachable(address.clone()));
+        }
+        if !reply.unresolved.is_empty() {
+            return Err(GuardError::Failed(
+                "host.docker.internal did not resolve from /etc/hosts with DNS blocked",
+            ));
         }
         if canary.was_reached()? {
             return Err(GuardError::Reachable("the canary port".into()));
@@ -283,6 +328,8 @@ struct Facts {
     gateways: Vec<String>,
     #[serde(default)]
     subnets: Vec<String>,
+    #[serde(default)]
+    has_ipv6: bool,
 }
 
 impl Facts {
@@ -403,6 +450,10 @@ fn parse_all<'a>(values: impl IntoIterator<Item = &'a String>) -> Vec<IpAddr> {
 #[serde(deny_unknown_fields)]
 struct Probe {
     reached: Vec<(String, u16)>,
+    #[serde(default)]
+    unrejected: Vec<(String, u16)>,
+    #[serde(default)]
+    unresolved: Vec<String>,
 }
 
 /// Every address that reaches the host from the container. Loopback stays
@@ -434,11 +485,31 @@ pub(crate) struct Rules {
 /// IPv4 always loads the private/link-local CIDR blocks. IPv6 renders empty
 /// when no IPv6 addresses were discovered so hosts without IPv6 netfilter
 /// continue to work.
+#[cfg(test)]
 pub(crate) fn render(
     blocked: &BTreeSet<IpAddr>,
     allowed: &BTreeSet<u16>,
     nameservers: &BTreeSet<IpAddr>,
     local_subnets: &BTreeSet<Cidr>,
+) -> Rules {
+    render_with_egress(blocked, allowed, nameservers, local_subnets, false, false)
+}
+
+/// Render `iptables-restore` / `ip6tables-restore` rules.
+///
+/// When `egress_restricted` is false, OUTPUT stays ACCEPT and rejects only
+/// `blocked` host addresses (except `allowed` ports and DNS) and private /
+/// link-local / metadata CIDRs. When `egress_restricted` is true, OUTPUT uses
+/// a DROP policy with catch-all fail-fast REJECT, blocks Docker's embedded DNS
+/// (`127.0.0.11:53`) before `-o lo`, emits no port-53 ACCEPT rules, and loads
+/// IPv6 deny-all rules whenever the container has IPv6 (`has_ipv6`).
+pub(crate) fn render_with_egress(
+    blocked: &BTreeSet<IpAddr>,
+    allowed: &BTreeSet<u16>,
+    nameservers: &BTreeSet<IpAddr>,
+    local_subnets: &BTreeSet<Cidr>,
+    egress_restricted: bool,
+    has_ipv6: bool,
 ) -> Rules {
     let table = |v6: bool| {
         let has_v6_activity = blocked.iter().any(|a| a.is_ipv6())
@@ -446,29 +517,54 @@ pub(crate) fn render(
                 .iter()
                 .any(|a| a.is_ipv6() && !a.is_loopback() && is_blocked_private_or_link_local(*a))
             || local_subnets.iter().any(|s| s.addr.is_ipv6());
-        if v6 && !has_v6_activity {
+        if v6 && !has_v6_activity && !(egress_restricted && has_ipv6) {
             return String::new();
         }
-        let mut text = String::from(
-            "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n",
+        let policy = if egress_restricted { "DROP" } else { "ACCEPT" };
+        let mut text = format!(
+            "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT {policy} [0:0]\n"
         );
+        // Block Docker's embedded DNS on user-defined networks (`127.0.0.11`).
+        // Docker's nat OUTPUT chain DNATs `127.0.0.11:53` to a random ephemeral
+        // port before filter OUTPUT sees the packet, so we must reject all
+        // ports/protocols to `127.0.0.11/32` before `-o lo -j ACCEPT`.
+        // Synthesized TCP RSTs for blocked outbound sockets are addressed to
+        // the socket's own source IP (not `127.0.0.11`), so they still hit
+        // `-o lo -j ACCEPT` below.
+        if egress_restricted && !v6 {
+            text.push_str("-A OUTPUT -d 127.0.0.11/32 -p tcp -j REJECT --reject-with tcp-reset\n");
+            text.push_str("-A OUTPUT -d 127.0.0.11/32 -j REJECT\n");
+        }
         // Accept loopback-routed traffic first: `REJECT --reject-with tcp-reset`
         // re-enters OUTPUT with a synthesized RST addressed to our own eth0 IP
         // (e.g. 172.17.x.y), which would otherwise hit the 172.16.0.0/12 block
         // and leave blocked connections timing out instead of resetting.
         text.push_str("-A OUTPUT -o lo -j ACCEPT\n");
-        let prefix = if v6 { 128 } else { 32 };
-        // 1. Allow DNS to any runtime-discovered nameserver that would
-        //    otherwise be blocked by a host rule or private/link-local CIDR.
-        for ns in nameservers.iter().filter(|ns| {
-            ns.is_ipv6() == v6
-                && !ns.is_loopback()
-                && (blocked.contains(ns) || is_blocked_private_or_link_local(**ns))
-        }) {
-            for protocol in ["udp", "tcp"] {
+        // On IPv6, Neighbor Discovery (ICMPv6 types 133-136, RFC 4890) replaces
+        // ARP; allow it so allowed IPv6 host ports still resolve link-layer
+        // addresses. NDP packets are link-local (hop limit 255) and never route
+        // off the local bridge.
+        if egress_restricted && v6 {
+            for icmp_type in 133..=136 {
                 text.push_str(&format!(
-                    "-A OUTPUT -d {ns}/{prefix} -p {protocol} --dport 53 -j ACCEPT\n"
+                    "-A OUTPUT -p icmpv6 --icmpv6-type {icmp_type} -j ACCEPT\n"
                 ));
+            }
+        }
+        let prefix = if v6 { 128 } else { 32 };
+        // 1. Allow DNS to any runtime-discovered nameserver when egress is
+        //    unrestricted. Restricted mode blocks all DNS to stop DNS exfil.
+        if !egress_restricted {
+            for ns in nameservers.iter().filter(|ns| {
+                ns.is_ipv6() == v6
+                    && !ns.is_loopback()
+                    && (blocked.contains(ns) || is_blocked_private_or_link_local(**ns))
+            }) {
+                for protocol in ["udp", "tcp"] {
+                    text.push_str(&format!(
+                        "-A OUTPUT -d {ns}/{prefix} -p {protocol} --dport 53 -j ACCEPT\n"
+                    ));
+                }
             }
         }
         // 2. Allow explicitly permitted host ports, then reject every other
@@ -492,17 +588,23 @@ pub(crate) fn render(
         for subnet in local_subnets.iter().filter(|s| s.addr.is_ipv6() == v6) {
             text.push_str(&format!("-A OUTPUT -d {subnet} -j ACCEPT\n"));
         }
-        // 4. Reject remaining RFC 1918, link-local, and cloud metadata ranges.
-        let cidrs = if v6 {
-            BLOCKED_V6_CIDRS
+        // 4. Reject everything else (restricted mode) or remaining RFC 1918,
+        //    link-local, and cloud metadata ranges (unrestricted mode).
+        if egress_restricted {
+            text.push_str("-A OUTPUT -p tcp -j REJECT --reject-with tcp-reset\n");
+            text.push_str("-A OUTPUT -j REJECT\n");
         } else {
-            BLOCKED_V4_CIDRS
-        };
-        for cidr in cidrs {
-            text.push_str(&format!(
-                "-A OUTPUT -d {cidr} -p tcp -j REJECT --reject-with tcp-reset\n"
-            ));
-            text.push_str(&format!("-A OUTPUT -d {cidr} -j REJECT\n"));
+            let cidrs = if v6 {
+                BLOCKED_V6_CIDRS
+            } else {
+                BLOCKED_V4_CIDRS
+            };
+            for cidr in cidrs {
+                text.push_str(&format!(
+                    "-A OUTPUT -d {cidr} -p tcp -j REJECT --reject-with tcp-reset\n"
+                ));
+                text.push_str(&format!("-A OUTPUT -d {cidr} -j REJECT\n"));
+            }
         }
         text.push_str("COMMIT\n");
         text
@@ -511,6 +613,24 @@ pub(crate) fn render(
         v4: table(false),
         v6: table(true),
     }
+}
+
+fn has_host_gateway_mapping(options: &[OsString]) -> bool {
+    let prefix = format!("{HOST_NAME}:");
+    let mut iter = options.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        let value = if text == "--add-host" {
+            iter.next().map(|v| v.to_string_lossy())
+        } else {
+            text.strip_prefix("--add-host=")
+                .map(std::borrow::Cow::Borrowed)
+        };
+        if value.is_some_and(|v| v.starts_with(&prefix)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn holder_args(spec: &GuardSpec) -> Vec<OsString> {
@@ -523,6 +643,12 @@ fn holder_args(spec: &GuardSpec) -> Vec<OsString> {
         args.extend(["--label".into(), format!("{key}={value}").into()]);
     }
     args.extend(spec.network_options.iter().cloned());
+    if spec.egress_restricted && !has_host_gateway_mapping(&spec.network_options) {
+        args.extend([
+            "--add-host".into(),
+            format!("{HOST_NAME}:host-gateway").into(),
+        ]);
+    }
     args.extend(
         [
             "--read-only",
@@ -899,6 +1025,7 @@ mod tests {
             nameservers: vec!["192.168.65.7".into()],
             gateways: vec!["172.17.0.1".into(), "not-an-ip".into()],
             subnets: vec![],
+            has_ipv6: false,
         };
         let host = [
             ip("127.0.0.1"),
@@ -930,6 +1057,7 @@ mod tests {
                 .to_vec(),
             labels: vec![("dev.pithos.browser-run".into(), "id".into())],
             allowed_ports: BTreeSet::new(),
+            egress_restricted: false,
         };
         let args: Vec<_> = holder_args(&spec)
             .into_iter()
@@ -984,6 +1112,7 @@ mod tests {
             network_options: vec![],
             labels: vec![],
             allowed_ports: BTreeSet::new(),
+            egress_restricted: false,
         };
         for args in [holder_args(&spec), exec_args("h", "probe")] {
             // The embedded script mentions NET_ADMIN; only options matter.
@@ -1012,5 +1141,86 @@ mod tests {
         let _stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, canary.port)).unwrap();
         thread::sleep(Duration::from_millis(50));
         assert!(canary.was_reached().unwrap());
+    }
+
+    #[test]
+    fn egress_restricted_drops_all_outbound_and_blocks_dns_for_v4_and_v6() {
+        let rules = render_with_egress(
+            &set(&[ip("192.168.65.254")]),
+            &set(&[49152]),
+            &set(&[ip("192.168.65.7"), ip("127.0.0.11")]),
+            &BTreeSet::new(),
+            true,
+            true,
+        );
+        assert_eq!(
+            rules.v4,
+            "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT DROP [0:0]\n\
+             -A OUTPUT -d 127.0.0.11/32 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 127.0.0.11/32 -j REJECT\n\
+             -A OUTPUT -o lo -j ACCEPT\n\
+             -A OUTPUT -d 192.168.65.254/32 -p tcp --dport 49152 -j ACCEPT\n\
+             -A OUTPUT -d 192.168.65.254/32 -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -d 192.168.65.254/32 -j REJECT\n\
+             -A OUTPUT -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -j REJECT\n\
+             COMMIT\n"
+        );
+        assert_eq!(
+            rules.v6,
+            "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT DROP [0:0]\n\
+             -A OUTPUT -o lo -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 133 -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 134 -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 135 -j ACCEPT\n\
+             -A OUTPUT -p icmpv6 --icmpv6-type 136 -j ACCEPT\n\
+             -A OUTPUT -p tcp -j REJECT --reject-with tcp-reset\n\
+             -A OUTPUT -j REJECT\n\
+             COMMIT\n"
+        );
+        // Without kernel IPv6 and no v6 addresses, v6 table stays empty.
+        let no_v6 = render_with_egress(
+            &set(&[ip("192.168.65.254")]),
+            &set(&[49152]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            true,
+            false,
+        );
+        assert_eq!(no_v6.v6, "");
+    }
+
+    #[test]
+    fn egress_restricted_holder_adds_host_gateway_once() {
+        let mut spec = GuardSpec {
+            name: "h".into(),
+            image: "i".into(),
+            network_options: vec![],
+            labels: vec![],
+            allowed_ports: BTreeSet::new(),
+            egress_restricted: true,
+        };
+        let args: Vec<_> = holder_args(&spec)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--add-host", "host.docker.internal:host-gateway"]),
+            "{args:?}"
+        );
+
+        spec.network_options = ["--add-host", "host.docker.internal:host-gateway"]
+            .map(OsString::from)
+            .to_vec();
+        let deduped: Vec<_> = holder_args(&spec)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            deduped.iter().filter(|a| *a == "--add-host").count(),
+            1,
+            "{deduped:?}"
+        );
     }
 }

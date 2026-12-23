@@ -177,7 +177,7 @@ fn config_cannot_grant_broker_or_docker_authority() {
         assert_eq!(
             String::from_utf8_lossy(&result.get_output().stderr),
             format!(
-                "» ERROR: .pithos: unknown top-level key `{key}`; valid keys: `toolchains`, `extras`, `pi`, `sessions`, `postgres`, `env`, `host_access`, `github`\n"
+                "» ERROR: .pithos: unknown top-level key `{key}`; valid keys: `toolchains`, `extras`, `pi`, `sessions`, `postgres`, `env`, `host_access`, `github`, `egress`\n"
             )
         );
         assert_eq!(fixture.snapshot(), before);

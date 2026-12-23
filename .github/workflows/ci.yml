@@ -48,7 +48,7 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v4
         with:
-          node-version: 24.20.0
+          node-version: 26.15.1
 
       - name: Confirmed commit workflow tests
         working-directory: commit/extension

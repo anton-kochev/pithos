@@ -74,6 +74,7 @@ fn the_host_is_out_of_reach_except_allowed_ports() {
         network_options,
         labels: vec![("dev.pithos.host-guard-test".into(), "1".into())],
         allowed_ports: BTreeSet::from([allowed_port]),
+        egress_restricted: false,
     })
     .unwrap();
     assert!(exists(&name));
@@ -135,6 +136,7 @@ fn an_image_without_iptables_is_refused_and_leaves_nothing_behind() {
         network_options: vec![],
         labels: vec![],
         allowed_ports: BTreeSet::new(),
+        egress_restricted: false,
     })
     .unwrap_err();
     assert!(
@@ -173,6 +175,7 @@ fn a_peer_reaches_the_guarded_container_through_the_holders_alias() {
             .to_vec(),
         labels: vec![],
         allowed_ports: BTreeSet::new(),
+        egress_restricted: false,
     });
     let server = format!("pithos-guard-server-{id}");
     let result = guard.as_ref().map(|guard| {
@@ -192,4 +195,124 @@ fn a_peer_reaches_the_guarded_container_through_the_holders_alias() {
     drop(guard);
     docker(&["network", "rm", &network]);
     assert_eq!(result.unwrap(), "200");
+}
+
+#[test]
+#[ignore = "requires Docker, PITHOS_HOST_GUARD_DOCKER_TEST=1 and PITHOS_HOST_GUARD_IMAGE"]
+fn egress_restricted_blocks_dns_and_direct_outbound_on_bridge_and_custom_network() {
+    let Some(image) = enabled() else {
+        return;
+    };
+    let secret = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let allowed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (secret_port, allowed_port) = (
+        secret.local_addr().unwrap().port(),
+        allowed.local_addr().unwrap().port(),
+    );
+
+    let pid = std::process::id();
+    let custom_net = format!("pithos-guard-egress-net-{pid}");
+    let created = Command::new("docker")
+        .args(["network", "create", &custom_net])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(created.success(), "cannot create test network {custom_net}");
+
+    let probe = format!(
+        r#"
+import socket, time
+
+def host_resolved():
+    try:
+        return "yes" if socket.getaddrinfo("host.docker.internal", None) else "no"
+    except OSError:
+        return "no"
+
+def external_dns():
+    try:
+        socket.getaddrinfo("example.com", 443)
+        return "resolved"
+    except OSError:
+        return "blocked"
+
+def reach(host, port, timeout=3):
+    t0 = time.monotonic()
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return "open"
+    except TimeoutError:
+        return "timeout"
+    except OSError:
+        return "fast-closed" if (time.monotonic() - t0) < 1.0 else "slow-closed"
+
+print(
+    host_resolved(),
+    external_dns(),
+    reach("198.51.100.1", 443, timeout=2),
+    reach("host.docker.internal", {secret_port}),
+    reach("host.docker.internal", {allowed_port}),
+)
+"#
+    );
+
+    let cases: [(&str, Vec<std::ffi::OsString>); 2] = [
+        ("bridge", vec![]),
+        (
+            "custom",
+            ["--network", &custom_net].map(Into::into).to_vec(),
+        ),
+    ];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for (label, network_options) in cases {
+            let name = format!("pithos-guard-egress-{label}-{pid}");
+            let guard = HostGuard::start(&GuardSpec {
+                name: name.clone(),
+                image: image.clone(),
+                network_options,
+                labels: vec![("dev.pithos.host-guard-test".into(), "1".into())],
+                allowed_ports: BTreeSet::from([allowed_port]),
+                egress_restricted: true,
+            })
+            .unwrap_or_else(|e| panic!("{label}: guard failed to start: {e}"));
+            let seen = inside(&name, &image, "501:20", &["--cap-drop=ALL"], &probe);
+            drop(guard);
+            assert!(!exists(&name), "{label}: holder outlived its guard");
+            let parts: Vec<&str> = seen.split_whitespace().collect();
+            assert_eq!(parts.len(), 5, "{label}: unexpected output: {seen:?}");
+            assert_eq!(
+                parts[0], "yes",
+                "{label}: host.docker.internal must resolve via /etc/hosts"
+            );
+            assert_eq!(
+                parts[1], "blocked",
+                "{label}: external DNS must be blocked (including 127.0.0.11 DNAT)"
+            );
+            assert_eq!(
+                parts[2], "fast-closed",
+                "{label}: direct outbound TCP must reject fast (not connect or timeout)"
+            );
+            assert_eq!(
+                parts[3], "fast-closed",
+                "{label}: blocked host port must reject fast"
+            );
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    parts[4], "open",
+                    "{label}: allowed host port must remain reachable"
+                );
+            }
+        }
+    }));
+
+    let _ = Command::new("docker")
+        .args(["network", "rm", &custom_net])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    drop((secret, allowed));
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }

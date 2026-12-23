@@ -14,6 +14,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Host directory holding `~/.config/pithos/llm/auth.json` and `auth.lock`.
@@ -82,9 +83,28 @@ impl LlmConfig {
         Ok(Self(setup))
     }
 
+    /// OAuth `/login` hosts for the configured providers (empty when
+    /// unconfigured or unavailable). Auto-allowed under egress mode so `/login`
+    /// inside Pi stays usable.
+    pub(crate) fn login_hosts(&self) -> Vec<&'static str> {
+        let Setup::Configured { credentials, .. } = &self.0 else {
+            return Vec::new();
+        };
+        let mut hosts: Vec<&'static str> = credentials.keys().map(|p| p.login_host()).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts
+    }
+
     /// Start the LLM broker for one run. Failures leave Pi unbrokered and say
-    /// so; they never stop the run.
-    pub(crate) fn start(self, workspace: &Path) -> LlmSession {
+    /// so; they never stop the run. When `egress_policy` is supplied, the
+    /// broker's blind-tunnel branch enforces it so non-LLM traffic cannot
+    /// bypass the egress allowlist.
+    pub(crate) fn start(
+        self,
+        workspace: &Path,
+        egress_policy: Option<Arc<crate::egress_proxy::EgressPolicy>>,
+    ) -> LlmSession {
         let (auth_path, credentials) = match self.0 {
             Setup::Unconfigured => return LlmSession::Unconfigured,
             Setup::Unavailable(reason) => return unavailable(&reason),
@@ -94,12 +114,12 @@ impl LlmConfig {
             } => (auth_path, credentials),
         };
         if !cfg!(target_os = "macos") {
-            let _ = (auth_path, credentials, workspace);
+            let _ = (auth_path, credentials, workspace, egress_policy);
             return unavailable("the LLM broker runs on macOS only for now");
         }
         let providers: Vec<ProviderId> = credentials.keys().copied().collect();
         let store = store::CredentialStore::new(auth_path, credentials);
-        match proxy::Broker::start(store).and_then(|broker| {
+        match proxy::Broker::start(store, egress_policy).and_then(|broker| {
             let files = write_files(&broker, &providers, workspace)?;
             Ok(Ready { broker, files })
         }) {
@@ -180,6 +200,13 @@ impl LlmSession {
     pub(crate) fn host_port(&self) -> Option<u16> {
         match self {
             Self::Ready(ready) => Some(ready.broker.port()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn proxy_url(&self) -> Option<String> {
+        match self {
+            Self::Ready(ready) => Some(proxy_url(&ready.broker)),
             _ => None,
         }
     }

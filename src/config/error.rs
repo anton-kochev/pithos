@@ -9,6 +9,7 @@ pub(super) const VALID_TOP_LEVEL: &[&str] = &[
     "env",
     "host_access",
     "github",
+    "egress",
 ];
 pub(super) const VALID_EXTRAS: &[&str] = &["apt"];
 pub(super) const VALID_PI: &[&str] = &["version", "extensions"];
@@ -25,6 +26,8 @@ pub enum ConfigError {
     HostAccess(String),
     #[error(".pithos github: {0}")]
     Github(String),
+    #[error(".pithos egress: {0}")]
+    Egress(String),
     #[error(".pithos: not valid UTF-8")]
     NotUtf8,
 
