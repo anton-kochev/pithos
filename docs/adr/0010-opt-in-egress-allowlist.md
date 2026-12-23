@@ -1,7 +1,7 @@
 # ADR 0010: Opt-in deny-by-default outbound egress allowlist
 
 - Date: 2026-12-21
-- Status: Proposed
+- Status: Accepted
 
 ## Context
 
@@ -191,11 +191,17 @@ default bridge network, no LLM or GitHub broker):**
 Docker's embedded DNS at `127.0.0.11` is blocked on a user-defined network. The
 test fails when the earlier `--dport 53` rule is put back.
 
+**Verified live with the LLM broker (one shared proxy port, `defaults: false`,
+empty `allow`):** Anthropic model calls through the broker work, streaming
+included, without `api.anthropic.com` in `egress.allow`. A host that is not
+allowed (`example.com`) gets `403` and shows up in the exit summary. This ran on
+the branch that adds Anthropic API keys to the broker.
+
 **Not verified live yet:**
 - IPv6-enabled networks (ICMPv6 Neighbor Discovery rules types 133–136 are
   unit-tested only).
-- LLM broker + egress together (shared single port, inference calls, and
-  `/login` auto-allowed hosts `auth.openai.com` / `oauth2.googleapis.com`).
+- LLM broker + egress for OpenAI and Google: inference calls, and the
+  auto-allowed `/login` hosts `auth.openai.com` / `oauth2.googleapis.com`.
 - GitHub broker + egress together (`git`/`gh` via GitHub broker,
   `github.com`/`api.github.com` force-blocked on egress,
   `codeload.github.com`/`objects.githubusercontent.com` via normal allowlist).
