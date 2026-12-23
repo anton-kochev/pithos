@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-24
+
 ### Added
 
 - Opt-in deny-by-default outbound egress allowlist (macOS): add an `egress:`
@@ -302,7 +304,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Linux is not verified yet for the host guard; `--browser=host` is
   macOS only.
 
-[unreleased]: https://github.com/anton-kochev/pithos/compare/v0.41.1...HEAD
+[Unreleased]: https://github.com/anton-kochev/pithos/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/anton-kochev/pithos/compare/v0.41.1...v0.42.0
 [0.41.1]: https://github.com/anton-kochev/pithos/compare/v0.41.0...v0.41.1
 [0.41.0]: https://github.com/anton-kochev/pithos/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/anton-kochev/pithos/compare/v0.39.0...v0.40.0
