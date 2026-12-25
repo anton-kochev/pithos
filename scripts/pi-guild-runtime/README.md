@@ -10,7 +10,7 @@ The overlay is the host proposal from `pithos-kit/proposals/pi-interrupt-hook`, 
 to each Pi release. `versions/<pi>/source.patch` is its TypeScript source against the
 upstream tag.
 
-Supported Pi versions: **1.5.0**, **1.5.2**, **1.6.0**, **1.7.0**, and **1.10.0**. Any other version runs stock Pi.
+Supported Pi versions: **1.5.0**, **1.5.2**, **1.6.0**, **1.7.0**, **1.10.0**, and **1.12.0**. Any other version runs stock Pi.
 
 ## How it runs
 
@@ -99,6 +99,11 @@ before pinning a new release.
      its worker without replacing the pins for earlier releases.
 5. Rebuild Pithos. New overlay files change the image fingerprint on their own.
 
+For 1.12.0, all 16 continuation cases, the idle question and the writer's second
+request passed against the patched npm package on Linux (Node 24.24.0, Guild 0.19.0)
+with no harness shims. It exercised the installed package, not a full project Docker
+image, and Pi's own `coding-agent` Vitest suite was not rerun.
+
 For 1.10.0, all 16 continuation cases, the idle question and the writer's second
 request passed against the patched npm package (Node 24.19.0, Guild 0.18.0). This ran
 on macOS with one local shim: the harness drops `__CF_USER_TEXT_ENCODING`, which macOS
@@ -114,7 +119,7 @@ Editing `scripts/pi-patches/` changes the hashes this overlay expects, so a patc
 can turn a working build into `refused`. Rerun steps 2 and 3 for every supported version after any such edit.
 
 `node --test scripts/pi-guild-runtime/apply.test.mjs` covers the guard logic and checks
-the shipped overlays. CI also installs Pi 1.6.0, 1.7.0 and 1.10.0 from npm, applies the image
+the shipped overlays. CI also installs Pi 1.6.0, 1.7.0, 1.10.0 and 1.12.0 from npm, applies the image
 patches and overlay in order, and runs these SDK checks:
 
 - **Legacy SDK factories:** A factory that forwards `sessionManager` and `sessionStartEvent`
@@ -132,7 +137,7 @@ patches and overlay in order, and runs these SDK checks:
 Run these provider-free tests against the **applied** package for the matching release:
 
 ```sh
-version=1.10.0  # or 1.6.0, 1.7.0
+version=1.12.0  # or 1.6.0, 1.7.0, 1.10.0
 PITHOS_TEST_PI_PACKAGE=/path/to/patched/pi-coding-agent \
   node --test "scripts/pi-guild-runtime/sdk-regressions-$version.mjs"
 ```
