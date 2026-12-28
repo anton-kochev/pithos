@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A list of common Pithos errors and their fixes. It ships in the base image and
+  Pi knows where to find it, so you can ask Pi about a Pithos error.
+
 ## [0.43.0] - 2026-12-25
 
 ### Added
