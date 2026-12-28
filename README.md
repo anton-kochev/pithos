@@ -836,12 +836,10 @@ UI. To use it, declare Atlas as shown above, restart Pithos, and run
 For Pi stalls, silent print-mode runs, session recovery, and Pithos Kit
 extension diagnostics, see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
-- **"host guard: … base image predates the Pithos host guard"**: the base image
-  has no `iptables`. Launch without `--no-build` to refresh the published base,
-  or run `pithos rebuild-base` from the Pithos source tree.
-- **Pi can't reach a service on your machine** (a database or API on
-  `host.docker.internal`): the [host guard](#host-guard) blocks it. List its
-  port under `host_access.ports` in `.pithos`.
+For known errors and their fixes (expired logins, base-image pulls, blocked
+network access, refused pushes), see
+[`common-issues.md`](pi-config/common-issues.md). It ships in the image, so you
+can also ask Pi about a Pithos error.
 
 ## What's in the container
 

@@ -37,7 +37,13 @@ const instructions = `# How to work with the user
   approved.
 - If the user asks why something is taking so long, stop and re-plan with
   them. Don't explain and carry on.
-- In status updates, report size and spend against the goal, not test counts.`;
+- In status updates, report size and spend against the goal, not test counts.
+
+## Pithos problems
+
+You run inside a Pithos container. When you see a Pithos error, or a login,
+network, or GitHub push fails, read /opt/pi-defaults/common-issues.md before
+you investigate.`;
 
 export default function pithosInstructions(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event) => {
